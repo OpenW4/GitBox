@@ -410,6 +410,8 @@ export async function execWs(db: Db, api: KubeApi, id: number, argv: string[], o
     r = await execHelper(db, api, id, full, { stdin: o.stdin, maxOut: o.maxOut ?? MAX_CALL_OUTPUT, timeoutMs: o.timeoutMs }, at);
   } catch (e) {
     await finish("failed", { error: e instanceof KubeError ? e.message : String((e as Error).message) });
+    // A pod the caller checked once for several calls (`o.at`) may have gone since: its check, made again, names that failure.
+    if (o.at && e instanceof KubeError && !passingStatus(e.status)) await workspacePod(db, api, id);
     throw e;
   }
   const header = r.header;

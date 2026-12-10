@@ -65,20 +65,29 @@ function adoptEarlier(db: Db, jobId: number, startedMs: number, c: NewCall, hash
  * longer open or answered and unread. 1 statement, pipelined: on Postgres its BEGIN and lock go out with it, then its COMMIT.
  */
 async function takeEarlier(db: Db, id: number, now: number): Promise<boolean> {
+  return (await takeEarlierAll(db, [id], now)).has(id);
+}
+
+/** takeEarlier for calls `ids` in one statement; the ids it took. */
+async function takeEarlierAll(db: Db, ids: readonly number[], now: number): Promise<Set<number>> {
+  if (!ids.length) return new Set();
   const q = queryDb(db);
-  const r = await callsWrite(db, [callDomain(id)], async () => await q.get(q.k.updateTable("main.remote_calls").set((eb) => {
+  const rows = await callsWrite(db, ids.map(callDomain), async () => await q.all(q.k.updateTable("main.remote_calls").set((eb) => {
     const w = schemaEb(eb) as any;
     return {
       queued_ms: w("queued_ms", "+", w.case().when(w.and([w("state", "=", "queued"), w("queued_since", "is not", null)])).then(greatest(db, [w.lit(0), w(least(db, [w.ref("seen_at"), w.val(now)]), "-", w.ref("queued_since"))])).else(w.lit(0)).end()),
       queued_since: w.case().when(w("state", "=", "queued")).then(now).else(w.ref("queued_since")).end(), seen_at: now,
     } as any;
-  }).where("id", "=", id).where((eb) => adoptableCall(eb)).returning("id")), { pipeline: true });
-  if (!r) return false;
+  }).where(inList(db, "id", [...ids], "bigint")).where((eb) => adoptableCall(eb)).returning("id")), { pipeline: true });
+  const taken = new Set(rows.map((r) => Number(r.id)));
+  if (!taken.size) return taken;
   const a = adoptions();
-  adopt(db, a.adopted, id);
-  adopt(db, a.earlier, id);
+  for (const id of taken) {
+    adopt(db, a.adopted, id);
+    adopt(db, a.earlier, id);
+  }
   dropQueueCache(db);
-  return true;
+  return taken;
 }
 
 /**
@@ -99,6 +108,14 @@ function adopt(db: Db, set: Set<number>, id: number): void {
 export async function adoptCall(db: Db, id: number, now: number = Date.now()): Promise<boolean> {
   const a = adoptions();
   const turn = a.turn.then(() => takeEarlier(db, id, now));
+  a.turn = turn.catch(() => undefined);
+  return await turn;
+}
+
+/** adoptCall for calls `ids` together (the open calls of a resumed run's passes), in one statement; the ids it took. */
+export async function adoptCalls(db: Db, ids: readonly number[], now: number = Date.now()): Promise<Set<number>> {
+  const a = adoptions();
+  const turn = a.turn.then(() => takeEarlierAll(db, [...new Set(ids)], now));
   a.turn = turn.catch(() => undefined);
   return await turn;
 }

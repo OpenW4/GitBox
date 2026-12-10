@@ -21,7 +21,7 @@ import {
 import { gateStage, gateStageOf, inStage, stageRef, type GateStageData, type GateStageRow } from "./journal.ts";
 import { NewerStateError, SAVED_STATE_VERSION } from "../runner/saved-state.ts";
 import { PARK_LEASED_RECHECK_MS, PARK_RECHECK_MS, ParkedError, parkPoint, wakeKey } from "../runner/park.ts";
-import { adoptCall, ASK_PROMPT, loadCallOrigin, loadCalls, loadSessionParents, SESSION_FALLBACK_PREFIX, withdrawCalls, type CallOrigin, type CallSummary } from "../data/runners/index.ts";
+import { adoptCall, adoptCalls, ASK_PROMPT, loadCallOrigin, loadCalls, loadSessionParents, SESSION_FALLBACK_PREFIX, withdrawCalls, type CallOrigin, type CallSummary } from "../data/runners/index.ts";
 import { liveBoundCalls, loadLastCallOf } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, resumeRefusal, type Outcome as CallOutcome } from "../remote/calls.ts";
@@ -32,7 +32,7 @@ import { NO_MIRROR_NOTE } from "../build/workspace-fetch.ts";
 import { BuildError, buildEnvsOf } from "../build/envs.ts";
 import { SourceTooLargeError } from "../build/source-limit.ts";
 import { CloneIncompleteError, NAMED_MISSING } from "../build/clone-repair.ts";
-import { isNodeToolchain, repoToolchain, toolchainsOf } from "../build/toolchain-choice.ts";
+import { isNodeToolchain, repoToolchain, toolchainsOf, type ToolchainChoice } from "../build/toolchain-choice.ts";
 import { finishCallRun } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
 import { giveBackCheck, loadPassRouter, runLane, TURN_QUEUE_WAIT_MS } from "../runner/core-route.ts";
@@ -125,6 +125,10 @@ export type TurnRequest = {
   sibling?: { login: string };
   /** For `adopt`: the session the call continues and the prompt it was queued with, as the run's wake read them (RunRows); read again when absent. */
   origin?: CallOrigin;
+  /** For `adopt`: whether the run took the call back already, with the other calls its wake found open (adoptCalls); taken here when absent. */
+  adopted?: boolean;
+  /** The repo's toolchain for the turn's prompt, read once for the run's turns (repoToolchain); read again when absent. */
+  toolchain?: () => Promise<ToolchainChoice>;
   /** The toolchains the build environments have images for, from the environments the run's wake read (RunRows); read again when absent. */
   toolchains?: ReadonlySet<string>;
 };
@@ -772,11 +776,15 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     await (given.recordGate ?? addGateRecord)(d, runId, g);
     rows.gateRecorded(runId, g);
   };
-  // A turn takes what the wake read for it: the adopted call's origin, and the environments' toolchains for its prompt.
+  // A turn takes what the wake read for it: the adopted call's origin, and the environments' toolchains for its prompt. Turns that
+  // start together (sibling passes) share one read of the repo's toolchain; a later turn reads it again.
+  let chainRead: Promise<ToolchainChoice> | null = null;
   const deps: SessionDeps = { ...given, rows, turn: async (o) => {
     const origin = o.adopt === undefined || o.origin ? null : rows.origin(Number(o.adopt));
     const envs = o.toolchains ? undefined : rows.envs();
-    return await given.turn({ ...o, ...(origin && { origin }), ...(envs && { toolchains: toolchainsOf(buildEnvsOf(envs)) }) });
+    const toolchains = o.toolchains ?? (envs && toolchainsOf(buildEnvsOf(envs)));
+    const toolchain = o.toolchain ?? (() => (chainRead ??= repoToolchain(db, task.item.repo, toolchains).finally(() => { chainRead = null; })));
+    return await given.turn({ ...o, ...(origin && { origin }), ...(toolchains && { toolchains }), toolchain });
   } };
   const stateOf = deps.taskState ?? (async () => await rows.taskState());
   const stopIfEnded = async (): Promise<void> => {
@@ -816,6 +824,12 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     const cut = new Map<string, string>();
     const own = run.runner?.login ?? null;
     let router: ReturnType<typeof loadPassRouter> | null = null;
+    // The open calls of the record that the wake read, taken back together at the first pass that takes one (adoptCalls).
+    let taken: Promise<Set<number>> | null = null;
+    const takeBack = (first: string): Promise<Set<number>> => (taken ??= adoptCalls(db, [first, ...book.untaken()].map(Number).filter((id) => {
+      const c = rows.wokenCall(id);
+      return c !== undefined && earlierOfCall(c) === "open";
+    })));
     // No runner that takes the pass has room and the review's own runner cannot take calls (passRouter): the pass is given back at
     // once, so no call is queued for a runner that would give it back.
     const routed = async (as: TurnAs, fresh: boolean): Promise<{ login: string; as: TurnAs } | null> => {
@@ -862,7 +876,15 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         return true;
       },
       turn: async (text, as, resume = null, o = {}) => {
-        await stopIfEnded();
+        // The call the pass had queued before a restart: its reply when open, the report asked again of its session when read. Either
+        // way a fresh call it falls back to gets the pass's own prompt: an open call may only ask a session for its report.
+        const key = o.key;
+        const earlier = resume === null && key !== undefined ? book.take(key) : null;
+        const woken = earlier && !deps.earlierCall ? rows.call(Number(earlier.call)) : undefined;
+        const was: EarlierCall = !earlier ? "ended" : woken !== undefined ? earlierOfCall(woken) : await earlierOf(db, earlier.call);
+        // A call taken back is waited for as before the park, which the task's stop wakes; the wake read the task. Any other turn
+        // checks the task first.
+        if (was !== "open") await stopIfEnded();
         // A pass call queued just before a restart whose id never reached the record is no one's: it is withdrawn before the integrator's call joins the workspace.
         if (!o.sibling && Object.keys(book.record.calls).length) {
           const known = new Set(Object.values(book.record.calls).map((c) => Number(c.call)));
@@ -875,12 +897,9 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         // Sequential passes run the item's code between turns, which could rewrite the maintainers' documents; siblings get them once, before the integrator.
         if (passTurns++ > 0 && docs.length && !o.sibling) await w.placeInputs(db, at, input, docs);
         const started = Date.now();
-        // The call the pass had queued before a restart: its reply when open, the report asked again of its session when read. Either
-        // way a fresh call it falls back to gets the pass's own prompt: an open call may only ask a session for its report.
-        const key = o.key;
-        const earlier = resume === null && key !== undefined ? book.take(key) : null;
-        const was: EarlierCall = earlier ? await earlierOf(db, earlier.call) : "ended";
         let adopt = was === "open" ? earlier!.call : undefined;
+        // Taken back with the other open calls the wake read, in one statement.
+        const adopted = adopt !== undefined && woken !== undefined ? (await takeBack(adopt)).has(Number(adopt)) : undefined;
         const fresh = was === "ended" ? undefined : withNotes(text, at);
         const from = was === "read" ? earlier!.call : resume;
         const prompt = was === "read" ? LOST_REPLY_MESSAGE : resume === null ? withNotes(text, at) : text;
@@ -913,6 +932,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
           try {
             r = await deps.turn({
               db, session: s, task, run, workspace: at, prompt, resume: from, readOnly: !task.pushes, as: where?.as ?? as, ...(queued && { queued }), ...(adopt !== undefined && { adopt }), ...(fresh !== undefined && { fresh }),
+              ...(adopt !== undefined && adopted !== undefined && { adopted }),
               ...(input.reference && { reference: true }), ...(input.consumers?.length && { consumers: true }), ...(where && { sibling: { login: where.login } }),
             });
             break;
@@ -949,7 +969,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
     }
     if (HARNESS_KINDS.includes(task.kind)) return await harnessRun(db, { task, run, kind, seed: await seedOf(db, task, kind, d), mergeOf, record, now, stopIfEnded });
     // One statement reads what the run goes on with from where its job left it, and the item's and repo's rows its inputs read.
-    await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId, try: run.try, records: kind.passes !== undefined });
+    await rows.wake({ item: task.item, callId: run.callId, workspaceId: run.workspaceId, try: run.try, records: kind.passes !== undefined, passes: kind.passes !== undefined });
     const cut = await cutOff(db, task, run, deps, w, rows);
     // The tree is the one the workspace was seeded at for this try, whatever the default branch did since: a merge seed keeps
     // the default head the run first merged, so only a pin gone from the branch, a changed CI-named base in a ci-fix, or a run with
@@ -1130,6 +1150,8 @@ function planTurn(deps: SessionDeps, plan: Extract<PassPlan, { prompt: string }>
 type PassBook = {
   record: PassRecord;
   take(key: string): PassRecord["calls"][string] | null;
+  /** The calls of an earlier execution no pass has taken yet. */
+  untaken(): string[];
   note(key: string, call: string, login: string | undefined, model: string | undefined): Promise<void>;
   save(plan: unknown): Promise<void>;
   /** Writes the record as it is. */
@@ -1156,6 +1178,7 @@ function passBook(db: Db, runId: number, record: PassRecord, earlier = false, re
       left.delete(key);
       return c;
     },
+    untaken: () => [...left.values()].map((c) => c.call),
     note: async (key, call, login, model) => {
       record.calls[key] = { call, ...(login && { login }), ...(model && { model }) };
       await write();
@@ -1673,12 +1696,13 @@ export function parseReport(text: string): { report: SessionReport } | { error: 
  * version names both texts as they run now (the task prompt's with the repo's guidance, then item.session's), so an edit of
  * either shows on the calls.
  */
-export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs, toolchains?: ReadonlySet<string>): Promise<SessionPrompt> {
+/** `chain`: the repo's toolchain as the run read it (TurnRequest.toolchain); read here when absent. */
+export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs, toolchains?: ReadonlySet<string>, chain?: () => Promise<ToolchainChoice>): Promise<SessionPrompt> {
   const id = as?.promptId ?? taskPromptId(task);
   if (!id) throw new HarnessFault(`task ${task.id}: a ${task.kind} task runs no model`);
-  const [, chain] = await db.together(() => Promise.all([ensurePrompts(db), repoToolchain(db, task.item.repo, toolchains)]));
-  const toolchain = isNodeToolchain(chain.toolchain) ? "node" : "rust";
-  const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}`, toolchain }], false);
+  const [, toolchain] = await db.together(() => Promise.all([ensurePrompts(db), chain ? chain() : repoToolchain(db, task.item.repo, toolchains)]));
+  const kindOf = isNodeToolchain(toolchain.toolchain) ? "node" : "rust";
+  const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}`, toolchain: kindOf }], false);
   if (as && !p.models.includes(as.model)) throw new HarnessFault(`task ${task.id}: prompt ${id} does not run on ${as.model}`);
   return {
     id, version: `${callVersionOf(id, repoGuidance(task.item.repo))}.s${system.version}`, model: as?.model ?? p.models[0]!, effort: as?.effort ?? p.effort, system: system.system ?? "",
@@ -1786,7 +1810,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
       const origin = o.origin ?? await loadCallOrigin(db, id);
       parent = origin?.parentId == null ? null : String(origin.parentId);
       taken = origin?.stdin ?? null;
-      if (await adoptCall(db, id)) out = await awaitCall(db, id, wait(id));
+      if (o.adopted ?? await adoptCall(db, id)) out = await awaitCall(db, id, wait(id));
       else {
         // Withdrawn for a fresh session between the run's read of it and now (a claim found its runner no longer holds the
         // session): the fallback below asks it again. Ended otherwise: the try is retried after the infra backoff.
@@ -1834,4 +1858,4 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }) };
 }
 
-export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task, o.as, o.toolchains), o) };
+export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task, o.as, o.toolchains, o.toolchain), o) };

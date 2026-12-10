@@ -1,7 +1,8 @@
 // Call reads (package runners-a).
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { indexedBy, inList, literal, ref, schemaEb } from "../../db/kx.ts";
+import { indexedBy, inList, literal, ref, schemaEb, type AnyEb } from "../../db/kx.ts";
+import type { Expression, SqlBool } from "kysely";
 import type { ItemRef } from "../../../web/src/api/types.ts";
 import { aliveOf, goneCallExpr } from "./calls-expiry.ts";
 import { loadQueueFor } from "./calls-queue-load.ts";
@@ -16,9 +17,13 @@ export async function loadCalls(db: Db, ids: number[]): Promise<Map<number, Call
   return callsOf(await queryDb(db).all(callsQuery(db, ids)));
 }
 
+/** The calls a query reads: by id, or those a condition on `remote_calls.id` names (a subquery of another statement's rows). */
+export type CallIds = readonly number[] | ((eb: AnyEb) => Expression<SqlBool>);
+const callIdsWhere = (db: Db, ids: CallIds) => (typeof ids === "function" ? ids : inList(db, "id", [...ids], "bigint"));
+
 /** The query of loadCalls, for a statement that reads it beside its own; callsOf maps its rows. */
-export const callsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("main.remote_calls")
-  .select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(inList(db, "id", [...ids], "bigint"));
+export const callsQuery = (db: Db, ids: CallIds) => queryDb(db).k.selectFrom("main.remote_calls")
+  .select(["id", "state", "error", "prompt_id", "items", "user_login", "own_lane", "run_id", "since", "queued_since", "consumed_at", "job_id", "leased_at"]).where(callIdsWhere(db, ids) as never);
 
 /** Call summaries by id, as loadCalls gives them. Pure. */
 export function callsOf(rows: readonly Record<string, any>[]): Map<number, CallSummary> {
@@ -66,8 +71,8 @@ export type CallOrigin = { parentId: number | null; stdin: string | null };
  * The query of loadCallOrigin for calls `ids`, for a statement that reads it beside its own; callOriginOf maps a row. The bundle,
  * which holds the whole stdin, is read only for a call queued with no base_stdin.
  */
-export const callOriginsQuery = (db: Db, ids: readonly number[]) => queryDb(db).k.selectFrom("main.remote_calls")
-  .select((eb) => ["id", "parent_id", "base_stdin", eb.case().when("base_stdin", "is", null).then(eb.ref("bundle")).end().as("bundle")]).where(inList(db, "id", [...ids], "bigint"));
+export const callOriginsQuery = (db: Db, ids: CallIds) => queryDb(db).k.selectFrom("main.remote_calls")
+  .select((eb) => ["id", "parent_id", "base_stdin", eb.case().when("base_stdin", "is", null).then(eb.ref("bundle")).end().as("bundle")]).where(callIdsWhere(db, ids) as never);
 
 /** A row of callOriginsQuery as loadCallOrigin gives it: the prompt from the bundle when no base_stdin was kept. Pure. */
 export function callOriginOf(r: { parent_id: unknown; base_stdin: string | null; bundle: string | null }): CallOrigin {

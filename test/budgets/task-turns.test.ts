@@ -7,7 +7,9 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
 import { allocation } from "../../src/agents/call.ts";
-import { relayWorkspaceCall } from "../../src/build/workspace-relay.ts";
+import { CALL_CHANNEL, relayWorkspaceCall } from "../../src/build/workspace-relay.ts";
+import { onWake, wakeKey, wakeListening } from "../../src/data/jobs/index.ts";
+import type { Db } from "../../src/db/index.ts";
 import { STEER_HELPER } from "../../src/remote/calls.ts";
 import { saveSettings } from "../../src/data/control/settings.ts";
 import { insertRun, insertTask, moveTask, updateSession } from "../../src/data/task/index.ts";
@@ -27,12 +29,24 @@ const REPORT = JSON.stringify({ outcome: "replied", summary: "Looks right." });
 /** Round trips of the two turns on Postgres: per turn its prompt, its queueing and binding, its wait's reads and its end. */
 const TRIPS = 53;
 /** Statements of the same on SQLite. */
-const STATEMENTS = 77;
+const STATEMENTS = 76;
+/** What K tool calls or beats may add: none. */
+const NONE = { perUnit: 0 };
+
 /**
- * What K tool calls or beats may add: none, but a wake can land between them and the call's end and add a read wave of the
- * waiting call (its five statements in one round trip): a few over K = 100, never one per unit.
+ * Before the meter, the measured handle listens for the wakes of waits and of workspace tool calls, as a running job's does: a wait
+ * on a handle not listening yet polls at its short interval until its LISTEN is in effect, so the run's reads would depend on how
+ * long the connection took. The subscriptions stay open through the run; `close` ends them.
  */
-const NONE = { perUnit: 0.1, tripsPerUnit: 0.05 };
+async function listening(on: Db): Promise<() => void> {
+  const off = onWake(on, [wakeKey.task(0)], () => {});
+  const sub = on.listen(CALL_CHANNEL, () => {});
+  for (let i = 0; i < 500 && !(wakeListening(on) && (sub?.listening() ?? true)); i++) await new Promise((r) => setTimeout(r, 10));
+  return () => {
+    off();
+    sub?.off();
+  };
+}
 
 const review: KindModule = {
   kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "Review the change.", scopeSentence: () => null,
@@ -82,14 +96,17 @@ const unit = (o: { tools: (k: number) => number; beats: (k: number) => number })
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
   assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: now }));
   const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: now });
+  let unlisten = (): void => {};
   return {
     db, file,
+    warm: async (on: typeof db) => { unlisten = await listening(on); },
     run: async (on: typeof db) => {
       const end = await asJob(on, () => runTask(on, { ...task, state: "running" }, run, review, { ...sessionDeps, workspace, inputs }));
       assert.equal(end.end === "outcome" && end.outcome, "replied");
       assert.equal(asked, 2, "the session was asked twice");
     },
     close: async () => {
+      unlisten();
       await runner.stop();
       await raw.close();
     },
@@ -105,3 +122,4 @@ test("a task run's turns cost the same however many tool calls their session mak
 test("a task run waiting on a running call costs nothing per progress beat", { timeout: 600_000 }, async () => {
   await expectBudget("task turns: progress beats", unit({ tools: () => 0, beats: (k) => k }), NONE);
 });
+
