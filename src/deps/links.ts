@@ -222,21 +222,33 @@ async function relinkIn(db: Db, wants: readonly { item: ItemKey; why: string; al
   }), at);
 }
 
+/** Items one relink write holds the domains of at most: a larger round (findTextLinksOnce on a fresh install) takes several writes. */
+const RELINK_PER_WRITE = 200;
+
 /**
- * relinkIn in a write of its own under the items' domains, so it never reaches another item's rows (tellLinks only sends
- * events); `inside` runs last in it, and `also` names the other items whose rows it writes. With `background` the item core
- * applies the write's events after the call returns. Nothing is written when there is nothing to find again.
+ * relinkIn in writes of their own under the items' domains, RELINK_PER_WRITE items each, so it never reaches another item's
+ * rows (tellLinks only sends events); `inside` runs last in the last one, and `also` names the other items whose rows it
+ * writes. With `background` the item core applies the writes' events after the call returns. Nothing is written when there
+ * is nothing to find again.
  */
 async function relinkWrite(db: Db, wants: readonly { item: ItemKey; why: string; always?: boolean }[], at: string, o: { reads?: HeadReads; inside?: () => Promise<void>; also?: readonly ItemKey[]; background?: boolean } = {}): Promise<void> {
   if (!wants.length && !o.inside) return;
-  const domains = [...new Set([...wants.map((w) => w.item), ...(o.also ?? [])].map(itemDomain))];
-  const run = async () => {
-    await relinkIn(db, wants, at, o.reads);
-    await o.inside?.();
-  };
+  // An item listed twice counts once, with its first `why`, also across writes.
+  const byItem = new Map<string, (typeof wants)[number]>();
+  for (const w of wants) if (!byItem.has(keyOf(w.item))) byItem.set(keyOf(w.item), w);
+  const first = [...byItem.values()];
   const opts = { pipeline: true, ...(o.background ? { afterCommit: "background" as const } : {}) };
-  if (domains.length) await domainWrite(db, domains, "another item's dependency links", run, opts);
-  else await db.write(run, opts);
+  for (let i = 0; i < Math.max(first.length, 1); i += RELINK_PER_WRITE) {
+    const part = first.slice(i, i + RELINK_PER_WRITE);
+    const last = i + RELINK_PER_WRITE >= first.length;
+    const domains = [...new Set([...part.map((w) => w.item), ...(last ? o.also ?? [] : [])].map(itemDomain))];
+    const run = async () => {
+      await relinkIn(db, part, at, o.reads);
+      if (last) await o.inside?.();
+    };
+    if (domains.length) await domainWrite(db, domains, "another item's dependency links", run, opts);
+    else await db.write(run, opts);
+  }
 }
 
 /** Finds the links of `items` again and tells the items they changed for (computeLinks, tellLinks), in one write. */

@@ -299,17 +299,17 @@ export async function oldestSyncRequestAt(db: Db, now: Date, o: { after?: Date }
   return row?.at ?? null;
 }
 
-/** oldestSyncRequestAt (without `after`), and whether any request is queued at all: the re-read lane's look at its queue. One statement. */
-export async function syncQueue(db: Db, now: Date): Promise<{ oldest: string | null; queued: boolean }> {
+/** oldestSyncRequestAt, and whether any request is queued at all, whatever its time: a look at the re-read queue. One statement. */
+export async function syncQueue(db: Db, now: Date, o: { after?: Date } = {}): Promise<{ oldest: string | null; queued: boolean }> {
   const q = queryDb(db);
   const cutoff = iso(now.getTime() - CI_WAIT_CAP_MS);
   const since = (eb: any) => eb.fn.coalesce("s.first_at", "s.requested_at");
   const row = await q.get(q.k.selectFrom("main.sync_requests as s").select((eb) => [
-    eb.fn.min<string | null>(eb.case().when(eb.or([
+    eb.fn.min<string | null>(eb.case().when(eb.and([eb.or([
       eb("s.event", "not in", [...CHECK_EVENTS]),
       eb(since(eb), "<=", cutoff),
       eb.not(eb.exists(eb.selectFrom("main.items as i").select(eb.lit(1).as("one")).whereRef("i.repo", "=", "s.repo").whereRef("i.number", "=", "s.number"))),
-    ])).then(since(eb)).else(null).end()).as("at"),
+    ]), ...(o.after ? [eb(since(eb), ">", iso(o.after.getTime()))] : [])])).then(since(eb)).else(null).end()).as("at"),
     eb.fn.countAll<number>().as("n"),
   ]));
   return { oldest: row?.at ?? null, queued: Number(row?.n ?? 0) > 0 };

@@ -20,7 +20,7 @@ import type { Db } from "../db/index.ts";
 import { isFenced } from "../db/fence.ts";
 import { metered, noteUnits } from "../db/path-meter.ts";
 import { exclusive } from "../async-seq.ts";
-import { oldestSyncRequestAt, SYNC_REQUESTS_CHANNEL, syncQueue } from "../data/mirror/index.ts";
+import { SYNC_REQUESTS_CHANNEL, syncQueue } from "../data/mirror/index.ts";
 import {
   acquireLock, Client, fullLockPath, lockHeld, lockPath, lowPriority, MAIN_CI_CHECK_MS, POLL_BUDGET_MS, pollPass, queueNewItems, reconcileNext,
   seedRate, SYNC_RESERVE, syncChores, type Chore, type Querier, type WaitingQuerier,
@@ -116,7 +116,8 @@ async function loop<T>(name: string, signal: AbortSignal, log: (line: string) =>
  * Whether the bulk lane gives way now: the re-read lane finished a round within REREAD_ALIVE_MS and did not stop below its
  * reserve, and the oldest request it takes first (first queued within YIELD_WINDOW_MS) is older than REREAD_TARGET_MS. One
  * statement per reading, each reading kept for `cacheMs`. Where queued requests are announced (Postgres, SYNC_REQUESTS_CHANNEL),
- * a reading that found none is kept until one is: an empty queue costs no reads.
+ * a reading that found the queue empty is kept until one is: an empty queue costs no reads. A queue that holds requests is read
+ * again each time, since a request starts to count with time (a CI request after CI_WAIT_CAP_MS) and as its `first_at` moves.
  */
 export function rereadBehind(db: Db, state: () => RereadState | null, o: { signal: AbortSignal; cacheMs?: number; log?: (line: string) => void }): () => Promise<boolean> {
   let kept: { at: number; behind: boolean; none: boolean } | null = null;
@@ -135,9 +136,9 @@ export function rereadBehind(db: Db, state: () => RereadState | null, o: { signa
       else {
         heard = false;
         const now = new Date();
-        const oldest = await oldestSyncRequestAt(db, now, { after: new Date(now.getTime() - YIELD_WINDOW_MS) });
+        const { oldest, queued } = await syncQueue(db, now, { after: new Date(now.getTime() - YIELD_WINDOW_MS) });
         behind = oldest !== null && now.getTime() - Date.parse(oldest) > REREAD_TARGET_MS;
-        kept = { at: Date.now(), behind, none: oldest === null };
+        kept = { at: Date.now(), behind, none: !queued };
       }
     }
     if (behind !== paused) o.log?.(behind ? "bulk: paused while the re-read lane is behind" : "bulk: the re-read lane caught up; going on");

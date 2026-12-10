@@ -1760,7 +1760,7 @@ export type Chore = { name: string; run: () => Promise<void>; skipped?: () => Pr
  * is due, and `mainCi.idle()` waits for one its timer started.
  */
 export function syncChores(db: Db, querier: Querier, client: { remaining: number | null }, mainCi: { run(): Promise<void>; idle(): Promise<void> }): Chore[] {
-  // Whether the activity chore read an item: it stores the file lists by which the deps chore picks some heads (readsHeads).
+  // Whether the activity chore read an item: it stores the file lists by which the deps chore picks some heads.
   let activityRead = 0;
   return [
     // The dependency links of mirror writes whose process stopped before it found them (src/deps/links.ts drainRelinkRequests).
