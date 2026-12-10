@@ -61,7 +61,8 @@ export type ItemsByBucket = { step: string; bucket: string; items: number };
 
 /** `lane_number`: the PR of a job of a per-item lane (approved or item), null for every other job. */
 export type EndedJob = { step: string; repo: string | null; requested_by: string; id: number; state: JobState; error: string | null; ended_at: string | null; items: number | null; acted: number | null; lease_skips: number | null; lease_skip_keys: string | null; lane_number: number | null };
-export type StreakRow = { step: string; repo: string | null; id: number; state: JobState; error: string | null; ended_at: string | null; items: number | null; acted: number | null; lane_number: number | null };
+/** `items_before`, `acted_before`: the counts the job's last run began with (a resume or park carries them). */
+export type StreakRow = { step: string; repo: string | null; id: number; state: JobState; error: string | null; ended_at: string | null; items: number | null; acted: number | null; items_before: number | null; acted_before: number | null; lane_number: number | null };
 export type FpRecord = { job: number | null; fp: string };
 export type LaneInputs = {
   live: LiveJob[];

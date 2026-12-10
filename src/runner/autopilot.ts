@@ -19,8 +19,8 @@ import { EVAL_EVERY_MS, evalRepo } from "../eval/schedule.ts";
 import { GROOM_MAX_FAILURES, GROOM_SWEEP_MS } from "../groom/schedule.ts";
 import { loadGroomMarks, loadReposWithDueRefs, loadReposWithNewMerges } from "../data/groom/index.ts";
 import { checkRequest, JobError, now } from "./jobs.ts";
-import { jobFailureDependency, retryVerdict } from "./retry-on.ts";
-import { coreHealthOf, loadCoreHealth } from "./core-health.ts";
+import { jobFailureDependency, progressThisRun, RETRY_TRIES_MAX, retryVerdict } from "./retry-on.ts";
+import { codeChangedAt, coreHealthOf, loadCoreHealth } from "./core-health.ts";
 import type { InfraLayer } from "../task/contract.ts";
 import { NO_TAKER_SKIP, PACED_SKIP, pacedUntil, UNITS_RAN } from "./leases.ts";
 import { jobBlock, stepParallel, untakenTest, wantOf, type Active, type UntakenTest } from "./concurrency.ts";
@@ -513,22 +513,25 @@ async function streakBackoff(db: Db, step: string, ms: number, streak: LaneInput
   while (failures < rows.length && rows[failures]!.state === "failed") failures++;
   if (!failures || !rows[0]!.ended_at) return null;
   const last = rows[0]!, endedMs = Date.parse(last.ended_at!);
-  const on = jobFailureDependency(last.error, endedMs, !!last.items || !!last.acted);
+  const on = jobFailureDependency(last.error, endedMs, progressThisRun(last));
   let inputChanged = false;
-  if (o.fp !== undefined && failures === 1) {
+  // A changed input ends the wait after a single failure, and past the series (src/runner/retry-on.ts series).
+  if (o.fp !== undefined && (failures === 1 || failures >= RETRY_TRIES_MAX)) {
     const rec = await fpRecord(db, step, o.repo ?? null);
     inputChanged = !!rec && rec.job === last.id && rec.fp !== o.fp;
   }
   const health = coreHealthOf(await extraOf(db, coreHealthExtra));
   const ends = (await readsOf(db, ms)).inputs.ends;
+  const codeAt = codeChangedAt(health);
   const v = retryVerdict(on, endedMs, failures, {
     ms, inputChanged,
-    newCodeSince: (t) => !!health.releasedAt && Date.parse(health.releasedAt) > t,
-    // The layer's health check passed after the failure, or a later pipeline job succeeded through it.
+    newCodeSince: (t) => codeAt !== null && codeAt > t,
+    // The layer's health check passed after the failure, or a later job of the same step and repo succeeded through it. Another
+    // step's success says nothing of whether this step's error was the layer's.
     layerWorksSince: (layer, t) => {
       const seen = health.layers[layer as InfraLayer];
       if (seen?.healthy && Date.parse(seen.at) > t) return true;
-      return ends.some((e) => e.state === "done" && e.requested_by === AUTOPILOT_USER && Date.parse(e.ended_at ?? "") > t);
+      return ends.some((e) => e.state === "done" && e.step === step && e.repo === last.repo && e.lane_number === null && Date.parse(e.ended_at ?? "") > t);
     },
   });
   return v.retry ? null : { until: v.until, failures, waitsFor: v.waitsFor };

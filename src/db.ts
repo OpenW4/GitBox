@@ -794,6 +794,10 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   ["discord_review_starts", "shared", "INTEGER NOT NULL DEFAULT 1"],
   // What a /verify flow is for: 'runner', a restricted Task Runner's posting authorization (/verify/runner); NULL: the contributor role.
   ["discord_verify_flows", "purpose", "TEXT"],
+  // A job's items and acted when its current run began: a resume or a park carries the earlier runs' counts into the next run, so
+  // the run's own progress is what it added (src/runner/retry-on.ts progressThisRun). NULL: its first run.
+  ["jobs", "items_before", "INTEGER"],
+  ["jobs", "acted_before", "INTEGER"],
 ];
 
 const STATE_INDEXES = [
