@@ -1738,7 +1738,11 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
   }
   if (run.stage === up) {
     await podLog(c, run, "upload", "artifacts");
-    if (statusOf(pod, "upload")?.state?.terminated?.exitCode !== 0) await appendLog(db, c.env.id, run.task_id, "artifacts", `artifact upload failed: ${podFailure(pod)}\n`);
+    if (statusOf(pod, "upload")?.state?.terminated?.exitCode !== 0) {
+      const why = `artifact upload failed: ${podFailure(pod)}`;
+      await appendLog(db, c.env.id, run.task_id, "artifacts", `${why}\n`);
+      if (run.failed === null) return lose(c, run, why);
+    }
     return finish(c, run, run.failed);
   }
   return lose(c, run, `The build pod run is at an unknown stage ${run.stage}`);
