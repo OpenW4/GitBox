@@ -878,10 +878,18 @@ export async function withdrawQuestion(db: Db, id: number, why: string, at: stri
 
 /** Open questions whose inbox names the login, oldest first. */
 export async function openQuestionsFor(db: Db, login: string): Promise<Question[]> {
+  return (await openQuestionsForMany(db, [login])).get(login) ?? [];
+}
+
+/** openQuestionsFor of several logins in one statement, by login. */
+export async function openQuestionsForMany(db: Db, logins: readonly string[]): Promise<Map<string, Question[]>> {
+  const out = new Map<string, Question[]>(logins.map((l) => [l, []]));
+  if (!logins.length) return out;
   const q = queryDb(db);
-  const needle = `%${kx.likeEscape(JSON.stringify(login))}%`;
-  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where((eb) => kx.like(db, "inbox", eb.val(needle), "\\")).orderBy("id"));
-  return rows.map((r) => questionOf(r as QuestionDbRow)).filter((x) => x.inbox.includes(login));
+  const needles = [...new Set(logins)].map((l) => `%${kx.likeEscape(JSON.stringify(l))}%`);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where((eb) => eb.or(needles.map((n) => kx.like(db, "inbox", eb.val(n), "\\")))).orderBy("id"));
+  for (const x of rows.map((r) => questionOf(r as QuestionDbRow))) for (const l of logins) if (x.inbox.includes(l)) out.get(l)!.push(x);
+  return out;
 }
 
 /** The started items of each repo (working, waiting or asking) and those asking a person. */
