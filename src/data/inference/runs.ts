@@ -1,5 +1,6 @@
 // Run records: write and lifecycle (`agent_runs`, `agent_run_items`, `agent_run_texts`, `agent_run_tools`). No writer takes a named lock.
 // reads: runners.remote_calls
+import type { Compilable } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
@@ -141,13 +142,20 @@ export async function openRun(db: Db, s: RunStart, scrub?: Scrub): Promise<numbe
   return (await openRuns(db, [s], scrub))[0]!;
 }
 
+/** Row writes a data function hands another to send with its own (finishRuns `also`); opaque outside src/data. */
+export type RowWrites = readonly Compilable<unknown>[];
+
 /**
  * Ends runs with one `UPDATE ... FROM` guarded by `state = 'running'` (per 500 runs), with the upsert of their outputs (a text is bytes, so it cannot
  * ride in the JSON values): on Postgres in the same statement, on SQLite one more. Returns the runs ended. A run that was no longer running keeps its
- * row, and its output is not written.
+ * row, and its output is not written. `also`: the caller's row writes that do not depend on these, written with them: on Postgres in the
+ * same round trip (one batch), on SQLite in the same transaction.
  */
-export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub): Promise<number> {
-  if (ends.length === 0) return 0;
+export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub, also: RowWrites = []): Promise<number> {
+  if (ends.length === 0) {
+    if (also.length) await retryRows(db, () => queryDb(db).batch(also, { rows: true }));
+    return 0;
+  }
   const q = queryDb(db);
   const at = now();
   const byId = new Map(ends.map((e) => [e.id, e]));
@@ -167,20 +175,26 @@ export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub): Promise
     .set((eb: kx.Eb) => ({ ...Object.fromEntries(set.map((c) => [c, eb.ref(`v.${c}`)])), progress: null }))
     .where((eb: kx.Eb) => eb.and([eb("agent_runs.id", "=", eb.ref("v.id")), eb("agent_runs.state", "=", "running")]))
     .returning("agent_runs.id as id");
+  // Postgres: the compare-and-set and the upsert of the outputs of the runs it ended in one statement per 500 runs.
+  const pgStatement = (chunk: typeof rows) => {
+    const outs = chunk.flatMap((r) => (outputs.has(r.id) ? [{ run_id: r.id, output: outputs.get(r.id)! }] : []));
+    let stmt = (q.k as any).with("done", (k: any) => update(k, chunk));
+    if (outs.length) {
+      stmt = stmt.with("t", (k: any) => k.insertInto("main.agent_run_texts").columns(["run_id", "output"])
+        .expression(k.selectFrom(kx.blobTable(db, outs, { run_id: "bigint", output: "bytea" }, "o")).innerJoin("done", "done.id", "o.run_id").select(["o.run_id", "o.output"]))
+        .onConflict((oc: any) => oc.column("run_id").doUpdateSet(kx.excluded(["output"]))));
+    }
+    return stmt.selectFrom("done").select("id") as Compilable<{ id: number }>;
+  };
+  if (db.dialect === "postgres" && also.length) {
+    // One batch: the runs' statements, then the caller's.
+    const out = await retryRows(db, () => q.batch([...parts.map(pgStatement), ...also], { rows: true }));
+    return out.slice(0, parts.length).reduce((n, r) => n + r.rows.length, 0);
+  }
   if (db.dialect === "postgres") {
-    // Postgres: the compare-and-set and the upsert of the outputs of the runs it ended in one statement per 500 runs.
     return await retryRows(db, () => atomically(db, parts.length, async () => {
       let n = 0;
-      for (const chunk of parts) {
-        const outs = chunk.flatMap((r) => (outputs.has(r.id) ? [{ run_id: r.id, output: outputs.get(r.id)! }] : []));
-        let stmt = (q.k as any).with("done", (k: any) => update(k, chunk));
-        if (outs.length) {
-          stmt = stmt.with("t", (k: any) => k.insertInto("main.agent_run_texts").columns(["run_id", "output"])
-            .expression(k.selectFrom(kx.blobTable(db, outs, { run_id: "bigint", output: "bytea" }, "o")).innerJoin("done", "done.id", "o.run_id").select(["o.run_id", "o.output"]))
-            .onConflict((oc: any) => oc.column("run_id").doUpdateSet(kx.excluded(["output"]))));
-        }
-        n += (await q.all(stmt.selectFrom("done").select("id"))).length;
-      }
+      for (const chunk of parts) n += (await q.all(pgStatement(chunk))).length;
       return n;
     }));
   }
@@ -193,6 +207,7 @@ export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub): Promise
       const live = done.filter((d) => outputs.has(Number(d.id)));
       if (live.length) await recordTexts(db, live.map((d) => ({ runId: Number(d.id), output: outputs.get(Number(d.id))! })));
     }
+    for (const x of also) await q.run(x);
     return n;
   }));
 }

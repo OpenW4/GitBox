@@ -52,14 +52,30 @@ export async function finishRun(db: Db, id: number, e: RunEnd): Promise<void> {
  * (subagents included) and the harness's cost, or failed with the call's error. A run that already ended is left as it is.
  */
 export async function finishCallRun(db: Db, o: Outcome, summary?: string): Promise<void> {
-  if (o.state === "unclaimed" || o.runId === null) return;
-  if (o.state === "failed") return await finishRun(db, o.runId, { state: "failed", ...(o.tokens && { tokens: o.tokens }), error: scrubError(o.error), summary: "failed" });
+  const e = callRunEnd(o, summary);
+  if (e) await finishRun(db, e.id, e);
+}
+
+/**
+ * finishCallRun with `also`, the caller's row writes that go with it (a turn's record of its reply, src/task/session.ts), in one
+ * write: on Postgres one round trip.
+ */
+export async function finishCallRunWith(db: Db, o: Outcome, also: inference.RowWrites): Promise<void> {
+  const e = callRunEnd(o);
+  await inference.finishRuns(db, e ? [e] : [], scrub, also);
+  if (e) setImmediate(runEnded);
+}
+
+/** The end of the run that a remote call's lease opened, from the outcome its caller read; null when it opened none. */
+function callRunEnd(o: Outcome, summary?: string): ModuleRunEnd | null {
+  if (o.state === "unclaimed" || o.runId === null) return null;
+  if (o.state === "failed") return { id: o.runId, state: "failed", ...(o.tokens && { tokens: o.tokens }), error: scrubError(o.error), summary: "failed" };
   const parts = o.byModel ? Object.values(o.byModel) : [o.usage];
   const sum = (k: "input" | "output" | "cacheRead" | "cacheWrite") => parts.reduce((a, u) => a + u[k], 0);
-  await finishRun(db, o.runId, {
-    state: "done", tokens: { input: sum("input"), output: sum("output"), cacheRead: sum("cacheRead"), cacheWrite: sum("cacheWrite") }, costUsd: o.costUsd,
+  return {
+    id: o.runId, state: "done", tokens: { input: sum("input"), output: sum("output"), cacheRead: sum("cacheRead"), cacheWrite: sum("cacheWrite") }, costUsd: o.costUsd,
     summary: summary ?? (o.turns !== null ? `answered in ${o.turns} turns` : "answered"), output: o.text,
-  });
+  };
 }
 
 export type { RunRecord };
