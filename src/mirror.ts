@@ -1799,6 +1799,8 @@ export function syncChores(db: Db, querier: Querier, client: { remaining: number
     chore("releases", async () => Number(await (await import("./downloads/poll.ts")).pollReleasesIfDue(db, undefined, Date.now(), (l) => console.log(l)))),
     // GitHub App installations on accounts that are not allowed owners.
     chore("github app: sweep", async () => Number(await (await import("./github/allowed-owners.ts")).sweepInstallationsIfDue(db))),
+    // The cached clones' compaction: git's automatic gc is off for them (src/github/compact.ts). Last, as it may run for minutes.
+    chore("git: compact", async () => (await import("./github/compact.ts")).compactClones((l) => console.log(l))),
   ];
 }
 

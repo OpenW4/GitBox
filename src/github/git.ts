@@ -51,6 +51,10 @@ export const HARDENING = [
   // A fetch keeps what it receives as one pack, installed whole: a fetch killed mid-write leaves nothing, where loose objects
   // (git's default for small fetches) can leave a commit without the trees and blobs under it.
   "-c", "fetch.unpackLimit=1",
+  // AutoCraft compacts the clones itself (compact.ts). git's automatic gc runs detached: ended with its process's pod, it leaves a
+  // gc.pid that holds the next one off for hours, and the packs pile up.
+  "-c", "gc.auto=0",
+  "-c", "maintenance.auto=false",
   "-c", "diff.external=",
   "-c", "credential.helper=",
   "-c", "credential.helper=!gh auth git-credential",
@@ -89,9 +93,9 @@ export class Git {
    * git in the bare repository; `env` adds to the locked-down environment. With `app` the credentials are
    * the installation token's (`app.env` is the child's whole environment) instead of the box account's.
    */
-  async git(args: string[], opts: { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> } } = {}): Promise<ExecResult> {
+  async git(args: string[], opts: { input?: string; env?: Record<string, string>; app?: { env: Record<string, string> }; timeoutMs?: number } = {}): Promise<ExecResult> {
     const app = opts.app;
-    const timeoutMs = NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined;
+    const timeoutMs = opts.timeoutMs ?? (NETWORK.has(args[0] ?? "") ? NETWORK_GIT_TIMEOUT_MS : undefined);
     const go = () => app
       ? this.run("git", [...HARDENING, ...APP_CREDENTIAL_ARGS, ...args], { cwd: this.dir, input: opts.input, env: { ...app.env, ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, replaceEnv: true, timeoutMs })
       : this.run("git", [...HARDENING, ...args], { cwd: this.dir, input: opts.input, env: { ...GIT_ENV, ...gitDirEnv(this.dir), ...opts.env }, timeoutMs });
@@ -151,7 +155,7 @@ export class Git {
   }
 
   /** Like git(), failing on a non-zero exit; a command ended by a signal throws GitKilledError. */
-  async must(args: string[], opts: { input?: string; env?: Record<string, string> } = {}): Promise<string> {
+  async must(args: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
     const r = await this.git(args, opts);
     if (r.signal) throw new GitKilledError(`git ${args[0]} failed: ${failReason(r)}`);
     if (r.code !== 0) throw new Error(`git ${args[0]} failed: ${failReason(r)}`);
