@@ -566,7 +566,7 @@ export const STEPS: StepDef[] = [
     run: async (ctx) => {
       const { taskStep } = await import("./core-steps.ts");
       const login = typeof ctx.params.login === "string" ? ctx.params.login : undefined;
-      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), ...(login !== undefined && { login }), job: { id: ctx.job.id, resumes: ctx.job.resumes }, ...(ctx.job.requestedAt !== undefined && { queuedAt: ctx.job.requestedAt }), log: ctx.log });
+      const r = await taskStep(ctx.db, new Date().toISOString(), undefined, { taskId: Number(ctx.params.task), ...(login !== undefined && { login }), ...(typeof ctx.params.repo === "string" && Number.isInteger(Number(ctx.params.number)) && { item: { repo: ctx.params.repo, number: Number(ctx.params.number) } }), job: { id: ctx.job.id, resumes: ctx.job.resumes }, ...(ctx.job.requestedAt !== undefined && { queuedAt: ctx.job.requestedAt }), log: ctx.log });
       ctx.acted(r.did);
       return r.note ?? (r.did ? `task ${ctx.params.task} ran` : `task ${ctx.params.task} had nothing to run`);
     },

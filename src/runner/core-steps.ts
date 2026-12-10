@@ -15,6 +15,8 @@ import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { handLate } from "../task/kinds/implement.ts";
 import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
+import * as kx from "../db/kx.ts";
+import type { ColumnRead } from "../db/kx.ts";
 import { itemId, refs, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
@@ -39,7 +41,7 @@ import { probedLayers, probeLayers } from "../effects/infra.ts";
 import { anyItemChangedSince, infraWaitLayers, itemsInStates, loadItemRows, mergeQueueRepos, waitsDue } from "../data/item/index.ts";
 import { overdueNotices } from "../item/notices.ts";
 import { dueEffects, insertEffects } from "../data/effects/index.ts";
-import { claimRun, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobRows } from "../data/task/index.ts";
+import { claimRun, nextRunId, setTaskRestricted, endedRunsOfRunningTasks, endRun, liveRuns, loadPassRecord, loadTask, pruneStages, queuedRouteCandsOfColumn, queuedRouteCandsQuery, takeOverRun, taskJobColumns, taskJobRows, taskJobRowsOf, type TaskJobRows } from "../data/task/index.ts";
 import { configOf, freshConfig, loadTrackedRepos, SETTINGS, writeSetting } from "../data/control/index.ts";
 import { activeBatchRepos } from "../data/merge/index.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
@@ -79,6 +81,11 @@ export type StepOptions = {
    * there (claimableOn) instead of routing every queued task. Absent: a job queued without it, which routes the queue.
    */
   login?: string;
+  /**
+   * The item of the task job's task (the job's params). With `login`, the job's first statement reads its task, the task's runs,
+   * the core switch and the claim's check with the item's facts (startRead).
+   */
+  item?: ItemKey;
   log?: (line: string) => void;
   /**
    * True once the job used its slice of its deadline (src/runner/steps.ts StepContext.timeUp): the effects step then starts no
@@ -328,10 +335,11 @@ async function claimable(db: Db, now: string, only?: number): Promise<Claimable[
  * None when any of that fails: the task stays queued with the wait its item has, for the schedule's next routing pass. `known`: the
  * task as the job read it; while it is queued, its item lets the whole check be read with the item's facts (claimRead).
  */
-async function claimableOn(db: Db, now: string, taskId: number, login: string, known?: Task | null): Promise<Claimable[]> {
-  // With the facts statement, a task read as queued: the check comes with its item's facts load (claimRead).
+async function claimableOn(db: Db, now: string, taskId: number, login: string, known?: Task | null, started?: ClaimLoaded | null): Promise<Claimable[]> {
+  // With the facts statement, a task read as queued: the check comes with its item's facts load (claimRead), or with the job's
+  // first statement, which read the task with them (startRead).
   if (known?.state === "queued") {
-    const read = await claimRead(db, now, known, login);
+    const read = started ? claimOf(started, now, known, login) : await claimRead(db, now, known, login);
     if (read) return read;
   }
   const [cand] = await queuedCands(db, now, { taskId });
@@ -359,12 +367,40 @@ type Claimable = { task: Task; login: string; pre: Preload | null; envs?: EnvRec
  * facts statement or when the read fails: the caller reads as claimableOn does.
  */
 async function claimRead(db: Db, now: string, task: Task, login: string): Promise<Claimable[] | null> {
-  const loaded = await preloadFactsMany(db, [task.item], now, { deps: { with: { carry: { cand: queuedRouteCandsQuery(db, { taskId: task.id }) }, fresh: ["route", "envs"] } } })
+  const loaded = await claimLoad(db, now, task.id, task.item);
+  return loaded ? claimOf(loaded, now, task, login) : null;
+}
+
+type ClaimLoaded = NonNullable<Awaited<ReturnType<typeof preloadFactsMany>>>;
+
+/**
+ * The facts load of task `taskId`'s item whose statement also reads the task's candidate row, the routing view and the environments
+ * afresh, and the columns in `carry`. Null when it fails: the caller reads as without it.
+ */
+async function claimLoad(db: Db, now: string, taskId: number, item: ItemKey, carry: Readonly<Record<string, ColumnRead>> = {}): Promise<ClaimLoaded | null> {
+  return await preloadFactsMany(db, [item], now, { deps: { with: { carry: { ...carry, cand: queuedRouteCandsQuery(db, { taskId }) }, fresh: ["route", "envs"] } } })
     .catch((e: unknown) => {
-      console.error(`core: claim read of task ${task.id} failed: ${e instanceof Error ? e.message : String(e)}`);
+      console.error(`core: claim read of task ${taskId} failed: ${e instanceof Error ? e.message : String(e)}`);
       return null;
     });
-  if (!loaded) return null;
+}
+
+/**
+ * A bound task job's first statement (StepOptions.item): its task with the task's runs and the core switch (taskJobRows), with
+ * its item's facts load for the claim's check (claimLoad), so a job that claims reads once before its claim's write. Null when the
+ * load fails or does not carry the rows (no facts statement): the job reads its task alone.
+ */
+async function startRead(db: Db, now: string, taskId: number, item: ItemKey): Promise<{ rows: TaskJobRows; loaded: ClaimLoaded } | null> {
+  const loaded = await claimLoad(db, now, taskId, item, taskJobColumns(db, taskId, [SETTINGS.coreV2.name]));
+  const carried = loaded?.pre.g?.withRead?.rows;
+  if (!loaded || !carried?.task || !carried.settings) return null;
+  const col = (name: string): Record<string, unknown>[] => [...(kx.columnRows(carried[name]) ?? [])];
+  const rows = taskJobRowsOf({ task: col("task"), live: col("live"), ended: col("ended"), settings: col("settings") });
+  return rows.task && itemId(rows.task.item) === itemId(item) ? { rows, loaded } : null;
+}
+
+/** claimableOn over `loaded` (claimLoad); null when it read no routing view: the caller reads as claimableOn does. */
+function claimOf(loaded: ClaimLoaded, now: string, task: Task, login: string): Claimable[] | null {
   const g = loaded.pre.g;
   if (!g?.withRead?.route) return [];
   const [cand] = queuedCandsOf(queuedRouteCandsOfColumn(g.withRead.rows.cand), now, g.tracked, g.cfg.pipelineEnabled, g.quiet);
@@ -398,7 +434,8 @@ async function claimRead(db: Db, now: string, task: Task, login: string): Promis
 export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o: StepOptions = {}): Promise<StepReport> {
   // A task job reads its task, the task's runs and the core switch in one statement. What it reads after a write of its own (a
   // lost end sent again, a run lost) it reads again.
-  const first = o.taskId !== undefined ? await taskJobRows(db, o.taskId, [SETTINGS.coreV2.name]) : null;
+  const started = o.taskId !== undefined && o.login !== undefined && o.item ? await startRead(db, now, o.taskId, o.item) : null;
+  const first = started?.rows ?? (o.taskId !== undefined ? await taskJobRows(db, o.taskId, [SETTINGS.coreV2.name]) : null);
   if (!(first ? configOf(first.settings).coreV2 : await coreOn(db))) return OFF;
   if (o.taskId !== undefined) parkAlso([wakeKey.task(o.taskId)]);
   const clock = deps?.now ?? wall;
@@ -438,7 +475,7 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
   const own = o.taskId;
   const claims = own === undefined ? await claimable(db, now)
     : work.some(({ task }) => task.id === own) ? []
-    : o.login !== undefined ? await claimableOn(db, now, own, o.login, await taskOf(own))
+    : o.login !== undefined ? await claimableOn(db, now, own, o.login, await taskOf(own), wrote ? null : started?.loaded)
     : (await taskOf(own))?.state === "queued" ? await claimable(db, now, own) : [];
   for (const { task: routed, login, pre, envs, restricted } of claims) {
     // The routing reads tasks without their instruction (queuedRouteCands): the run gets the whole task.
@@ -509,11 +546,13 @@ export async function claim(db: Db, task: Task, login: string, at: string, given
   const pre = await prepared(db, task.item, at, given);
   const run = await db.write(async () => {
     full = false;
-    if (!(await workspaceSlotFree(db, task.item, Date.parse(at), task.pushes, envs))) {
+    // The run's id is taken in the slot check's message, so the claim's insert can go with the reduce's reads.
+    const [free, id] = await Promise.all([workspaceSlotFree(db, task.item, Date.parse(at), task.pushes, envs), nextRunId(db)]);
+    if (!free) {
       full = true;
       return null;
     }
-    const r = await claimRun(db, task.id, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at });
+    const r = await claimRun(db, task.id, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at }, { id });
     if (!r) return null;
     // The route decides whether this try runs on the starter's restricted Task Runner (src/remote/restricted.ts).
     if (restricted || task.restricted) await setTaskRestricted(db, task.id, restricted);
