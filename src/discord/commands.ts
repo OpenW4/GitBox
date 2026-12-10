@@ -7,7 +7,7 @@ import type { Call, Interactions } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { forgetReporter } from "./file-issue.ts";
 import { forgetVerifyRows } from "../data/discord/index.ts";
-import { removeRestricted } from "../remote/restricted.ts";
+import { removeRestricted, removeUnlinked } from "../remote/restricted.ts";
 import { forgetLink, loginOf, mayCommand, redeemLinkCode } from "./links.ts";
 import { t } from "../i18n/index.ts";
 import type { ReadDeps } from "../commands/read.ts";
@@ -211,15 +211,18 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
     if (!code) return void (await call.edit({ content: "Link needs the option code." }));
     const login = await redeemLinkCode(db, keys, code, call.userId);
     if (!login) return void (await call.edit({ content: "That code is not valid, was already used, or has expired." }));
-    await audit(db, login, "discord-link", login);
+    // A restricted Task Runner the account connected for another login ends with that login's link.
+    const runners = await removeUnlinked(db, keys.hash("author", call.userId));
+    await audit(db, login, "discord-link", login, runners.length ? { runners: runners.length } : undefined);
     await call.edit({ content: `Linked to ${plain(login)}` });
   });
   ix.command("autocraft account unlink", null, async (call) => {
-    const n = call.userId ? await forgetLink(db, keys, call.userId) : 0;
+    const forgot = call.userId ? await forgetLink(db, keys, call.userId) : { links: 0, runners: [] };
+    const n = forgot.links;
     const signedIn = call.userId ? await forgetReporter(db, keys.hash("author", call.userId)) : false;
     const verify = call.userId ? await forgetVerifyRows(db, keys.hash("author", call.userId)) : 0;
     // A restricted Task Runner holds only while its Discord account stays linked: it goes, with its posting authorization.
-    const runners = call.userId ? (await removeRestricted(db, keys.hash("author", call.userId))).length : 0;
+    const runners = forgot.runners.length + (call.userId ? (await removeRestricted(db, keys.hash("author", call.userId))).length : 0);
     if (n || signedIn || verify || runners) await audit(db, "discord", "discord-unlink", null, { by: "discord", link: n > 0, signedIn, verify, runners });
     await call.edit({ content: n || signedIn || verify || runners ? "Unlinked." : "This Discord account is not linked." });
   });

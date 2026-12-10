@@ -130,8 +130,14 @@ export type RunnerSnapshot = {
    * The restricted Task Runners (src/remote/restricted.ts), apart from `runners`, so no routing, room or listing of shared runners sees
    * them; absent: none read. `reviewMarks`: the review-channel mark of each item whose review a review channel started, by `repo#number`.
    */
-  restricted?: RunnerRow[]; reviewMarks?: ReadonlyMap<string, { login: string; at: string }>;
+  restricted?: RunnerRow[]; reviewMarks?: ReadonlyMap<string, ReviewChannelMark>;
 };
+/**
+ * An item's review-channel mark (data/discord reviewChannelMarks): who started its review there, and when. `counted`: whether that start
+ * counts toward its poster's daily limit of reviews on shared Task Runners (`discord_review_starts.shared`; true when its row is older
+ * than the limit's window, where it would count for nothing); `used`: how many of the poster's starts in the window count.
+ */
+export type ReviewChannelMark = { login: string; at: string; counted?: boolean; used?: number };
 export type LiveLease = {
   id: number; jobId: number | null; runId: number | null; login: string; promptId: string; items: ItemRef[]; repo: string | null; root: string | null;
   /** The repos the call names for eligibility (callRepos): its stored list, else its items' repos and its job's repo. */

@@ -15,7 +15,7 @@ import { TURN_LIMIT_SUBTYPE } from "./turn-limit.ts";
 import { scrub } from "../runner/scrub.ts";
 import { remoteToolRows } from "../agents/tools.ts";
 import { setting, SETTINGS } from "../data/control/index.ts";
-import { loadPublicNamesOf } from "../data/discord/index.ts";
+import { loadPublicNamesOf, pruneReviewStarts } from "../data/discord/index.ts";
 import { CALL_WAIT_LIMIT, onWake, wakeKey, wakeListening } from "../data/jobs/index.ts";
 import * as runners from "../data/runners/index.ts";
 import { LEASE_IDLE_MS } from "../data/runners/index.ts";
@@ -203,9 +203,13 @@ export async function expireLeases(db: Db, nowMs: number = Date.now(), id?: numb
   await runners.expireLeases(db, { now: nowMs, ...(id !== undefined && { ids: [id] }) });
 }
 
-/** Deletes ended calls, finished check relays, lease tombstones, drops and cool-offs that no longer count, and the last status of deleted tokens. The dashboard runs it once a minute. */
+/**
+ * Deletes ended calls, finished check relays, lease tombstones, drops and cool-offs that no longer count, the last status of deleted
+ * tokens, and review-channel starts and marks past the daily limit's window. The dashboard runs it once a minute.
+ */
 export async function pruneRemote(db: Db, nowMs: number = Date.now()): Promise<void> {
   await runners.pruneRemote(db, nowMs);
+  await pruneReviewStarts(db, nowMs);
   await pruneLiveEvents(db, nowMs);
 }
 

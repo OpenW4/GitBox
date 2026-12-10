@@ -44,7 +44,8 @@ export async function loadEvalFacts(db: Db, o: { sinceMs: number; mergedSinceMs:
     q.all(q.k.selectFrom("build_tasks as b").crossJoin(planName.from).select(["b.id", planName.value.as("name")]).where(buildsWhere)),
     q.all(q.k.selectFrom("task_runs as r").innerJoin("tasks as t", "t.id", "r.task_id")
       .select(["r.id", "r.task_id", "t.kind", "t.repo", "t.number", "r.try", "r.claimed_at", "r.ended_at", "r.end_kind", "r.outcome", "r.layer", "r.error", "r.workspace_id", "r.first_call_id", "t.state"])
-      .where("r.claimed_at", ">=", since)),
+      // A try on its starter's restricted Task Runner is left out: its error is that runner's own text (src/remote/restricted.ts).
+      .where("r.claimed_at", ">=", since).where("r.restricted", "=", 0)),
   ]));
   const num = (v: string | number | null): number | null => (v === null || !/^\d+$/.test(String(v)) ? null : Number(v));
   const recent = builds.filter((b) => (b.claimed_at ?? "") >= since || (b.ended_at ?? "") >= since).map((b) => Number(b.id));
@@ -103,7 +104,10 @@ export async function loadMonitorFacts(db: Db, o: { nowMs: number }): Promise<Mo
     q.all(q.k.selectFrom("merge_batches").select(["id", "repo", "created_at", "updated_at"]).where("state", "=", "merged").where("updated_at", ">=", week)),
     q.all(q.k.selectFrom("merge_ejections").select(["id", "repo", "number", "batch_id", "at", "reason"]).where("at", ">=", day)),
     q.all(q.k.selectFrom("questions as qu").leftJoin("tasks as t", "t.id", "qu.task_id").select(["qu.id", "qu.repo", "qu.number", "qu.kind", "qu.task_id", "t.kind as task_kind", "qu.text", "qu.asked_at", "qu.state", "qu.withdrawn_at"]).where("qu.asked_at", ">=", day)),
-    q.all(q.k.selectFrom("agent_runs").select(["id", "step", "harness", "provider", "prompt_id", "state", "started_at", "ended_at", "error"]).where((eb) => eb.or([eb("started_at", ">=", day), eb("state", "=", "running")]))),
+    q.all(q.k.selectFrom("agent_runs").select(["id", "step", "harness", "provider", "prompt_id", "state", "started_at", "ended_at", "error"]).where((eb) => eb.or([eb("started_at", ">=", day), eb("state", "=", "running")]))
+      // A run of a restricted review's call is left out: its error is that restricted Task Runner's own text (src/remote/restricted.ts). The call
+      // row is still there: calls are kept a day past their end (calls-expiry.ts), and every run read here is running or started within the day.
+      .where((eb) => eb.or([eb("call_id", "is", null), eb.not(eb.exists(eb.selectFrom("remote_calls as c").select(eb.lit(1).as("one")).whereRef("c.id", "=", "agent_runs.call_id").where("c.restricted", "=", 1)))]))),
     q.all(q.k.selectFrom("remote_calls").select(["id", "step", "prompt_id", "repo", "leased_at", "started_at", "timeout_ms", "lease_timeout_ms", "items"]).where("state", "=", "leased")),
     q.all(q.k.selectFrom("tasks as t").leftJoin("task_runs as r", (j) => j.onRef("r.task_id", "=", "t.id").on("r.ended_at", "is", null))
       .select(["t.id", "t.repo", "t.number", "t.kind", "t.state", "t.created_at", "t.infra_failures", "t.head_at_start", "r.id as run_id", "r.claimed_at"]).where(kx.inList(db, "t.state", ["queued", "running"]))),
