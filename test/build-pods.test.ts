@@ -5,19 +5,21 @@
 // producer's pod gets the cache's write credentials and the signing key only where it needs them, and only it takes warm builds;
 // a running step's output reaches the task log while it runs, each line once across a runner restart.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, beforeEach, test } from "node:test";
 import { decodeManifest, encodeManifest, makeHeader } from "../src/warm/manifest.ts";
-import { authenticate, createEnv, kubeReport } from "../src/build/envs.ts";
+import { authenticate, createEnv, kubeReport, updateEnv } from "../src/build/envs.ts";
 import { deleteSetting, writeSetting } from "../src/data/control/index.ts";
 import { KubeError, type CapacityApi, type ExecResult, type KNode, type KPod, type KPvc, type KResourceQuota, type KubeApi } from "../src/build/kube-api.ts";
 import { podLimits, podRequest } from "../src/build/capacity.ts";
 import { launcherPass, LauncherState, MAX_RESTARTS } from "../src/build/launcher.ts";
 import { computeChecks } from "../src/health-checks.ts";
-import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, taskLimits, taskRequest, type Prepared } from "../src/build/pods.ts";
-import { claim, createTask, getTask, warmKeyOf } from "../src/build/tasks.ts";
-import { setWarmTarget } from "../src/build/sizing.ts";
+import { BUILD_CLASSES, DEFAULT_SETTINGS, groupsOf, PENDING_LIMIT_MS, PREFER_WORKERS, preferWorkers, kubeCapabilities, parseSettings, quantity, stepPod, taskLimits, taskRequest, type Prepared, missingNamesOf, PACKAGES_CHECK, parsePackagesMissing } from "../src/build/pods.ts";
+import { claim, createTask, getTask, sourceRefusalOf, warmKeyOf } from "../src/build/tasks.ts";
+import { podPhase } from "../src/worker/pod.ts";
+import { clearBuildSize, setBuildSize, setWarmTarget } from "../src/build/sizing.ts";
 import { stepLines } from "../src/autoci/report.ts";
 import { changeWarmRepos, queueWarm, recordWarmBytes, WARM_PRODUCER_REV, warmPass } from "../src/build/warm-queue.ts";
 import { createWorkspace } from "../src/build/workspaces.ts";
@@ -247,6 +249,40 @@ test("a failing step ends the task without running later pods", async () => {
   assert.equal(kube.pods.size, 0);
 });
 
+test("a toolchain image that lacks packages the CI gate installs ends the task with a summary naming the toolchain, the image and the packages", async () => {
+  // The check's own output, with a dpkg-query that knows no package, is what the launcher reads.
+  const bin = join(dir, "packages-check");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "dpkg-query"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  // The kubelet's termination-log file is the host's own where it exists: the check writes a temp file instead.
+  const script = PACKAGES_CHECK.replaceAll("/dev/termination-log", join(bin, "termination-log"));
+  const check = spawnSync("/bin/sh", ["-c", script, "check", "ffmpeg", "libfoo-dev"], { env: { PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
+  assert.equal(check.status, 3);
+  assert.deepEqual(missingNamesOf(check.stderr), ["ffmpeg", "libfoo-dev"], check.stderr);
+
+  const run = async (message: string) => {
+    const id = await createTask(db, { step: "gate-lint", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "build", cmd: ["cargo", "build"], network: "none", timeoutSec: 600 }] });
+    await pass();
+    kube.end(kube.only(id));
+    await pass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: JSON.stringify({ ok: true, env: {}, mounts: [], packages: ["ffmpeg", "pkg-config"], checkouts: [] }) } });
+    await pass();
+    const pod = kube.only(id);
+    assert.ok(pod.spec.initContainers.some((x: { name: string }) => x.name === "packages"), "the first step pod checks the packages");
+    kube.end(pod, { packages: { exitCode: 3, message } });
+    await pass();
+    return (await getTask(db, id))!;
+  };
+  const lacking = await run("packages missing: ffmpeg\n");
+  assert.equal(lacking.state, "failed");
+  assert.deepEqual(lacking.results, []);
+  assert.deepEqual(parsePackagesMissing(lacking.summary), { toolchain: "rust-stable", image: "rust-stable:test", packages: ["ffmpeg"] }, lacking.summary ?? "");
+  // A message of another form (an image of an older release) keeps the text it says.
+  const other = await run("the toolchain image lacks packages the CI gate installs: ffmpeg");
+  assert.equal(parsePackagesMissing(other.summary), null, other.summary ?? "");
+  assert.match(other.summary ?? "", /ffmpeg/);
+});
+
 test("the steps of a parallel run are one pod's concurrent containers; the next step waits for all of them, and a failure in any one fails the task", async () => {
   const plan = [
     { name: "fetch deps", cmd: ["cargo", "fetch"], network: "fetch" as const, timeoutSec: 600 },
@@ -472,6 +508,47 @@ test("a memory-short pinned stage whose steps fit a node only without the in-mem
   await d.close();
 });
 
+test("under cluster capacity, a step whose request is above a node's room or the quota's hard requests.cpu runs with its request capped to them", async () => {
+  // A test step sized from the CPU request, with no history, asks for more than the environment's cpuRequest.
+  // With a Postgres sidecar, the sidecar runs beside the step within the same reservation.
+  const cpuRequest = quantity(DEFAULT_SETTINGS.cpuRequest);
+  const runCapped = async (room: number, postgres: boolean) => {
+    const requires = { os: "linux" as const, toolchains: ["rust-stable"], ...(postgres ? { services: ["postgres"] } : {}) };
+    const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true, ...(postgres ? { postgres: true } : {}) }] });
+    await capacityPass();
+    assert.equal((await queued(id)).state, "running", "it fits at the environment's cpuRequest, so it is not too large");
+    kube.end(kube.only(id));
+    await capacityPass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+    await capacityPass();
+    const spec = kube.only(id).spec as { containers: { name: string; resources: { requests: { cpu: string } } }[]; initContainers?: { restartPolicy?: string; resources: { requests: { cpu: string } } }[] };
+    const step = spec.containers.find((c) => c.name.startsWith("step-"))!;
+    const want = quantity(step.resources.requests.cpu);
+    assert.ok(want <= room, "the step container's request fits the room");
+    assert.ok(want > cpuRequest, "and keeps what the room holds above the cpuRequest");
+    const running = [...spec.containers, ...(spec.initContainers ?? []).filter((c) => c.restartPolicy === "Always")];
+    assert.equal(running.length, postgres ? 2 : 1, postgres ? "the sidecar runs beside the step" : "the step runs alone");
+    assert.ok(running.reduce((n, c) => n + quantity(c.resources.requests.cpu), 0) <= room, "the pod's running containers fit it too");
+    await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+    for (let i = 0; i < 3 && kube.pods.size; i++) await capacityPass();
+    assert.equal(kube.pods.size, 0);
+  };
+  await updateEnv(db, "pods", { settings: { postgresImage: "postgres:18@sha256:" + "0".repeat(64) } }, "op");
+  for (const postgres of [false, true]) {
+    const nodeRoom = 6;
+    kube.nodes = [node("node-a", String(nodeRoom))];
+    await runCapped(nodeRoom, postgres);
+
+    const quotaCpu = 5;
+    kube.nodes = [node("node-a", "64")];
+    kube.quotas = [{ metadata: { name: "q" }, status: { hard: { "requests.cpu": String(quotaCpu) }, used: { "requests.cpu": "0" } } }];
+    await runCapped(quotaCpu, postgres);
+    kube.quotas = [];
+  }
+  await updateEnv(db, "pods", { settings: { postgresImage: null } }, "op");
+  kube.nodes = [];
+});
+
 test("a task whose pod disappears is requeued once, then failed", async () => {
   const id = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
   await pass();
@@ -494,6 +571,63 @@ const queued = async (id: number) => (await db.get(db.k.selectFrom("build_tasks"
 const runOf = async (id: number) => await db.get(db.k.selectFrom("build_pod_runs").select(["stage", "pod"]).where("task_id", "=", id));
 const simple = async () => await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
 const SOURCE_OK = JSON.stringify({ ok: true, env: {}, mounts: [], packages: [], checkouts: [] });
+
+test("a failed artifact upload after passing steps loses the task instead of marking it done", async () => {
+  const id = await createTask(db, {
+    step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] },
+    plan: [{ name: "test", cmd: ["cargo", "test"], network: "none", timeoutSec: 600, artifacts: ["report.json"] }],
+  });
+  try {
+    await pass();
+    kube.end(kube.only(id));
+    await pass();
+    kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+    await pass();
+    kube.end(kube.only(id));
+    await pass();
+    const upload = kube.only(id);
+    assert.equal(upload.metadata.labels!["craft.build/network"], "api");
+    kube.end(upload, { upload: { exitCode: 1 } });
+    await pass();
+    // Upload failure after passing steps loses the task: requeued and claimed again, never done.
+    assert.equal((await getTask(db, id))!.state, "running");
+    assert.equal((await queued(id)).attempts, 2);
+  } finally {
+    await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", id));
+    await pass();
+  }
+  assert.equal(kube.pods.size, 0);
+  assert.equal(kube.pvcs.size, 0);
+});
+
+test("a failed artifact upload after a failed step keeps the step failure instead of losing the task", async () => {
+  const id = await createTask(db, {
+    step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] },
+    plan: [{ name: "test", cmd: ["cargo", "test"], network: "none", timeoutSec: 600, artifacts: ["report.json"] }],
+  });
+  await pass();
+  kube.end(kube.only(id));
+  await pass();
+  kube.end(kube.only(id), { source: { exitCode: 0, message: SOURCE_OK } });
+  await pass();
+  kube.end(kube.only(id), { "step-0": { exitCode: 2 } });
+  await pass();
+  const upload = kube.only(id);
+  kube.end(upload, { upload: { exitCode: 1 } });
+  await pass();
+  const t = (await getTask(db, id))!;
+  assert.equal(t.state, "failed");
+  assert.equal((await queued(id)).attempts, 1, "not requeued when a step already failed");
+  assert.equal(t.results.length, 1);
+  assert.equal(t.results[0]!.exitCode, 2);
+  assert.match(t.summary ?? "", /test.*2/);
+  assert.doesNotMatch(t.summary ?? "", /artifact upload failed/);
+  const log = (await db.all(db.k.selectFrom("build_task_logs").select(["step", "chunk"]).where("task_id", "=", id).orderBy("seq")))
+    .filter((r) => r.step === "artifacts").map((r) => r.chunk).join("");
+  assert.match(log, /artifact upload failed/);
+  assert.equal(kube.pods.size, 0);
+  assert.equal(kube.pvcs.size, 0);
+});
 
 test("claims that cannot start go back to the queue without using an attempt", async () => {
   const a = await simple(), b = await simple();
@@ -693,15 +827,20 @@ test("under cluster capacity, a small task backfills behind a head that does not
 
 test("under cluster capacity, a head that only a cordoned node could run holds no room: the health text does not say so and a small task is claimed", async () => {
   const cordoned = { ...node("node-big", "64"), spec: { unschedulable: true } };
-  kube.nodes = [node("node-a", "6"), cordoned];
+  const small8 = { ...node("node-a", "6"), status: { conditions: [{ type: "Ready", status: "True" }], allocatable: { cpu: "6", memory: "8Gi" } } };
+  kube.nodes = [small8, cordoned];
+  await db.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('big-app', 1)");
+  await putRepos(db, { name: "big-app", visibility: "public" });
+  await setBuildSize(db, "big-app", quantity("12Gi"), null, "op");
   const reserveMinutes = 30;
   await writeSetting(db, "build_head_reserve_minutes", String(reserveMinutes));
   const health = async () => JSON.parse((await db.get(db.k.selectFrom("build_envs").select("health").where("id", "=", "pods")))!.health ?? "null") as { text: string } | null;
   const a = await simple();
   await capacityPass();
   assert.equal((await queued(a)).state, "running");
-  // Sized from the CPU request, the head asks for more than node-a holds even when empty; only the cordoned node could run it.
-  const head = await createTask(db, { step: "verify", repo: "open-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "test", cmd: ["true"], network: "none", timeoutSec: 60, cpuFromRequest: true }] });
+  // With its step memory, even with its steps one at a time at the least a run reserves (CPU is capped to a node's room, memory
+  // is not), the head asks for more than node-a holds even when empty; only the cordoned node could run it.
+  const head = await createTask(db, { step: "verify", repo: "big-app", headSha: SHA, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
   await db.run(db.k.updateTable("build_tasks").set({ queued_at: new Date(clock - (reserveMinutes + 1) * 60_000).toISOString() }).where("id", "=", head));
   await db.run(db.k.updateTable("build_tasks").set({ state: "cancelled" }).where("id", "=", a));
   const small = await simple();
@@ -714,6 +853,7 @@ test("under cluster capacity, a head that only a cordoned node could run holds n
   await capacityPass();
   assert.equal(kube.pods.size, 0);
   await deleteSetting(db, "build_head_reserve_minutes");
+  await clearBuildSize(db, "big-app", "op");
   kube.nodes = [];
 });
 
@@ -1379,6 +1519,160 @@ test("every pod of a task uses the AutoCraft image its first pod had, though a d
   await run();
   assert.deepEqual(appImages(k.only(next)), ["autocraft@sha256:new"], "a task started after the deploy takes the new image");
   await d.close();
+});
+
+// ---- the source of a repo that is not public: AutoCraft's clone, never GitHub's anonymous download ----------------------------
+
+const gitIn = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" } }).trim();
+
+/** A fetch for the pod phases that fails the test on any request to GitHub and passes the rest (the worker API) through. */
+const noGithub = (async (input: string | URL | Request, init?: RequestInit) => {
+  const url = typeof input === "object" && "url" in input ? input.url : String(input);
+  if (/(^|\.)github\.com$/.test(new URL(url).hostname)) assert.fail(`the source was read from GitHub: ${url}`);
+  return await fetch(input, init);
+}) as typeof fetch;
+
+/** A database with `repos` tracked at their stored visibility, a Kubernetes environment and AutoCraft's clones under `fixups`. */
+async function cloneSetup(name: string, repos: Record<string, string>) {
+  const root = join(dir, name);
+  const fixups = join(root, "fixups");
+  mkdirSync(fixups, { recursive: true });
+  const d = await connectDb(":memory:");
+  await watchRepoOwners(d);
+  for (const [repo, visibility] of Object.entries(repos)) {
+    await d.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('${repo}', 1)`);
+    await putRepos(d, { name: repo, visibility });
+  }
+  await createEnv(d, { id: "pods", label: "Pods", kind: "kubernetes", slots: 4, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  const k = new FakeKube();
+  const st = new LauncherState();
+  const run = () => launcherPass({ db: d, api: k, defaultImage: null, log: () => {}, now: () => clock }, st);
+  const task = async (repo: string, head: string) => await createTask(d, { step: "smoke-test", repo, headSha: head, requires: { os: "linux", toolchains: ["rust-stable"] }, plan: [{ name: "t", cmd: ["true"], network: "none", timeoutSec: 60 }] });
+  const was = process.env.AUTOCRAFT_FIXUP_DIR;
+  process.env.AUTOCRAFT_FIXUP_DIR = fixups;
+  const close = async () => {
+    if (was === undefined) delete process.env.AUTOCRAFT_FIXUP_DIR;
+    else process.env.AUTOCRAFT_FIXUP_DIR = was;
+    await d.close();
+    await watchRepoOwners(db);
+  };
+  return { root, fixups, d, k, run, task, close };
+}
+
+/** The task and source phases of a task's pods on a scratch volume, as the task and source pods run them; the source pod's report. */
+async function podPhases(root: string, key: string, url: string) {
+  const work = join(root, "work");
+  mkdirSync(work, { recursive: true });
+  const message = join(root, "message");
+  const env = { AUTOCRAFT_POD_WORK: work, AUTOCRAFT_POD_MESSAGE: message };
+  assert.equal(await podPhase("task", { ...env, AUTOCRAFT_POD_KEY: key, AUTOCRAFT_WORKER_URL: url }, noGithub), 0, "the task pod reads its task");
+  const rc = await podPhase("source", env, noGithub);
+  return { work, rc, message: readFileSync(message, "utf8") };
+}
+
+test("a task of an internal repo gets its source from AutoCraft's clone, never from GitHub, and runs its first step", async () => {
+  const s = await cloneSetup("clone-source", { inner: "internal" });
+  try {
+    // AutoCraft's clone holds the commit: a file in a subdirectory and a relative symlink to it.
+    const src = join(s.root, "src");
+    mkdirSync(join(src, "sub"), { recursive: true });
+    gitIn(src, "init", "-q");
+    writeFileSync(join(src, "sub", "a.txt"), "inside\n");
+    symlinkSync("sub/a.txt", join(src, "link"));
+    gitIn(src, "add", "-A");
+    gitIn(src, "commit", "-qm", "c");
+    const head = gitIn(src, "rev-parse", "HEAD");
+    gitIn(s.root, "clone", "-q", "--bare", src, join(s.fixups, "inner"));
+
+    const id = await s.task("inner", head);
+    await s.run();
+    const taskPod = s.k.only(id);
+    const key = envOf(taskPod.spec.containers[0]).AUTOCRAFT_POD_KEY!;
+    const never = async () => assert.fail("the clone has the commit: nothing is fetched");
+    const w = await startWorkerServer({ db: s.d, listen: "127.0.0.1:0", repair: { fetch: never, commitFetch: never } });
+    let phases;
+    try {
+      phases = await podPhases(s.root, key, w.url);
+    } finally {
+      await w.close();
+    }
+    assert.equal(phases.rc, 0, phases.message);
+    assert.equal(readFileSync(join(phases.work, "src", "sub", "a.txt"), "utf8"), "inside\n", "the tree is unpacked at the volume's src, nothing stripped");
+    assert.ok(lstatSync(join(phases.work, "src", "link")).isSymbolicLink());
+    assert.deepEqual(readdirSync(phases.work).filter((f) => f.startsWith("source")), [], "the tar is gone once unpacked");
+
+    s.k.end(taskPod);
+    await s.run();
+    const sourcePod = s.k.only(id);
+    assert.equal(sourcePod.metadata.labels!["craft.build/stage"], "1");
+    s.k.end(sourcePod, { source: { exitCode: phases.rc, message: phases.message } });
+    await s.run();
+    const step = s.k.only(id);
+    assert.deepEqual(step.spec.containers.map((c: { name: string }) => c.name), ["step-0"], "the first step pod was created");
+    assert.equal((await getTask(s.d, id))!.state, "running");
+  } finally {
+    await s.close();
+  }
+});
+
+test("a private repo's commit that GitHub does not have ends the task as a source refusal of a missing commit", async () => {
+  const s = await cloneSetup("clone-missing", { secret: "private" });
+  try {
+    const head = "d".repeat(40);
+    const id = await s.task("secret", head);
+    await s.run();
+    const taskPod = s.k.only(id);
+    const asked: string[] = [];
+    const gone = async (_g: unknown, _repo: string, sha: string) => {
+      asked.push(sha);
+      throw new Error(`git fetch failed: fatal: remote error: upload-pack: not our ref ${sha}`);
+    };
+    const w = await startWorkerServer({ db: s.d, listen: "127.0.0.1:0", repair: { fetch: async () => assert.fail("no repair of a commit the clone lacks"), commitFetch: gone } });
+    let phases;
+    try {
+      phases = await podPhases(s.root, envOf(taskPod.spec.containers[0]).AUTOCRAFT_POD_KEY!, w.url);
+    } finally {
+      await w.close();
+    }
+    assert.deepEqual(asked, [head], "the clone fetched the commit first");
+    assert.equal(phases.rc, 1);
+    s.k.end(taskPod);
+    await s.run();
+    s.k.end(s.k.only(id), { source: { exitCode: phases.rc, message: phases.message } });
+    await s.run();
+    const t = (await getTask(s.d, id))!;
+    assert.equal(t.state, "failed");
+    assert.deepEqual(t.results, []);
+    const refusal = sourceRefusalOf(t);
+    assert.ok(refusal?.missing, t.summary ?? "");
+    assert.equal(s.k.pods.size, 0, "no step pod");
+  } finally {
+    await s.close();
+  }
+});
+
+test("only a public repo's task downloads its source from GitHub; a pod key reads only its own task's clone source", async () => {
+  const s = await cloneSetup("clone-which", { "open-lib": "public", inner: "internal", secret: "private" });
+  try {
+    const ids = { "open-lib": await s.task("open-lib", SHA), inner: await s.task("inner", SHA), secret: await s.task("secret", SHA) };
+    await s.run();
+    const w = await startWorkerServer({ db: s.d, listen: "127.0.0.1:0" });
+    try {
+      const keyOf = (id: number) => envOf(s.k.only(id).spec.containers[0]).AUTOCRAFT_POD_KEY!;
+      const read = async (id: number, path: string) => await fetch(`${w.url}${path}`, { headers: { authorization: `Bearer ${keyOf(id)}` } });
+      const taskOf = async (id: number) => (await (await read(id, "/worker/pod/task")).json()) as { source?: string; sourceUrl: string };
+      const open = await taskOf(ids["open-lib"]);
+      assert.equal(open.source, undefined);
+      assert.match(open.sourceUrl, /^https:\/\/codeload\.github\.com\//);
+      assert.equal((await taskOf(ids.inner)).source, "clone");
+      assert.equal((await taskOf(ids.secret)).source, "clone");
+      assert.equal((await read(ids.inner, `/worker/tasks/${ids.secret}/source`)).status, 403, "another task's source");
+    } finally {
+      await w.close();
+    }
+  } finally {
+    await s.close();
+  }
 });
 
 test("the worker preference joins a pod's anti-affinity and required node terms instead of replacing them", () => {

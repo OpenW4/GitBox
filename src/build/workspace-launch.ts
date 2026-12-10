@@ -1,4 +1,5 @@
-// The workspace half of the pod launcher: one pass every PASS_MS, per kubernetes environment, after the build-task pass.
+// The workspace half of the pod launcher: one pass every PASS_MS, per kubernetes environment, in a loop of its own beside the
+// build-task pass (src/build/launcher.ts runLauncherLoops), so a long build pass never holds up requested workspaces.
 //
 //   requested  → starting  volume and pod created when a workspace slot is free, item sessions' workspaces first, each group
 //                          in the order they were requested (state_at, then id: a resumed parked row queues behind a
@@ -42,10 +43,13 @@
 // background while requested), picks the node whose warm version its target starts from when it starts (`warm`), and
 // while seeding also copies in the gate's extra checkouts and sets the checkout's mtimes.
 // The pool's size: `workspaceSlots` under capacity `fixed`. Under `cluster`, the workspaces holding a pod plus how many more
-// fit on the nodes and in the quota, read from the build pass's capacity view (src/build/launcher.ts sharedCapacity, so
-// builds and workspaces book the same room), with `workspaceSlots` as the ceiling; it stays where it is while one of the
-// pool's pods is Unschedulable. The pass stores it on the environment (reported_workspace_slots, read by the claim's slot
-// check through workspaceSlotsOf) and sends a capacity-freed re-check when it grows.
+// fit on the nodes and in the quota, read from a capacity view read fresh each workspace pass, never older than the pass
+// (src/build/launcher.ts sharedCapacity over workspaceReads), with `workspaceSlots` as the ceiling. So that builds and
+// workspaces book the same room, the view takes build runs' stored reservations off their nodes and holds the room of the
+// build queue's waiting heads, and each loop's pod comes off the other's views while it is created (launcher.ts book). The
+// pool stays where it is while one of its pods is Unschedulable. The pass stores it on the environment
+// (reported_workspace_slots, read by the claim's slot check through workspaceSlotsOf) and sends a capacity-freed re-check
+// when it grows.
 import { UPSTREAM_CLONE_TOOL } from "./workspace-tools.ts";
 import { spawn } from "node:child_process";
 import type { Db } from "../db/index.ts";
@@ -106,6 +110,11 @@ export const NODE_LOST_MS = 5 * 60_000;
 const KEPT_RETRY_MS = 10_000;
 /** The longest a workspace takes from requested (or parked) to ready before the launcher fails it; a minute more covers its pass interval. */
 export const READY_LIMIT_MS = PENDING_LIMIT_MS + SEED_LIMIT_MS + 60_000;
+/**
+ * A wait for a workspace to be ready that its wake ends (the workspace leaving its start, src/data/build/workspaces.ts
+ * moveWorkspaces) reads the row again this long after the last read, for a wake that was missed.
+ */
+export const READY_FALLBACK_MS = 60_000;
 /** While the bound remote call is leased, the idle time is counted from at most this long ago, so it parks only after the lease ends. */
 const LEASE_TOUCH_MS = 60_000;
 /** A bound call back in the queue (its Task Runner was lost) gets a fresh checkpoint for the next session's prompt, tried this often. */
@@ -120,8 +129,8 @@ export const PREPARE_RETRY_MS = 30_000;
 /** A pod pinned to a warm node that the scheduler cannot place there for this long starts again on another warm node, or cold on any node. */
 export const WARM_PLACE_MS = 3 * 60_000;
 /**
- * WARM_PLACE_MS when the scheduler says the warm node lacks the CPU or memory requested: workspaces never preempt, so a
- * full node rarely frees up soon.
+ * WARM_PLACE_MS when the scheduler says the warm node lacks the CPU or memory requested: workspaces never preempt (their
+ * `craft` class does not, and under `cluster-default` they run at the cluster's default priority), so a full node rarely frees up soon.
  */
 export const WARM_FULL_MS = 30_000;
 /** How long a warm node the scheduler found without the CPU or memory requested is passed over for new warm starts. */
@@ -183,10 +192,15 @@ export class WorkspaceState {
    * reads only its own namespace's pods, so the scheduler's answer is the one view of the room other namespaces' pods take.
    */
   fullUntil = new Map<string, number>();
-  /** The nodes' warm status, shared with the build-task launcher (it refreshes it); null: no workspace starts warm. */
+  /** The nodes' warm status, shared with the build-task launcher (its pass refreshes it; the workspace loop copies it in before each pass); null: no workspace starts warm. */
   warm: WarmStatus | null = null;
-  /** The build pass's capacity view for an environment's settings (src/build/launcher.ts sharedCapacity); null: every pool runs its fixed slots. */
+  /**
+   * This pass's capacity view for an environment's settings, read fresh for the pass (src/build/launcher.ts sharedCapacity over
+   * workspaceReads), with build runs and held queue heads taken off; null: every pool runs its fixed slots.
+   */
   capacity: ((s: KubeSettings) => Promise<CapView | null>) | null = null;
+  /** Takes a pod about to be created off the build pass's views (src/build/launcher.ts book); the returned call ends that, once the create returned. */
+  book: ((ns: string, node: string, request: Res) => () => void) | null = null;
   /** Per environment, why its capacity view could not be read, logged when it changes. */
   capacityError = new Map<string, string>();
   /** Resolves when nothing runs in the background (tests). */
@@ -339,10 +353,14 @@ async function envPass(c: Ctx): Promise<void> {
         if (session) sessionLeft++;
         continue;
       }
-      if (!await start(c, w)) break;
+      const started = await start(c, w, pool && placeIn(c, pool));
+      // No room: a build claim took it since the pool was sized.
+      if (started === null) {
+        waiting++;
+        continue;
+      }
+      if (!started) break;
       active++;
-      // Taken off the shared view, so an environment that shares it later in the pass sees this pod.
-      pool?.cap.take(pool.request);
     }
     if (waiting) await yieldSlots(c, rows, waiting);
   }
@@ -371,7 +389,7 @@ async function envPass(c: Ctx): Promise<void> {
 }
 
 /**
- * Under capacity `cluster`, the shared capacity view (its free room, with what the build pass claimed already taken off), one
+ * Under capacity `cluster`, this pass's capacity view (its free room, with build runs and held queue heads taken off), one
  * workspace pod's request, and whether one of the pool's pods sits Unschedulable. A pod pinned to one node (a resume onto its
  * kept volume, a warm copy from its node) is left out of that: no room there says nothing of the others. Null under `fixed`,
  * or when the view cannot be read (logged when the reason changes): the pool then runs its fixed slots.
@@ -395,6 +413,31 @@ async function clusterPool(c: Ctx, rows: readonly WorkspaceRow[], pods: readonly
   const held = new Set(rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName) && !pinned(w)).map((w) => w.pod));
   const stalled = pods.some((p) => held.has(p.metadata.name) && feedbackCapacity(null, p).stop);
   return { cap: view.cap, request: workspaceRequest(c.s), stalled };
+}
+
+/**
+ * Takes a workspace pod's room off its pool's view and books it against the build pass's views (state.book), once start
+ * knows the node the pod is pinned to (`pin`: its kept volume's, or the node of the warm version it copies), before the
+ * create: so an environment that shares the view later in the pass, and a build claim made beside it, see the pod on the node
+ * it goes to. A pinned pod goes to its node whatever room that has, once the pool has room for a pod; any other pod takes the
+ * node with the most room. Null when there is no room. The returned call ends the booking once the create returned, and
+ * gives the room back to the view when the create failed.
+ */
+function placeIn(c: Ctx, pool: { cap: Capacity; request: Res }): Place {
+  return (pin) => {
+    let node: string | null = null;
+    if (pin === null) node = pool.cap.take(pool.request);
+    else if (pool.cap.fit(pool.request) !== null) {
+      pool.cap.book(pool.request, pin, true);
+      node = pin;
+    }
+    if (node === null) return null;
+    const created = c.state.book?.(c.s.namespace, node, pool.request);
+    return (failed) => {
+      created?.();
+      if (failed) pool.cap.release(pool.request, node);
+    };
+  };
 }
 
 /**
@@ -586,8 +629,17 @@ export function workspaceImages(s: KubeSettings, defaultImage: string | null, to
 /** The images of the toolchain the workspace was made with: a resume runs the toolchain its volume was seeded in. */
 const imagesOf = (c: Ctx, w: Pick<WorkspaceRow, "toolchain">): Images | string => workspaceImages(c.s, c.d.defaultImage, w.toolchain);
 
-/** Starts a requested workspace. False when the environment should wait before the next create. */
-async function start(c: Ctx, w: WorkspaceRow): Promise<boolean> {
+/**
+ * Takes a pod's room before its create, given the node the pod is pinned to (null: none); null when there is no room. The
+ * returned call is made once the create returned, `failed` when it failed.
+ */
+type Place = (pin: string | null) => ((failed: boolean) => void) | null;
+
+/**
+ * Starts a requested workspace, its room taken through `place` when given. False when the environment should wait before the
+ * next create; null when `place` found no room, and the workspace stays requested.
+ */
+async function start(c: Ctx, w: WorkspaceRow, place: Place | null): Promise<boolean | null> {
   const images = imagesOf(c, w);
   if (typeof images === "string") {
     await giveUp(c, w, images);
@@ -598,15 +650,24 @@ async function start(c: Ctx, w: WorkspaceRow): Promise<boolean> {
   const pvc = w.pvc ?? name;
   const fresh = w.pvc ? 0 : 1;
   let ci: Partial<Pick<WorkspaceRow, "warm" | "warm_commit">> = {};
-  if (w.layout === LAYOUT_CI) {
-    const warm = await planWarm(c, w, fresh === 1, images.toolchainImage);
+  const warm = w.layout === LAYOUT_CI ? await planWarm(c, w, fresh === 1, images.toolchainImage) : null;
+  // The node the pod is pinned to: its kept volume's (a resume), or the node of the warm version a fresh volume copies.
+  const end = place?.(fresh ? warm?.use?.node ?? null : w.node);
+  if (end === null) return null;
+  if (warm) {
     const full = warm.use && !warm.use.cargoOnly ? warm.use : null;
     ci = { warm: JSON.stringify(warm), warm_commit: fresh ? full?.commit ?? null : w.warm_commit };
     const crates = warm.use?.cargoOnly ? `; copies CARGO_HOME from ${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}` : "";
     c.d.log(`workspace launcher: workspace ${w.id}: ${full ? `starts warm from ${full.key}@${full.commit.slice(0, 12)} on ${full.node} (${full.target})` : warm.why ? `starts cold: ${warm.why}${crates}` : "keeps its volume's target"}`);
   }
-  if (!await moveWorkspace(c.d.db, w.id, ["requested"], "starting", { pod: name, pvc, volume_fresh: fresh, create_tries: 0, error: null, ...ci }, c.now())) return true;
-  return await create(c, { ...w, state: "starting", pod: name, pvc, volume_fresh: fresh, create_tries: 0, ...ci }, images);
+  let created: boolean | undefined;
+  try {
+    if (!await moveWorkspace(c.d.db, w.id, ["requested"], "starting", { pod: name, pvc, volume_fresh: fresh, create_tries: 0, error: null, ...ci }, c.now())) return true;
+    created = await create(c, { ...w, state: "starting", pod: name, pvc, volume_fresh: fresh, create_tries: 0, ...ci }, images);
+    return created;
+  } finally {
+    end?.(created === false);
+  }
 }
 
 // ---- layout 2 ------------------------------------------------------------------------
@@ -1085,8 +1146,18 @@ export async function sourceBytes(repo: string, sha: string, o: RepairOpts = {})
   return (await measured(repo, sha, o)).bytes;
 }
 
-/** `fetch`: how a clone repair fetches the commit (src/build/clone-repair.ts; default from GitHub). */
-export type RepairOpts = { fetch?: RepairFetch };
+/**
+ * `fetch`: how a clone repair fetches the commit (src/build/clone-repair.ts; default from GitHub). `commitFetch`: how a commit the
+ * clone lacks is fetched into it as `refs/workspace/<ref>` (cloneWith; default from GitHub); it throws when the fetch fails.
+ */
+export type RepairOpts = { fetch?: RepairFetch; commitFetch?: CommitFetch };
+/** Fetches commit `sha` of `repo` into AutoCraft's clone `g` as `refs/workspace/<ref>`. */
+export type CommitFetch = (g: Git, repo: string, sha: string, ref: string) => Promise<void>;
+
+/** The commit fetch of AutoCraft's clones: the commit alone from GitHub. */
+const githubCommitFetch: CommitFetch = async (g, repo, sha, ref) => {
+  await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${sha}:refs/workspace/${ref}`]);
+};
 
 /**
  * The clone with `sha` and the size of its tar. A tree the clone cannot read whole (ls-tree fails, as for a missing tree, or a
@@ -1094,7 +1165,7 @@ export type RepairOpts = { fetch?: RepairFetch };
  * missing after it throw CloneIncompleteError.
  */
 async function measured(repo: string, sha: string, o: RepairOpts): Promise<{ g: Git; bytes: number }> {
-  const g = await cloneWith(repo, sha);
+  const g = await cloneWith(repo, sha, "base", o.commitFetch);
   let r = await treeBytes(g, sha);
   if (typeof r !== "number") {
     const repaired = await repairClone(g, repo, sha, o);
@@ -1165,9 +1236,11 @@ export async function sourceArchive(repo: string, sha: string, limit: SourceLimi
  * Runs `send` with the tar of `sha` (sourceArchive, with its refusals). When the stream's git archive failed (`send` threw or
  * returned), AutoCraft's clone is repaired once (repairClone) and `send` runs again with a new tar: the objects it lacked are
  * fetched again, or another caller's repair made the clone whole meanwhile. Objects still missing after the repair throw
- * CloneIncompleteError; a second stream that fails throws its SourceArchiveError (git's reason).
+ * CloneIncompleteError; a second stream that fails throws its SourceArchiveError (git's reason). When `canResend()` says `send` cannot
+ * run again (a response already partly sent), the clone is still repaired, for the next caller, and the first stream's
+ * SourceArchiveError is thrown without measuring the source again.
  */
-export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}): Promise<T> {
+export async function withArchive<T>(repo: string, sha: string, limit: SourceLimit | number, send: (src: SourceTar) => Promise<T>, o: RepairOpts = {}, canResend: () => boolean = () => true): Promise<T> {
   const first = await sourceArchive(repo, sha, limit, o);
   let out: T;
   try {
@@ -1179,6 +1252,7 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
   if (!failure) return out!;
   const repaired = await repairClone(new Git(exec, fixupDir(), repo), repo, sha, o);
   if (repaired.missing.length) throw new CloneIncompleteError(repo, sha, repaired.missing);
+  if (!canResend()) throw failure;
   const again = await sourceArchive(repo, sha, limit, o);
   let second: T;
   try {
@@ -1192,12 +1266,10 @@ export async function withArchive<T>(repo: string, sha: string, limit: SourceLim
 }
 
 /** AutoCraft's clone of `repo`, with `sha` fetched (as refs/workspace/<ref>) when it lacks it. */
-async function cloneWith(repo: string, sha: string, ref = "base"): Promise<Git> {
+async function cloneWith(repo: string, sha: string, ref = "base", fetchCommit: CommitFetch = githubCommitFetch): Promise<Git> {
   const g = new Git(exec, fixupDir(), repo);
   await g.init();
-  if ((await g.git(["cat-file", "-e", `${sha}^{commit}`])).code !== 0) {
-    await g.must(["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${sha}:refs/workspace/${ref}`]);
-  }
+  if ((await g.git(["cat-file", "-e", `${sha}^{commit}`])).code !== 0) await fetchCommit(g, repo, sha, ref);
   return g;
 }
 

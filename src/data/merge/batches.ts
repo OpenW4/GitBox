@@ -146,9 +146,15 @@ export async function updateBatches(db: Db, repo: string, rows: BatchUpdate[]): 
  */
 export async function loadReleasedHeads(db: Db, refs: { repo: string; number: number }[]): Promise<Map<HeadRef, string>> {
   if (!refs.length) return new Map();
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("audit").select(["target", "details", "at"]).where("action", "=", "batch-again")
-    .where(kx.inList(db, "target", [...new Set(refs.map((r) => refOf(r.repo, r.number)))])));
+  return releasedHeadsFrom(await queryDb(db).all(releasedHeadsQuery(db, refs)));
+}
+
+/** loadReleasedHeads' statement. */
+export const releasedHeadsQuery = (db: Db, refs: readonly { repo: string; number: number }[]) => queryDb(db).k.selectFrom("audit").select(["target", "details", "at"]).where("action", "=", "batch-again")
+  .where(kx.inList(db, "target", [...new Set(refs.map((r) => refOf(r.repo, r.number)))]));
+
+/** The rows of releasedHeadsQuery by head: each head's latest set-aside. */
+export function releasedHeadsFrom(rows: readonly { target: string | null; details: string | null; at: string }[]): Map<HeadRef, string> {
   const out = new Map<HeadRef, string>();
   for (const r of rows) {
     let d: { head?: string; summary?: string | null } | null = null;

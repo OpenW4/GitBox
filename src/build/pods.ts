@@ -1,8 +1,10 @@
 // Kubernetes build environments: settings, the stages of a task and the pod and volume specs.
 //
 // A task runs as a sequence of pods that share one volume (PVC) on a build node:
-//   stage 0  task     AutoCraft image, network `api`: fetches the task with the pod key, writes /work/task.json
-//   stage 1  source   AutoCraft image, network `fetch`: source tarball, patch, CI gate inputs; reports them in its termination message
+//   stage 0  task     AutoCraft image, network `api`: fetches the task with the pod key, writes /work/task.json; for a repo that is
+//                     not public also the tar of its commit from AutoCraft's clone (src/build/clone-source.ts), with the same key
+//   stage 1  source   AutoCraft image, network `fetch`: source (the public tarball, or unpacks the clone's tar), patch, CI gate
+//                     inputs; reports them in its termination message
 //   stage 2+ steps    toolchain image, one pod per run of consecutive plan steps with the same network mode (`fetch`, `mirror` or `none`);
 //                     each step is a container (ordered init containers, the last one the pod's container), so the runner
 //                     reads exit codes, OOM kills and times from pod status and output from the pod log. A parallel run (offline
@@ -31,7 +33,7 @@ import { TOOLCHAIN_ID_CONTAINER } from "../warm/toolchain.ts";
 export const DEFAULT_SETTINGS: KubeSettings = {
   namespace: "craft-builds", image: null, toolchainImages: {}, workerUrl: "http://autocraft-worker-api.craft.svc:8981",
   cpuRequest: "4", cpuLimit: "16", memoryRequest: "4Gi", memoryLimit: "8Gi", ephemeralRequest: "4Gi", ephemeralLimit: "16Gi",
-  maxPodMemory: "64Gi", capacity: "cluster", nodeReserveCpu: "0", nodeReserveMemory: "0", priorityClassName: null,
+  maxPodMemory: "64Gi", capacity: "cluster", nodeReserveCpu: "0", nodeReserveMemory: "0", priorityClassName: null, workspacePriority: "craft",
   storage: "40Gi", storageClass: "local-path", deadlineSec: 3 * 3600, maxStepSec: 7200, testTargetSec: 120, testCpuMax: 8, runtimeClassName: null, arch: "x86_64",
   workspaceSlots: 12, workspaceCpuRequest: "2", workspaceCpuLimit: "16", workspaceMemoryRequest: "12Gi", workspaceMemoryLimit: "40Gi",
   workspaceEphemeralRequest: "4Gi", workspaceEphemeralLimit: "16Gi", workspaceStorage: "40Gi", sccacheUrl: null,
@@ -129,6 +131,10 @@ export function parseSettings(input: unknown, base: KubeSettings = DEFAULT_SETTI
       case "priorityClassName":
         if (v !== null && (typeof v !== "string" || !/^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$/.test(v))) throw new BuildError(400, "priorityClassName must be a priority class name or null");
         out.priorityClassName = v as string | null;
+        break;
+      case "workspacePriority":
+        if (v !== "craft" && v !== "cluster-default") throw new BuildError(400, "workspacePriority must be craft or cluster-default");
+        out.workspacePriority = v;
         break;
       case "workspaceSlots":
         if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 200) throw new BuildError(400, "workspaceSlots must be 0 to 200");
@@ -261,8 +267,13 @@ export const uploadStage = (plan: TaskStep[]): number => FIRST_GROUP + groupsOf(
 
 /** The toolchain image of a task: the first of its toolchains that has one, or the only image when it names none. */
 export function toolchainImage(s: KubeSettings, toolchains: string[] | undefined): string | null {
+  return toolchainOf(s, toolchains)?.image ?? null;
+}
+
+/** The toolchain toolchainImage picks for a task, by its name, with its image; null when none has one. */
+export function toolchainOf(s: KubeSettings, toolchains: string[] | undefined): { name: string; image: string } | null {
   const names = toolchains?.length ? toolchains : Object.keys(s.toolchainImages).sort();
-  for (const t of names) if (s.toolchainImages[t]) return s.toolchainImages[t]!;
+  for (const t of names) if (s.toolchainImages[t]) return { name: t, image: s.toolchainImages[t]! };
   return null;
 }
 
@@ -324,7 +335,7 @@ export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: nu
  */
 export type RunCap = { memBytes?: number; limCpuM?: number; limMemBytes?: number; ephRequest?: number; ephLimit?: number };
 
-/** The PriorityClasses of build pods (buildPriorityClass). Workspaces and their session build pods have their own (workspace-pods.ts). */
+/** The PriorityClasses of build pods (buildPriorityClass). Workspaces and their session pods have their own, or none, as `workspacePriority` says (workspace-pods.ts). */
 export const BUILD_CLASSES = { continue: "craft-build-continue", merge: "craft-merge", build: "craft-build" } as const;
 /** The value of `craft-build`, the lowest build class (the cluster defines the classes). */
 export const BUILD_CLASS_FLOOR = 1000;
@@ -431,10 +442,60 @@ export const WARM_STEP_WRAPPER = [
   'if [ -n "${RUSTC_WRAPPER:-}" ]; then echo "compile cache (sccache, read-write):"; timeout 60 sccache --show-stats; fi',
   "exit $s",
 ].join("\n");
+/**
+ * What the packages check's message and a task's summary begin with when the toolchain image lacks packages the repo's CI gate
+ * installs: the check writes `<prefix> <name>…`, and the launcher makes the task's summary (packagesMissingText), which the gate's
+ * readers parse back (parsePackagesMissing) to hold the item until the toolchain's image changes.
+ */
+export const PACKAGES_MISSING = "packages missing:";
 /** Fails before any step when the toolchain image lacks a package the repo's CI gate installs: pod mode cannot add packages. */
 export const PACKAGES_CHECK = "missing=''; for p in \"$@\"; do dpkg-query -W -f='${Status}' \"$p\" 2>/dev/null | grep -q 'install ok installed' || missing=\"$missing $p\"; done; " +
-  "if [ -n \"$missing\" ]; then echo \"the toolchain image lacks packages the CI gate installs:$missing (build pods cannot install packages)\" | tee /dev/termination-log >&2; exit 3; fi";
+  `if [ -n "$missing" ]; then echo "${PACKAGES_MISSING}$missing" | tee /dev/termination-log >&2; exit 3; fi`;
 export const PACKAGES_CONTAINER = "packages";
+/**
+ * The toolchain (its name in toolchainImages), the image reference a task's pods ran and the packages that image lacks; `more` is
+ * how many further packages the summary counted but did not name (packagesMissingText).
+ */
+export type PackagesMissing = { toolchain: string; image: string; packages: string[]; more?: number };
+/**
+ * The most characters of a task summary that names missing packages: the build layer keeps 500 (finishTask). packagesMissingText
+ * keeps to it except that it always names the first package, so a summary whose toolchain, image and first name are long
+ * enough alone can pass it; the cut then drops the tail, and the head and the names before the cut still parse.
+ */
+const PACKAGES_TEXT_MAX = 500;
+const PACKAGE_NAME = /^[a-z0-9][a-z0-9+.-]{0,99}(?::[a-z0-9]+)?$/;
+const PACKAGES_TAIL = "; build pods cannot install packages";
+/**
+ * A task's summary for packages its toolchain image lacks. Each field is one word, so parsePackagesMissing reads it back; names
+ * that do not fit the summary's length are counted, not named.
+ */
+export function packagesMissingText(p: PackagesMissing): string {
+  const head = `${PACKAGES_MISSING} toolchain ${p.toolchain}, image ${p.image}, packages`;
+  const named: string[] = [];
+  for (const [i, name] of p.packages.entries()) {
+    const more = p.packages.length - i - 1;
+    const rest = more ? ` (and ${more} more)` : "";
+    if (`${head} ${[...named, name].join(" ")}${rest}${PACKAGES_TAIL}`.length > PACKAGES_TEXT_MAX && named.length) break;
+    named.push(name);
+  }
+  const more = p.packages.length - named.length;
+  return `${head} ${named.join(" ")}${more ? ` (and ${more} more)` : ""}${PACKAGES_TAIL}`;
+}
+/** The fields of a summary packagesMissingText wrote; null for any other text. */
+export function parsePackagesMissing(summary: string | null | undefined): PackagesMissing | null {
+  const m = /^packages missing: toolchain ([A-Za-z0-9][A-Za-z0-9._+-]{0,39}), image ([A-Za-z0-9][A-Za-z0-9._\-/:@]{0,299}), packages ([^;(]+)(?:\(and (\d+) more\))?/.exec(summary ?? "");
+  if (!m || !summary!.startsWith(PACKAGES_MISSING)) return null;
+  const packages = m[3]!.trim().split(" ").filter((n) => PACKAGE_NAME.test(n));
+  const more = m[4] ? Number(m[4]) : 0;
+  return packages.length ? { toolchain: m[1]!, image: m[2]!, packages, ...(more > 0 && { more }) } : null;
+}
+/** The package names the packages check's message names (after PACKAGES_MISSING); null for a message without the prefix. */
+export function missingNamesOf(message: string | undefined): string[] | null {
+  const s = (message ?? "").trim();
+  if (!s.startsWith(PACKAGES_MISSING)) return null;
+  const names = s.slice(PACKAGES_MISSING.length).split(/\s+/).filter((n) => PACKAGE_NAME.test(n));
+  return names.length ? [...new Set(names)] : null;
+}
 /** First in every step pod: the AutoCraft image measures the task's volume, which local-path does not cap (`worker pod disk`). */
 export const DISK_CONTAINER = "disk";
 /** After `disk` in a mirror pod: waits until the crate mirror accepts connections (`worker pod mirror-wait`). */
@@ -615,9 +676,10 @@ export const SHRINK_MIN_CPU_M = 1000;
 /**
  * The CPU request (millicores) of a pinned step pod of group `index` that its node had no room for, which requested `oldM`: half
  * of it, at least SHRINK_MIN_CPU_M and at least what the `cpuFromRequest` steps of this and every later group request (stepCpu),
- * since the run's reservation drops to it and caps every later stage's steps; null when that is not below `oldM`. A parallel run
- * with such steps needs what they keep their size in (runCpu): their sum, its other steps' least and its Postgres sidecar. When
- * `reservedM`, the run's reservation, is already below that (capped to what a node holds), only its largest such step counts.
+ * since the run's reservation drops to it and caps every later stage's steps (with the Postgres sidecar's room for a step that
+ * runs beside it); null when that is not below `oldM`. A parallel run with such steps needs what they keep their size in
+ * (runCpu): their sum, its other steps' least and its Postgres sidecar. When `reservedM`, the run's reservation, is already
+ * below that (capped to what a node holds), only its largest such step counts.
  */
 export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan: TaskStep[], index: number, oldM: number, reservedM = oldM): number | null {
   const groups = groupsOf(plan);
@@ -626,8 +688,10 @@ export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan
   const runs = parallelRuns(plan);
   const need = (i: number): number => {
     const run = runs.find((r) => r.includes(i));
-    if (!run) return stepCpu(s, cpu, plan[i]!);
-    const pg = groups.find((g) => g.steps.includes(i))!.steps.some((j) => plan[j]!.postgres) ? postgresCpuM() : 0;
+    const group = groups.find((g) => g.steps.includes(i))!.steps;
+    // Alone, a step runs beside the sidecar from its group's first `postgres` step on (stepPod takes it off the reservation).
+    if (!run) return stepCpu(s, cpu, plan[i]!) + (group.some((j) => j <= i && plan[j]!.postgres) ? postgresCpuM() : 0);
+    const pg = group.some((j) => plan[j]!.postgres) ? postgresCpuM() : 0;
     const kept = run.map((j) => runKeepM(plan[j]!, stepCpu(s, cpu, plan[j]!)));
     const all = kept.reduce((n, m) => n + m, pg);
     return all <= reservedM ? all : pg + Math.max(...kept.filter((_, k) => plan[run[k]!]!.cpuFromRequest));
@@ -1054,12 +1118,15 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
   const par = writing ? null : parallelRun(plan, group);
   const pgFirst = group.steps.findIndex((i) => plan[i]!.postgres);
   const pg = pgFirst >= 0 && c.s.postgresImage ? postgresParts(c.s.postgresImage, c.s, group.steps.filter((i) => plan[i]!.postgres).map(postgresDatabase)) : null;
+  const pgM = pg ? postgresCpuM() : 0;
   // The steps of a parallel run share the run's reservation, beside the sidecar.
-  const parCpu = par ? runCpu(c.s, c.cpu, par.map((i) => plan[i]!), c.cpuCap, pg ? postgresCpuM() : 0) : [];
+  const parCpu = par ? runCpu(c.s, c.cpu, par.map((i) => plan[i]!), c.cpuCap, pgM) : [];
   const steps = group.steps.map((i) => {
     const step = plan[i]!;
     const ci = atCi(step);
-    volumes.push({ name: `src-${i}`, emptyDir: { sizeLimit: c.s.ephemeralLimit } }, { name: `tmp-${i}`, emptyDir: { sizeLimit: "2Gi" } });
+    // /tmp gets the step's ephemeral limit, as /src does: compilers and build scripts write large temporary
+    // files there (a clippy run of artcraft-services passed 2Gi), and the pod's total limit still bounds both.
+    volumes.push({ name: `src-${i}`, emptyDir: { sizeLimit: c.s.ephemeralLimit } }, { name: `tmp-${i}`, emptyDir: { sizeLimit: c.s.ephemeralLimit } });
     // A step at the CI paths works in the runner's checkout path; /src is the same directory, for scripts that name it.
     const mounts: object[] = [
       { name: "work", mountPath: "/pristine", subPath: "src", readOnly: true },
@@ -1084,7 +1151,9 @@ export function stepPod(c: PodCtx, image: string, appImage: string, plan: TaskSt
       : { ...(offline ? prepared.env : {}), ...(mp ? mp.env : {}), HOME: "/tmp", CARGO_HOME: "/cache/cargo", CARGO_TARGET_DIR: "/target", CI: "1" };
     if (c.s.display && !writing) Object.assign(env, renderEnv(c.s.arch));
     if (step.postgres) Object.assign(env, postgresEnv(i));
-    const cpuM = par?.includes(i) ? parCpu[par.indexOf(i)]! : Math.min(c.cpuCap ?? Infinity, stepCpu(c.s, c.cpu, step));
+    // A step from the group's first `postgres` step on runs beside the sidecar, which the reservation counts within it.
+    const beside = pg && group.steps.indexOf(i) >= pgFirst ? pgM : 0;
+    const cpuM = par?.includes(i) ? parCpu[par.indexOf(i)]! : Math.min(c.cpuCap === undefined ? Infinity : Math.max(RUN_MIN_CPU_M, c.cpuCap - beside), stepCpu(c.s, c.cpu, step));
     return container(stepContainer(i), image, stepResources(c.s, c.memory, extraMemory ?? copyMemory ?? 0, cpuM), {
       command: ["/bin/sh", "-c", writing && ci ? WARM_STEP_WRAPPER : cached(step) ? CACHE_STEP_WRAPPER : STEP_WRAPPER, "step", String(stepCap(c.s, step)), ...step.cmd],
       workingDir: ci ? checkout : "/src",

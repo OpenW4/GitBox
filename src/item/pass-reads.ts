@@ -1,10 +1,11 @@
 // Reads shared by the events of one merge pass (src/runner/core-steps.ts effectsStep): each merge event the pass emits is applied
-// through the reducer, whose facts (src/item/facts.ts) read the repo's row, its optional checks and CI signal and the repo pins
-// again for every item. Inside a pass such a read is made once and the later events share its answer for SHARED_MAX_AGE_MS, the
-// age at which a job's settings snapshot is read again, so what another process writes meanwhile reaches a long pass as a setting
-// does. Reads whose change must reach the very next event are not shared: the switches, trips and limits (a control change
-// re-checks the paused items at once), and an answer the pass itself may change (`keep`). Outside a pass every read goes to the
-// database as before.
+// through the reducer, which reads for every item again: in its facts (src/item/facts.ts) the repo's CI signal and the repo pins,
+// before them the repo's row (prefetchReads) and for a CI summary the optional checks (ciFacts). Inside a pass such a read is
+// made once and the later events share its answer for SHARED_MAX_AGE_MS, the age at which a job's settings snapshot is read
+// again, so what another process writes meanwhile reaches a long pass as a setting does. Reads whose change must reach the very
+// next event are not shared: the switches, trips and limits (a control change re-checks the paused items at once), and an answer
+// the pass itself may change (`keep`). Outside a pass every read goes to the database as before. The facts' own repo rows and
+// optional checks come from the facts context (src/item/facts-context.ts), not from here.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Db } from "../db/index.ts";
 

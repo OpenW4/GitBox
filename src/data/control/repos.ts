@@ -4,6 +4,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { addAudit } from "./audit.ts";
+import { holdTracked, processTracked, readingMark } from "./held.ts";
 import type { TrackedRepo } from "./types.ts";
 
 /** A refused flip of a repo's switch; `status` is the HTTP status the dashboard answers with. */
@@ -13,12 +14,31 @@ export class RepoSwitchError extends Error {
 
 const NAME = /^[A-Za-z0-9._-]{1,100}$/;
 
-/** All rows, or the named ones. Names, owners and switches are fields (the owner join is `mirror.loadRepos` in a `together`). */
+/**
+ * All rows, or the named ones. Names, owners and switches are fields (the owner join is `mirror.loadRepos` in a `together`). Served
+ * from the process's held reading while it is current (held.ts): every write of the table notifies the `settings` topic.
+ */
 export async function loadTrackedRepos(db: Db, names?: string[]): Promise<Map<string, TrackedRepo>> {
+  const held = processTracked(db);
+  if (held) {
+    const want = names && new Set(names);
+    return trackedReposOf(want ? held.filter((r) => want.has(r.name)) : held);
+  }
   const q = queryDb(db);
-  let s = q.k.selectFrom("main.tracked_repos").select(["name", "pipeline", "switched_by", "switched_at", "added_by", "added_at"]).orderBy("name");
-  if (names) s = s.where(kx.inList(db, "name", names));
-  return new Map((await q.all(s)).map((r) => [r.name, { name: r.name, on: Number(r.pipeline) === 1, switchedBy: r.switched_by, switchedAt: r.switched_at, addedBy: r.added_by, addedAt: r.added_at }]));
+  const mark = readingMark(db);
+  const rows = await q.all(trackedReposQuery(db));
+  holdTracked(db, mark, rows);
+  const want = names && new Set(names);
+  return trackedReposOf(want ? rows.filter((r) => want.has(r.name)) : rows);
+}
+
+/** The tracked repos' rows, by name: loadTrackedRepos's statement, for a reader that runs it inside a larger one. */
+export const trackedReposQuery = (db: Db) =>
+  queryDb(db).k.selectFrom("main.tracked_repos").select(["name", "pipeline", "switched_by", "switched_at", "added_by", "added_at"]).orderBy("name");
+
+/** The tracked repos of trackedReposQuery's rows. */
+export function trackedReposOf(rows: readonly { name: string; pipeline: number | string; switched_by: string | null; switched_at: string | null; added_by: string | null; added_at: string | null }[]): Map<string, TrackedRepo> {
+  return new Map(rows.map((r) => [r.name, { name: r.name, on: Number(r.pipeline) === 1, switchedBy: r.switched_by, switchedAt: r.switched_at, addedBy: r.added_by, addedAt: r.added_at }]));
 }
 
 /** Names the dashboard hides from non-operators. */

@@ -11,13 +11,18 @@
 // its pods once per pass when a task waits, and claims, in the queue's order, the tasks that fit node room left by the namespace's
 // other pods, our own reservations (build runs, and workspace pods on their nodes) and the quota, less the share build runs hold
 // beyond their current pods (a warm producer's fetch pod is smaller than its last pod); the slots are the ceiling. The
-// workspace pass that follows sizes its pool from the same view (sharedCapacity), so builds and workspaces book the same
-// room. This build pass claims first and the workspace pool gets only the room it leaves; workspace pods never preempt
-// build pods, so workspaces can wait behind a steady build queue. Under either capacity, with node and quota reads, a parallel
-// run's summed request is capped to what a node and the quota hold, by the last good read while reads fail (capBounds). A task
-// that does not fit (the first is the head) stays queued while later ones that fit are claimed (backfill); once the head has waited build_head_reserve_minutes, its
-// room is held (unless no schedulable node could take it even when empty), before any environment claims, in each pass in which its environment claims, so the tasks behind it in claim order
-// are claimed only beside it, by every environment that shares the view, until it starts. It sees no pod of another namespace, so a
+// workspace pass runs in a loop of its own beside this one (runLauncherLoops), so a long build pass never holds up requested
+// workspaces; it sizes its pool from a view of the same kind read fresh each workspace pass (sharedCapacity over
+// workspaceReads). So that builds and workspaces book the same room, a view takes the reservations stored on build runs off
+// their nodes and, beyond their current pods, off the quota, and what either loop books while it creates a pod comes off the
+// other's views, node and quota (book). Neither loop goes first, and workspace pods never preempt build pods, so workspaces
+// can wait behind a steady build queue. Under either capacity, with node and quota reads, a parallel run's summed request is
+// capped to what a node and the quota hold, by the last good read while reads fail (capBounds). A task that does not fit (the
+// first is the head) stays queued while later ones that fit are claimed (backfill); once the head has waited
+// build_head_reserve_minutes, its room is held (unless no schedulable node could take it even when empty), before any
+// environment claims, in each pass in which its environment claims, so the tasks behind it in claim order are claimed only
+// beside it, by every environment that shares the view, until it starts; the workspace pass's views hold it too
+// (LauncherState.heads), so only workspaces that fit beside it start. It sees no pod of another namespace, so a
 // task pod only prefers the node picked for it, the scheduler has the final say and the run follows its pod; and while
 // one of our pods is Unschedulable, nothing new is claimed. A pod the cluster takes away (preemption, eviction) runs again on the
 // same volume without using one of the task's attempts. A later stage's pod that its volume's node has no room for starts
@@ -51,7 +56,7 @@ import { CacheReporter } from "./caches.ts";
 import { MirrorAllowlistWriter } from "./mirror-sources.ts";
 import {
   APP_LABEL, ARCH_LABEL, DISK_CONTAINER, MIRROR_WAIT_CONTAINER, POSTGRES_CONTAINER, POSTGRES_WAIT_CONTAINER, envSelector, FIRST_GROUP, groupsOf, CREATE_TRIES, kubeCapabilities, LIST_GRACE_MS, PACKAGES_CONTAINER, parsePrepared, PENDING_LIMIT_MS, PENDING_WARN_MS, PULL_LIMIT_MS,
-  ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepJobs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, uploadPod, uploadStage,
+  ciCheckout, PULL_REASONS, pvcSpec, stepMemory, warmEnvHash, quantity, sourcePod, STAGE_SOURCE, STAGE_TASK, stepCap, stepContainer, stepCpuMs, stepJobs, stepPod, STUCK_MS, taskLimits, taskPod, taskRequest, toolchainImage, toolchainOf, missingNamesOf, packagesMissingText, uploadPod, uploadStage,
   stepPeak, WARM_GC_CONTAINER, WARM_PUBLISH_CONTAINER, WARM_RESTORE_CONTAINER, type Group, type KubeSettings, BUILD_CLASS_FLOOR, laneOf, type PodCtx, copyRoom, parallelRun, parallelRuns, type RunCap, planCpu, shrunkCpu, shrunkMemory, stepCpuOf, widestRun, type StepCpu, type Prepared, type StepMemory, type WarmPod, warmCopyMemory, warmMemory,
 } from "./pods.ts";
 import { autocraftVersion, recordTrimmedPublish, recordWarmBytes, releaseGc, takeGc, WARM_PRODUCER_REV, warmBytes } from "./warm-queue.ts";
@@ -62,7 +67,7 @@ import { byClaimOrder, chooseTasks, claimConfigKeys } from "./choose.ts";
 import { readConfig } from "../data/control/index.ts";
 import { claimLevels, URGENT_TIER, weightTier } from "../remote/level.ts";
 import { appendLog, finishTask, loseTask, pickTasks, satisfies, type ClaimFit, type FitTask, MAX_CHUNK_BYTES, MAX_LOG_BYTES, WARM_STEP, warmKeyOf } from "./tasks.ts";
-import { WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadWorkspacePlacements, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
+import { TaskAccessError, WARM_TOOLCHAINS, appendTaskLogs, claimRun, failQueuedTasks, loadClaimInputs, loadEnvPass, loadEnvTasks, loadWorkspacePlacements, loadTasks, reportKubeEnv, releaseClaims, removePodRuns, savePodRuns, saveWarmReflink, touchTasks } from "../data/build/index.ts";
 import type { ClaimInputs, EnvRecord, PodRun, PodRunPatch } from "../data/build/index.ts";
 import type { Db } from "../db/index.ts";
 import { effect } from "../db/effects.ts";
@@ -96,7 +101,8 @@ export const MAX_RESTARTS = 3;
 type Run = PodRun;
 type TaskRow = { id: number; step: string; state: string; env_id: string | null; repo: string; number: number | null; priority: number; plan: string; requires: string; log_bytes: number; warm_key: string | null };
 type EnvRow = { id: string; enabled: boolean; slots: number; settings: unknown; health: EnvRecord["health"] };
-type Kept = Prepared & { image: string };
+/** `toolchain`: the name of the toolchain whose image the run took (absent for a run of before it was kept). */
+type Kept = Prepared & { image: string; toolchain?: string };
 
 export type LauncherDeps = {
   db: Db;
@@ -163,12 +169,21 @@ export type CapView = {
    */
   held: Map<number, Hold>;
 } | { error: string };
+/** A pod one loop is creating, which the other loop's reads may not show yet. `node` is null once its reads do. */
+type Booking = { ns: string; node: string | null; res: Res };
+/** The room the build pass holds for the head of an environment's queue, in the view `view` (viewKey). */
+type HeadHold = { view: string; task: number; res: Res; priority: number };
 /** Room held in a capacity view for a queued task (CapView.held). */
 type Hold = { res: Res; node: string | null; priority: number };
 /** A capacity view whose reads succeeded. */
 type ReadView = Exclude<CapView, { error: string }>;
-/** Reads made once per pass: the nodes, each namespace's quota and pods, and the capacity views built from them. */
-class PassReads {
+
+/**
+ * Reads made once per pass: the nodes, each namespace's quota and pods, and the capacity views built from them. One set per
+ * build pass (LauncherState.reads, new at its start) and one per workspace pass (workspaceReads), so neither loop sizes from
+ * a view read before its own pass began.
+ */
+export class PassReads {
   nodes: Promise<CapNode[]> | null = null;
   cpuUse: Promise<Map<string, number> | null> | null = null;
   quotas = new Map<string, Promise<KResourceQuota[]>>();
@@ -176,15 +191,53 @@ class PassReads {
   /** Each namespace's workspace pods by name: their node and their workspace container's current CPU request (readView). */
   wsPods = new Map<string, Promise<Map<string, { node: string | null; cpu: number }>>>();
   views = new Map<string, Promise<CapView>>();
+  /** What the other loop is creating (book): taken off each view as it is read. */
+  readonly booking: ReadonlySet<Booking>;
+  /** The queue heads whose room each view holds as it is read: the build pass's holds, for a workspace pass. */
+  readonly heads: ReadonlyMap<string, HeadHold>;
+  constructor(booking: ReadonlySet<Booking> = new Set(), heads: ReadonlyMap<string, HeadHold> = new Map()) {
+    this.booking = booking;
+    this.heads = heads;
+  }
+}
+
+/**
+ * What the capacity reads keep: the pass's reads, why the nodes' CPU use could not be read (logged when it changes), and each
+ * view's last good bounds (LauncherState.lastCap).
+ */
+export type CapReads = { reads: PassReads; cpuUseError: string | null; lastCap: Map<string, CapBounds> };
+
+/**
+ * Fresh reads for one workspace pass. The CPU-use error is the launcher's own, so a failing metrics read is logged once,
+ * not once per loop.
+ */
+export function workspaceReads(state: LauncherState): CapReads {
+  const reads = state.workspaceViews = new PassReads(state.claiming, state.heads);
+  return {
+    reads,
+    lastCap: state.lastCap,
+    get cpuUseError() { return state.cpuUseError; },
+    set cpuUseError(why: string | null) { state.cpuUseError = why; },
+  };
 }
 
 /** Caches between passes: the access review, a pause after a task could not be started, when a pod's node stopped reporting, and the nodes' warm status. */
 export class LauncherState {
   warm: WarmStatus | null = null;
+  /** Resolves once a build pass has read the nodes' warm status, or found none to read: the workspace loop's first pass waits for it. */
+  readonly warmRead: Promise<void>;
+  readonly markWarmRead: () => void;
   placer: WarmPlacer | null = null;
   caches: CacheReporter | null = null;
   mirrorList: MirrorAllowlistWriter | null = null;
-  reads = new PassReads();
+  /** The build claims and the workspace starts whose pod is being created (book). */
+  claiming = new Set<Booking>();
+  starting = new Set<Booking>();
+  /** Per environment, the head whose room its latest claims held, which the workspace pass's views hold too. */
+  heads = new Map<string, HeadHold>();
+  reads = new PassReads(this.starting);
+  /** The latest workspace pass's reads (workspaceReads), so build claims come off its views. */
+  workspaceViews: PassReads | null = null;
   access = new Map<string, { at: number; missing: string[] }>();
   /** `capacity`: the quota refused a first pod, a capacity wait rather than a fault. */
   backoff = new Map<string, { until: number; why: string; capacity?: boolean }>();
@@ -205,6 +258,11 @@ export class LauncherState {
   staleCapped = new Set<string>();
   /** This pass's reads for the caps of `fixed` environments, apart from `reads`: those take no claim off them (capBounds). */
   boundReads = new PassReads();
+  constructor() {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.warmRead = promise;
+    this.markWarmRead = () => resolve();
+  }
 }
 
 const json = <T>(s: string | null, fallback: T): T => {
@@ -219,7 +277,7 @@ const keptOf = (s: string | null): Kept | null => {
   const o = json<Record<string, unknown> | null>(s, null);
   if (!o || typeof o !== "object" || typeof o.image !== "string") return null;
   const r = parsePrepared(JSON.stringify({ ...o, ok: true }));
-  return r.ok ? { ...r.prepared, image: o.image } : null;
+  return r.ok ? { ...r.prepared, image: o.image, ...(typeof o.toolchain === "string" && { toolchain: o.toolchain }) } : null;
 };
 /**
  * The AutoCraft image of the run's pods: the one fixed when its first pod was created, so a deploy that moves the runner's own
@@ -234,14 +292,20 @@ const statusOf = (pod: KPod, name: string): ContainerStatus | undefined =>
 const clean = (s: string | undefined): string => (s ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
 
 export async function launcherPass(d: LauncherDeps, state: LauncherState): Promise<void> {
-  // First, so the workspace pass never sees an earlier pass's view.
-  state.reads = new PassReads();
+  // First, so this pass never sizes from an earlier pass's view (the workspace loop reads its own, workspaceReads).
+  state.reads = new PassReads(state.starting);
   state.boundReads = new PassReads();
-  const pass = await loadEnvPass(d.db, "kubernetes");
+  // A pass that cannot read has no warm status to come: the workspace loop's first pass must not wait for one.
+  const pass = await loadEnvPass(d.db, "kubernetes").catch((e: unknown) => {
+    state.markWarmRead();
+    throw e;
+  });
   const envs = pass.envs.map((e): EnvRow => ({ id: e.id, enabled: e.enabled, slots: e.operatorSlots, settings: e.settings, health: e.health }));
-  if (envs.length && d.configMaps) {
+  if (!envs.length || !d.configMaps) state.markWarmRead();
+  else {
     state.warm ??= new WarmStatus(d.configMaps, { namespace: envVar("WARM_STATUS_NAMESPACE"), now: d.now, log: d.log });
     await state.warm.refresh();
+    state.markWarmRead();
     const mirrorUsed = envs.some((e) => e.enabled && envSettings(e).crateMirror);
     if (d.placement) {
       state.placer ??= new WarmPlacer(d.placement, { namespace: envVar("WARM_STATUS_NAMESPACE") ?? STATUS_NAMESPACE, now: d.now ?? Date.now, log: d.log });
@@ -258,6 +322,7 @@ export async function launcherPass(d: LauncherDeps, state: LauncherState): Promi
       d.log(`caches report: ${(e as Error).message}`);
     }
   }
+  const earlierHeads = new Map(state.heads);
   const claims: EnvClaim[] = [];
   for (const env of envs) {
     try {
@@ -286,6 +351,8 @@ export async function launcherPass(d: LauncherDeps, state: LauncherState): Promi
       d.log(`pod launcher: ${c.ctx.env.id}: ${(e as Error).stack ?? e}`);
     }
   }
+  // Each hold stores a new entry: one left as it was is of an earlier pass, and this pass held nothing.
+  for (const [id, h] of earlierHeads) if (state.heads.get(id) === h) state.heads.delete(id);
   // No pass of a deleted environment sweeps its entries.
   const passed = new Set(envs.map((e) => e.id));
   for (const [name, u] of state.unknownSince) if (!passed.has(u.env)) state.unknownSince.delete(name);
@@ -307,6 +374,8 @@ type EnvCtx = {
   headWait?: EnvHeadWait & { line: string };
   /** The queued tasks' requests (requestFor), worked out once per pass for the head step and every one-at-a-time choice. */
   requests: Map<number, Promise<Res>>;
+  /** The runs' tasks as this pass read them, all in one read before it moves the runs on; podLog keeps their log sizes current. */
+  tasks: Map<number, TaskRow>;
 };
 
 /** A warm writer's claim reads the warm facts of its toolchain image (loadClaimInputs). */
@@ -336,7 +405,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     else if (env.health?.state !== "fail" && health?.state === "fail") await podsFailing(db);
   };
   const image = s.image ?? d.defaultImage;
-  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, requests: new Map() };
+  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, requests: new Map(), tasks: new Map() };
   let first: Run[] | null = firstRuns;
   const runs = async (): Promise<Run[]> => {
     if (first) {
@@ -385,7 +454,19 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
   }
 
   notePendingPods(env.id, started, ctx.pods, now());
-  for (const run of await runs()) await advance(ctx, run);
+  const moving = await runs();
+  ctx.tasks = await tasksOf(db, moving.map((r) => r.task_id));
+  for (const run of moving) {
+    try {
+      await advance(ctx, run);
+    } catch (e) {
+      // The task stopped being this environment's while the pass moved it on (cancelled, or gone): its run goes, as advance
+      // removes one it reads so; the pass goes on with the other runs.
+      if (!(e instanceof TaskAccessError)) throw e;
+      d.log(`pod launcher: task ${run.task_id}: ${e.message}`);
+      await removeRun(ctx, run);
+    }
+  }
 
   const back = state.backoff.get(env.id);
   const open = !!image && !access.missing.length && !(back && back.until > now());
@@ -464,8 +545,15 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
           continue;
         }
         inputs.running++;
+        // A head that starts is held no longer, whichever environment held it.
+        for (const [id, h] of state.heads) if (h.task === pick.id) state.heads.delete(id);
         const r = await start(ctx, claimed.run, claimed.task.id, key, view);
         holdBehind();
+        // Back in the queue: the next choice sees the room gone.
+        if (r === "full") {
+          inputs.running--;
+          continue;
+        }
         if (r?.quota) {
           // The quota counts what the model may not (another quota key, pods outside AutoCraft): the next try waits a minute.
           state.backoff.set(env.id, { until: now() + CREATE_BACKOFF_MS, why: r.err, capacity: true });
@@ -550,13 +638,21 @@ function requestFor(c: EnvCtx, t: FitTask): Promise<Res> {
 /**
  * Holds the task's room in the view (Capacity.hold), once per pass whichever environment asks (CapView.held). Whether room is
  * held: false when no schedulable node could take the task even when empty, which takes nothing, so nothing is recorded to give back.
+ * A held task is also the environment's head in LauncherState.heads.
  */
 async function holdRoom(c: EnvCtx, view: ReadView, t: FitTask): Promise<boolean> {
   const res = await requestFor(c, t);
-  if (view.held.has(t.id)) return true;
+  if (!holdTask(view, t.id, res, t.priority)) return false;
+  c.state.heads.set(c.env.id, { view: viewKey(c.s), task: t.id, res, priority: t.priority });
+  return true;
+}
+
+/** holdRoom's hold in one view, also for a workspace pass's view, which gets the build pass's holds (PassReads.heads). */
+function holdTask(view: ReadView, task: number, res: Res, priority: number): boolean {
+  if (view.held.has(task)) return true;
   const node = view.cap.hold(res);
   if (node === null) return false;
-  view.held.set(t.id, { res, node, priority: t.priority });
+  view.held.set(task, { res, node, priority });
   return true;
 }
 
@@ -612,10 +708,16 @@ async function holdHead(c: EnvCtx, writer: ClaimWriter): Promise<void> {
   });
 }
 
-const taskOf = async (db: Db, id: number): Promise<TaskRow | undefined> => {
-  const t = (await loadTasks(db, [id])).get(id);
-  return t && { id: t.id, step: t.step, state: t.state, env_id: t.envId, repo: t.repo, number: t.number, priority: t.priority, plan: JSON.stringify(t.plan), requires: JSON.stringify(t.requires), log_bytes: t.logBytes, warm_key: t.warmKey };
-};
+const taskOf = async (db: Db, id: number): Promise<TaskRow | undefined> => (await tasksOf(db, [id])).get(id);
+/** The tasks of `ids` as the launcher reads them, by id; a task that is gone is left out. 1 statement. */
+async function tasksOf(db: Db, ids: readonly number[]): Promise<Map<number, TaskRow>> {
+  const out = new Map<number, TaskRow>();
+  if (!ids.length) return out;
+  for (const t of (await loadTasks(db, [...ids])).values()) {
+    out.set(t.id, { id: t.id, step: t.step, state: t.state, env_id: t.envId, repo: t.repo, number: t.number, priority: t.priority, plan: JSON.stringify(t.plan), requires: JSON.stringify(t.requires), log_bytes: t.logBytes, warm_key: t.warmKey });
+  }
+  return out;
+}
 /** Patches the pod run of a task. */
 const patchRun = async (db: Db, taskId: number, patch: PodRunPatch): Promise<void> => void await savePodRuns(db, [{ taskId, patch }]);
 /** Whether group `index` is a warm producer's build pod: the last group of a warm task, offline, on a warm writer. */
@@ -637,6 +739,17 @@ function publishedBytes(message: string | undefined): number {
   } catch {
     return 0;
   }
+}
+/**
+ * The task's summary when the packages check names packages the toolchain image lacks (packagesMissingText): the run's
+ * toolchain and kept image with the names. Null when its message names none, or the run kept no image.
+ */
+function packagesFailure(c: EnvCtx, run: Run, t: TaskRow, message: string | undefined): string | null {
+  const packages = missingNamesOf(message);
+  const kept = keptOf(run.prepared);
+  if (!packages || !kept) return null;
+  const toolchain = kept.toolchain ?? toolchainOf(c.s, json<Requires>(t.requires, {}).toolchains)?.name;
+  return toolchain ? packagesMissingText({ toolchain, image: kept.image, packages }) : null;
 }
 /** The summary in a phase's termination message (JSON with `summary`, or plain text). */
 function reported(message: string | undefined): string {
@@ -667,7 +780,9 @@ const sizingOf = async (c: EnvCtx, repo: string) => c.inputs?.sizings.get(repo) 
  * request or its widest parallel run's sum (planCpu, widestRun) and its memory, with an in-memory warm target: a producer's,
  * or a consumer's sized from the key's last published version (decideWarm checks the node's version against what was reserved).
  * With node and quota reads (under either capacity) a parallel run's sum is at most what a node and the quota hold (capBounds,
- * capRequest); its steps share it. `least`: what the plan needs with its steps one at a time, below which no cap goes.
+ * capRequest); its steps share it. Under cluster capacity every run's request, a single step's too, is capped so, and the step
+ * containers request at most it (the run's reserved_cpu_m, cpuCap). `least`: what the plan needs with its steps one at a time at
+ * the environment's cpuRequest, below which no cap goes.
  * `needMem`: the memory of `least` no start can do without, so without a consumer's warm copy, which a cold start leaves out.
  */
 async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requires, plan: readonly TaskStep[]): Promise<{ res: Res; least: Res; needMem: number; memory: StepMemory }> {
@@ -683,16 +798,18 @@ async function requestOf(c: EnvCtx, repo: string, step: string, requires: Requir
   // A task with a `postgres` step holds its sidecar's room too (the service is in its requirements, tasks.ts).
   const postgres = !!requires.services?.includes("postgres");
   const cpu = stepCpuOf(c.s, sizing, plan);
-  const reserve = (steps: readonly TaskStep[]): Res => {
+  const reserve = (steps: readonly TaskStep[], stepCpus: StepCpu = cpu): Res => {
     // A parallel run's containers run at the same time: their requests and limits add up.
-    const run = widestRun(c.s, cpu, steps);
+    const run = widestRun(c.s, stepCpus, steps);
     const lim = taskLimits(c.s, memory, extra, postgres, run, warm);
-    return { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, cpu, steps), run.steps)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit };
+    return { ...toRes(taskRequest(c.s, memory, extra, postgres, planCpu(c.s, stepCpus, steps), run.steps)), limCpu: lim.cpuM, limMem: lim.memBytes, ephReq: lim.ephRequest, ephLim: lim.ephLimit };
   };
   let res = reserve(plan);
   const parallel = parallelRuns(plan).length > 0;
-  const least = parallel ? reserve(plan.map(({ parallel: _, ...step }) => step)) : res;
-  if (parallel) {
+  // The least: the steps one at a time, each at the environment's cpuRequest (no learned CPU, and without cpuFromRequest,
+  // whose step without history asks for half the cpuLimit). A task that does not fit even so is still too large.
+  const least = reserve(plan.map(({ parallel: _, cpuFromRequest: __, ...step }) => step), {});
+  if (c.cluster || parallel) {
     const b = await parallelBounds(c);
     if (b) res = capRequest(res, least, capRooms(b), b.hard);
   }
@@ -721,10 +838,10 @@ async function parallelBounds(c: EnvCtx): ReturnType<typeof capBounds> {
   return b;
 }
 
-/** What the capacity reads use of an environment's pass. */
-type CapCtx = Pick<EnvCtx, "d" | "state" | "s">;
+/** What the capacity reads use of an environment's pass: a build pass's state, or a workspace pass's reads (workspaceReads). */
+type CapCtx = Pick<EnvCtx, "d" | "s"> & { state: CapReads };
 
-/** Envs with the same key share a capacity view: namespace, arch and node reserve. */
+/** Environments with the same key (namespace, arch and node reserve) share a capacity view; the key starts with the namespace. */
 const viewKey = (s: KubeSettings): string => [s.namespace, s.arch, s.nodeReserveCpu, s.nodeReserveMemory].join("|");
 
 /** This pass's capacity view for the env (see CapView); the reads happen on the first call that needs them. */
@@ -732,18 +849,87 @@ async function capacityView(c: CapCtx, reads: PassReads = c.state.reads): Promis
   const key = viewKey(c.s);
   let v = reads.views.get(key);
   if (!v) {
-    v = readView(c, reads);
+    // As of now: what the other loop books from here on reaches the view through `book`.
+    const booked = [...reads.booking].map((b) => ({ ...b }));
+    const heads = [...reads.heads.values()].filter((h) => h.view === key);
+    v = readView(c, reads).then((view) => {
+      for (const b of booked) takeOff(view, key, b);
+      if (!("error" in view)) for (const h of heads) holdTask(view, h.task, h.res, h.priority);
+      return view;
+    });
     reads.views.set(key, v);
   }
   return await v;
 }
 
+function takeOff(view: CapView, key: string, b: Booking): void {
+  if (!("error" in view)) view.cap.book(b.res, b.node, key.startsWith(`${b.ns}|`));
+}
+
 /**
- * The build pass's capacity view for an environment with settings `s`, for the workspace pass that follows it: the same view,
- * with what this pass's build claims took already taken off. Null without node and quota reads.
+ * Books a pod one loop is about to create against the other loop's views: those of `other` now, and any it reads before the
+ * returned call, made once the pod is created or will not be. So neither loop takes room the other has just taken.
  */
-export async function sharedCapacity(d: LauncherDeps, state: LauncherState, s: KubeSettings): Promise<CapView | null> {
-  return d.capacity ? await capacityView({ d, state, s }) : null;
+function book(booking: Set<Booking>, other: PassReads | null, b: Booking): () => void {
+  booking.add(b);
+  const now = { ...b };
+  for (const [key, view] of other?.views ?? []) void view.then((v) => takeOff(v, key, now));
+  return () => void booking.delete(b);
+}
+
+/**
+ * The capacity view of `reads` for an environment with settings `s`. The workspace loop passes fresh reads each pass
+ * (workspaceReads), never the build pass's. Such a view takes the reservations stored on build runs off their nodes (and, beyond their current pods, off the quota), takes off
+ * the claims whose pod is still being created (node and quota; also those made after the read, book) and holds the room of
+ * the build pass's queue heads. Null without node and quota reads.
+ */
+export async function sharedCapacity(d: LauncherDeps, reads: CapReads, s: KubeSettings): Promise<CapView | null> {
+  return d.capacity ? await capacityView({ d, state: reads, s }) : null;
+}
+
+/** The longest the workspace loop's first pass waits for the build loop's first warm status read (LauncherState.warmRead). */
+export const FIRST_WARM_WAIT_MS = 30_000;
+
+/** One workspace pass: the build loop's warm status and a capacity view read fresh for this pass (workspaceReads). */
+export async function workspaceLauncherPass(d: LauncherDeps, state: LauncherState, workspaces: WorkspaceState): Promise<void> {
+  workspaces.warm = state.warm;
+  const reads = workspaceReads(state);
+  workspaces.capacity = d.capacity ? (s) => sharedCapacity(d, reads, s) : null;
+  workspaces.book = (ns, node, res) => book(state.starting, state.reads, { ns, node, res });
+  await workspacePass(d, workspaces);
+}
+
+/**
+ * Runs the build pass and the workspace pass each in a loop of its own, PASS_MS apart, until `signal` aborts: a long build
+ * pass (its warm reads, every run's advance with its log reads) never holds up the creation of requested workspaces, whose
+ * slot the claim already checked. `workspacesAfter`: what the workspace loop's first pass waits for. Resolves once both loops stop.
+ */
+export async function runLauncherLoops(
+  signal: AbortSignal, log: (line: string) => void,
+  passes: { pods: () => Promise<void>; workspaces: () => Promise<void>; workspacesAfter?: Promise<unknown> },
+): Promise<void> {
+  const loop = async (label: string, prefix: string, pass: () => Promise<void>, after?: Promise<unknown>): Promise<void> => {
+    if (after) await after;
+    while (!signal.aborted) {
+      try {
+        await section(label, pass);
+      } catch (e) {
+        log(`${prefix}: ${(e as Error).stack ?? e}`);
+      }
+      await sleep(PASS_MS, undefined, { signal }).catch(() => {});
+    }
+  };
+  await Promise.all([loop("pods", "pod launcher", passes.pods), loop("workspaces", "workspace launcher", passes.workspaces, passes.workspacesAfter)]);
+}
+
+/** The build loop's first warm status read, or FIRST_WARM_WAIT_MS, whichever comes first: a status that never answers does not hold workspaces back. */
+async function firstWarmRead(state: LauncherState, signal: AbortSignal): Promise<void> {
+  const done = new AbortController();
+  try {
+    await Promise.race([state.warmRead, sleep(FIRST_WARM_WAIT_MS, undefined, { signal: AbortSignal.any([signal, done.signal]) }).catch(() => {})]);
+  } finally {
+    done.abort();
+  }
 }
 
 async function readView(c: CapCtx, reads: PassReads): Promise<CapView> {
@@ -924,30 +1110,50 @@ async function warmTargetOf(c: EnvCtx, t: TaskRow) {
  * the others, then fewer build runs, less CPU in use, more free room; with `avoid`, any other node that fits before it) and
  * records node and reservation; the task pod prefers that node, and the run moves to the node the scheduler picks (advance).
  * Without a view the node is left to the scheduler, whose choice the task pod's preference keeps away from heavy step pods
- * (pods.ts AWAY_FROM_HEAVY), and learnt from the pod.
+ * (pods.ts AWAY_FROM_HEAVY), and learnt from the pod. Books the room against the workspace pass's views (book) and returns the
+ * call that ends the booking, to make once the run's pod is created or will not be.
  */
-async function place(c: EnvCtx, run: Run, t: TaskRow, view: CapView | null, avoid?: string | null): Promise<void> {
+async function place(c: EnvCtx, run: Run, t: TaskRow, view: CapView | null, avoid?: string | null): Promise<() => void> {
   const { res } = await requestOf(c, t.repo, t.step, json<Requires>(t.requires, {}), json<TaskStep[]>(t.plan, []));
   let node: string | null = null;
   if (view && !("error" in view)) {
     node = view.cap.take(res, placeOrder(view.cap.nodes, warmNodes(c, t), view.runs, view.cpuUse, avoid));
     if (node) view.runs.set(node, (view.runs.get(node) ?? 0) + 1);
   }
+  const booking: Booking | null = node === null ? null : { ns: c.s.namespace, node, res };
+  const done = booking ? book(c.state.claiming, c.state.workspaceViews, booking) : () => {};
   const reserved = { node, reserved_cpu_m: res.cpu, reserved_mem_bytes: res.mem, reserved_lim_cpu_m: res.limCpu ?? null, reserved_lim_mem_bytes: res.limMem ?? null };
   Object.assign(run, reserved);
-  await patchRun(c.d.db, run.task_id, reserved);
+  try {
+    await patchRun(c.d.db, run.task_id, reserved);
+  } catch (e) {
+    done();
+    throw e;
+  }
+  // A view read from here on finds the reservation on the run, on its node and, while no pod counts it, in the quota
+  // (heldByRuns). Runs store no ephemeral storage: that stays booked until the pod exists.
+  if (booking) Object.assign(booking, { node: null, res: { cpu: 0, mem: 0, ephReq: res.ephReq, ephLim: res.ephLim } });
+  return done;
 }
 
 /**
  * Starts a claimed task: its run, volume and task pod. Anything that fails undoes the claim and returns the error;
- * `quota` when the namespace's quota had no room, which is a wait for capacity rather than a fault.
+ * `quota` when the namespace's quota had no room, which is a wait for capacity rather than a fault. "full": a workspace took
+ * the room since `fit` chose the task, so the claim is undone before anything is created.
  */
-async function start(c: EnvCtx, run: Run, taskId: number, key: string, view: CapView | null): Promise<{ err: string; quota: boolean } | null> {
+async function start(c: EnvCtx, run: Run, taskId: number, key: string, view: CapView | null): Promise<{ err: string; quota: boolean } | "full" | null> {
   const { db } = c.d;
   const pvc = run.pvc;
+  let created = (): void => {};
   try {
     const t = (await taskOf(db, taskId))!;
-    await place(c, run, t, c.cluster ? view : null);
+    created = await place(c, run, t, c.cluster ? view : null);
+    if (c.cluster && view && !("error" in view) && run.node === null) {
+      c.d.log(`pod launcher: task ${taskId}: its room was taken before it started; queued again`);
+      await removePodRuns(db, [taskId]);
+      await releaseClaims(db, c.env.id, [taskId]);
+      return "full";
+    }
     await c.api!.createPvc(c.s.namespace, pvcSpec(c.s, c.env.id, taskId, pvc));
     await createPod(c, run, t, STAGE_TASK, (ctx) => taskPod(ctx, runImage(c, run), key));
     c.d.log(`pod launcher: task ${taskId} started on ${c.env.id}${run.node ? ` (prefers node ${run.node})` : ""}`);
@@ -959,6 +1165,8 @@ async function start(c: EnvCtx, run: Run, taskId: number, key: string, view: Cap
     await removePodRuns(db, [taskId]);
     await releaseClaims(db, c.env.id, [taskId]);
     return { err: msg, quota: quotaRefused(e) };
+  } finally {
+    created();
   }
 }
 
@@ -1029,9 +1237,10 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
   const id = `${run.pod}/${container}`;
   if (!run.pod || json<string[]>(run.logged, []).includes(id)) return;
   let budget = LOG_READ_BYTES;
+  const t = c.tasks.get(run.task_id) ?? (await taskOf(db, run.task_id));
+  if (!t) return;
+  c.tasks.set(t.id, t);
   for (;;) {
-    const t = await taskOf(db, run.task_id);
-    if (!t) return;
     const positions = json<Record<string, LogPos>>(run.log_positions, {});
     const pos = positions[id];
     let text: string | null = null;
@@ -1062,15 +1271,17 @@ async function podLog(c: EnvCtx, run: Run, container: string, step: string, live
       // A quarter of the chunk cap in characters stays under it in bytes.
       const pieces: string[] = [];
       for (let i = 0; i < took.text.length; i += MAX_CHUNK_BYTES / 4) pieces.push(took.text.slice(i, i + MAX_CHUNK_BYTES / 4));
-      const truncated = pieces.length ? (await appendTaskLogs(db, c.env.id, run.task_id, step.slice(0, 64), pieces)).truncated : false;
+      const appended = pieces.length ? await appendTaskLogs(db, c.env.id, run.task_id, step.slice(0, 64), pieces) : null;
+      const truncated = appended?.truncated ?? false;
       const finished = end || truncated || budget >= MAX_LOG_BYTES || t.log_bytes >= MAX_LOG_BYTES;
       // Positions are kept only for the run's current pod.
       const kept = Object.fromEntries(Object.entries(positions).filter(([k]) => k !== id && k.startsWith(`${run.pod}/`)));
       if (!finished && took.pos) kept[id] = took.pos;
       const patch = { log_positions: JSON.stringify(kept), logged: finished ? JSON.stringify([...json<string[]>(run.logged, []), id]) : run.logged };
       await patchRun(db, run.task_id, patch);
-      return { finished, patch };
+      return { finished, patch, logBytes: appended?.logBytes ?? t.log_bytes };
     }));
+    t.log_bytes = wrote.logBytes;
     run.log_positions = wrote.patch.log_positions;
     run.logged = wrote.patch.logged;
     if (wrote.finished || live) return;
@@ -1126,7 +1337,7 @@ async function trackWait(c: EnvCtx, run: Run, listed: KPod | undefined, onVolume
 async function advance(c: EnvCtx, run: Run): Promise<void> {
   const { db } = c.d;
   const now = c.now();
-  const t = await taskOf(db, run.task_id);
+  const t = c.tasks.get(run.task_id) ?? (await taskOf(db, run.task_id));
   if (!t || t.env_id !== c.env.id || (t.state !== "claimed" && t.state !== "running")) return removeRun(c, run);
   const listed = run.pod ? c.pods.find((p) => p.metadata.name === run.pod) : undefined;
   const onVolume = !!listed && waitsOnVolume(listed, c.pvcs.find((v) => v.metadata.name === run.pvc));
@@ -1402,7 +1613,8 @@ async function placeAgain(c: EnvCtx, run: Run, t: TaskRow): Promise<void> {
     }, avoid);
     if (avoid && view.runs.has(avoid)) view.runs.set(avoid, Math.max(0, view.runs.get(avoid)! - 1));
   }
-  await place(c, run, t, view, avoid);
+  // Its pod comes with the run's next stage: the booking has reached the workspace views by now.
+  (await place(c, run, t, view, avoid))();
 }
 
 async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<void> {
@@ -1426,9 +1638,9 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
     if (!term || (term.exitCode !== 0 && !term.message?.trim())) return lose(c, run, `The source pod stopped without a report (${term ? term.reason ?? `exit ${term.exitCode}` : podFailure(pod)})`);
     const r = parsePrepared(term.message);
     if (term.exitCode !== 0 || !r.ok) return finish(c, run, r.ok ? `source failed (exit ${term.exitCode})` : r.summary);
-    const image = toolchainImage(c.s, json<Requires>(t.requires, {}).toolchains);
-    if (!image) return finish(c, run, `no toolchain image for ${json<Requires>(t.requires, {}).toolchains?.join(", ") || "this task"}`);
-    const kept: Kept = { ...r.prepared, image };
+    const tc = toolchainOf(c.s, json<Requires>(t.requires, {}).toolchains);
+    if (!tc) return finish(c, run, `no toolchain image for ${json<Requires>(t.requires, {}).toolchains?.join(", ") || "this task"}`);
+    const kept: Kept = { ...r.prepared, image: tc.image, toolchain: tc.name };
     run.prepared = JSON.stringify(kept);
     await patchRun(db, run.task_id, { prepared: run.prepared });
     return next(c, run, t, FIRST_GROUP);
@@ -1453,7 +1665,8 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
         if (!warmLog) await podLog(c, run, name, "environment");
         // Why the server did not come up is in its own output.
         if (name === POSTGRES_WAIT_CONTAINER) await podLog(c, run, POSTGRES_CONTAINER, "environment");
-        failed = (name === WARM_RESTORE_CONTAINER ? reported(term.message) : clean(term.message)) || fallback;
+        failed = (name === PACKAGES_CONTAINER ? packagesFailure(c, run, t, term.message) : null)
+          ?? ((name === WARM_RESTORE_CONTAINER ? reported(term.message) : clean(term.message)) || fallback);
       }
     }
     // The pod's regular containers (a parallel run's steps, or its last step) all ran: each one's log and result are kept, and
@@ -1548,7 +1761,11 @@ async function endStage(c: EnvCtx, run: Run, t: TaskRow, pod: KPod): Promise<voi
   }
   if (run.stage === up) {
     await podLog(c, run, "upload", "artifacts");
-    if (statusOf(pod, "upload")?.state?.terminated?.exitCode !== 0) await appendLog(db, c.env.id, run.task_id, "artifacts", `artifact upload failed: ${podFailure(pod)}\n`);
+    if (statusOf(pod, "upload")?.state?.terminated?.exitCode !== 0) {
+      const why = `artifact upload failed: ${podFailure(pod)}`;
+      await appendLog(db, c.env.id, run.task_id, "artifacts", `${why}\n`);
+      if (run.failed === null) return lose(c, run, why);
+    }
     return finish(c, run, run.failed);
   }
   return lose(c, run, `The build pod run is at an unknown stage ${run.stage}`);
@@ -1567,8 +1784,12 @@ async function next(c: EnvCtx, run: Run, t: TaskRow, stage: number): Promise<voi
  * an API error) leaves the run at the stage without a pod and is retried with backoff; after CREATE_TRIES or
  * CREATE_GIVE_UP_MS the task is lost.
  */
-async function createStage(c: EnvCtx, run: Run, t: TaskRow, stage: number): Promise<void> {
+async function createStage(c: EnvCtx, run: Run, given: TaskRow, stage: number): Promise<void> {
   const { db } = c.d;
+  // Read again before a pod starts: the pass read its runs' tasks once, and one may have been cancelled since.
+  const t = await taskOf(db, given.id);
+  if (!t || t.env_id !== c.env.id || (t.state !== "claimed" && t.state !== "running")) return removeRun(c, run);
+  c.tasks.set(t.id, t);
   const plan = json<TaskStep[]>(t.plan, []);
   const groups = groupsOf(plan);
   const left = leftSec(c, run);
@@ -1730,21 +1951,10 @@ export function startPodLauncher(db: Db, signal: AbortSignal, log: (line: string
   const deps: LauncherDeps = { db, api: api && guard ? guardedApi(api, guard) : api, configMaps: api, placement, caches: api, capacity: api, defaultImage: envVar("IMAGE") ?? null, log };
   const state = new LauncherState();
   const workspaces = new WorkspaceState();
-  void (async () => {
-    while (!signal.aborted) {
-      try {
-        await section("pods", () => launcherPass(deps, state));
-      } catch (e) {
-        log(`pod launcher: ${(e as Error).stack ?? e}`);
-      }
-      workspaces.warm = state.warm;
-      workspaces.capacity = deps.capacity ? (s) => sharedCapacity(deps, state, s) : null;
-      try {
-        await section("workspaces", () => workspacePass(deps, workspaces));
-      } catch (e) {
-        log(`workspace launcher: ${(e as Error).stack ?? e}`);
-      }
-      await sleep(PASS_MS, undefined, { signal }).catch(() => {});
-    }
-  })();
+  void runLauncherLoops(signal, log, {
+    pods: () => launcherPass(deps, state),
+    workspaces: () => workspaceLauncherPass(deps, state, workspaces),
+    // So the first workspaces can start warm.
+    workspacesAfter: firstWarmRead(state, signal),
+  });
 }

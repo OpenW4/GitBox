@@ -36,15 +36,30 @@ const COLUMNS = [
 
 /** Workspace rows by ids, environment and states, remote call ids or an id subquery; `checkpoint` adds the checkpoint blob (and reads `alone`). 1 statement. */
 export async function loadWorkspaces(db: Db, src: WorkspaceSource, opt: { checkpoint?: boolean } = {}): Promise<Map<number, WorkspaceRow>> {
-  const out = new Map<number, WorkspaceRow>();
-  if (("ids" in src && !src.ids.length) || ("remoteCallIds" in src && !src.remoteCallIds.length)) return out;
+  if (("ids" in src && !src.ids.length) || ("remoteCallIds" in src && !src.remoteCallIds.length)) return new Map();
   const q = queryDb(db);
   let b = q.k.selectFrom("main.workspaces").select(opt.checkpoint ? [...COLUMNS, "checkpoint"] as const : COLUMNS).orderBy("id");
   if ("ids" in src) b = b.where(kx.inList(db, "id", src.ids, "bigint"));
   else if ("env" in src) b = b.where("env_id", "=", src.env).where("state", "in", src.states);
   else if ("remoteCallIds" in src) b = b.where(kx.inList(db, "remote_call_id", src.remoteCallIds, "bigint"));
   else b = b.where("id", "in", src.idsFrom);
-  for (const r of await q.all(b, opt.checkpoint ? { alone: true } : undefined)) out.set(Number(r.id), r as WorkspaceRow);
+  return workspacesOf(await q.all(b, opt.checkpoint ? { alone: true } : undefined));
+}
+
+/** The query of loadWorkspaces for the rows in `states` (no checkpoint) of environment `env`, or of every one, for a statement that reads it beside its own. */
+export function envWorkspacesQuery(db: Db, states: readonly WorkspaceStateName[], env?: string) {
+  return queryDb(db).k.selectFrom("main.workspaces").select(COLUMNS).orderBy("id").$if(env !== undefined, (b) => b.where("env_id", "=", env!)).where("state", "in", [...states]);
+}
+
+/** The query of loadWorkspaces for the rows `ids` (no checkpoint), for a statement that reads it beside its own; workspacesOf maps its rows. */
+export function workspacesByIdQuery(db: Db, ids: readonly number[]) {
+  return queryDb(db).k.selectFrom("main.workspaces").select(COLUMNS).where(kx.inList(db, "id", [...ids], "bigint")).orderBy("id");
+}
+
+/** Workspace rows by id, as loadWorkspaces gives them. Pure. */
+export function workspacesOf(rows: readonly Record<string, unknown>[]): Map<number, WorkspaceRow> {
+  const out = new Map<number, WorkspaceRow>();
+  for (const r of rows) out.set(Number(r.id), r as WorkspaceRow);
   return out;
 }
 
@@ -214,9 +229,29 @@ export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "
     if (s !== "queued" && s !== "leased") continue;
     let l = out.get(ws);
     if (!l) out.set(ws, l = []);
-    l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? call!.queuedSince ?? call!.since : null });
+    l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? call!.queuedSince ?? call!.since : null, leasedSince: s === "leased" ? call!.leasedAt ?? call!.since : null });
   }
   return out;
+}
+
+/**
+ * The query of liveBoundCalls for workspace `id`, for a statement that reads it beside its own: its calls that are queued or leased,
+ * the one workspaces.remote_call_id names (`alone`) and those bound by remote_calls.workspace_id. boundCallsOf maps its rows.
+ */
+export function boundCallsQuery(db: Db, id: number) {
+  const k = queryDb(db).k;
+  const primary = () => k.selectFrom("main.workspaces as w").select("w.remote_call_id").where("w.id", "=", id);
+  return k.selectFrom("main.remote_calls as c").select((eb) => ["c.id", "c.state", "c.since", "c.queued_since", eb.case().when("c.id", "in", primary()).then(1).else(0).end().as("alone")])
+    .where((eb) => eb.or([eb("c.workspace_id", "=", id), eb("c.id", "in", primary())])).where("c.state", "in", ["queued", "leased"]).orderBy("c.id");
+}
+
+/** The calls of boundCallsQuery's rows, as liveBoundCalls lists them for their workspace. Pure. */
+export function boundCallsOf(rows: readonly Record<string, unknown>[]): BoundCall[] {
+  return rows.flatMap((r) => {
+    const s = r.state;
+    if (s !== "queued" && s !== "leased") return [];
+    return [{ id: Number(r.id), state: s, alone: Number(r.alone) === 1, queuedSince: s === "queued" ? Number(r.queued_since ?? r.since) : null }];
+  });
 }
 
 /** The workspace whose tools call `callId` uses: its remote_calls.workspace_id, else the workspace whose remote_call_id it is. 1 or 2 statements. */

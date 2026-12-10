@@ -3,6 +3,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
 import { freshConfig } from "../control/settings.ts";
+import type { Config } from "../control/types.ts";
 import { addAudit } from "../control/audit.ts";
 import type { AccessRow, Login, RemovedSummary, Role } from "./types.ts";
 
@@ -211,8 +212,13 @@ export async function loadOwnLogins(db: Db): Promise<Set<string>> {
     q.get(q.k.selectFrom("main.github_app").select("slug").where("id", "=", 1)),
     freshConfig(db, ["pipeline_login", "app_slugs"]),
   ]));
+  return ownLoginsOf(cfg, app?.slug ?? null);
+}
+
+/** loadOwnLogins from the settings and the installed app's slug. */
+export function ownLoginsOf(cfg: Pick<Config, "pipelineLogin" | "appSlugs">, appSlug: string | null): Set<string> {
   const out = new Set<string>();
   if (cfg.pipelineLogin) out.add(cfg.pipelineLogin.toLowerCase());
-  for (const s of [...cfg.appSlugs, ...(app?.slug ? [app.slug] : [])]) out.add(s.toLowerCase()).add(`${s.toLowerCase()}[bot]`);
+  for (const s of [...cfg.appSlugs, ...(appSlug ? [appSlug] : [])]) out.add(s.toLowerCase()).add(`${s.toLowerCase()}[bot]`);
   return out;
 }

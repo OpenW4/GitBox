@@ -34,8 +34,9 @@ export type CapPod = {
   unschedulable: boolean;
   /**
    * A workspace pod or one its session started (build, moved build or fetch pod; src/build/workspace-pods.ts). Builds never yield
-   * to one: its class already puts it ahead of build pods in the scheduler's queue and never preempts, and one pinned to its
-   * volume's node cannot get room from builds pausing everywhere.
+   * to one: under `workspacePriority` `craft` its class already puts it ahead of build pods in the scheduler's queue and never
+   * preempts; under `cluster-default` it names no class and runs at the cluster's default priority; and one pinned to its volume's node cannot
+   * get room from builds pausing everywhere.
    */
   workspace?: boolean;
 };
@@ -70,6 +71,11 @@ export type Capacity = {
   take(request: Res, prefer?: readonly string[]): string | null;
   /** Gives back a request taken earlier (on `node`, when it had one) and its share of the quota. */
   release(request: Res, node: string | null): void;
+  /**
+   * Deducts a pod another view placed: from `node` when this view has it, and from the quota when `inQuota` (the pod counts
+   * there). Both may go below none.
+   */
+  book(request: Res, node: string | null, inQuota: boolean): void;
   /** How many more pods of this size fit, node by node and within quota. */
   countFit(request: Res): number;
   /**
@@ -212,9 +218,10 @@ export type CapacityInput = {
 };
 
 /**
- * `want`, the summed request of a plan's parallel run, lowered to what one node (of `rooms`) and the quota's hard total `hard`
- * can hold, so the run's steps share it (pods.ts runCpu, RunCap) instead of the task never fitting. Never below `least`, what
- * the plan needs with its steps one at a time: a task that does not fit even so is still too large.
+ * `want`, a run's request (its largest step's, or the summed request of a plan's parallel run), lowered to what one node (of
+ * `rooms`) and the quota's hard total `hard` can hold, so its step containers request at most it and a parallel run's steps
+ * share it (pods.ts cpuCap, runCpu, RunCap) instead of the task never fitting. Never below `least`, what the plan needs with
+ * its steps one at a time at the environment's cpuRequest: a task that does not fit even so is still too large.
  */
 export function capRequest(want: Res, least: Res, rooms: readonly Res[], hard: Res | null): Res {
   const out: Res = { ...want };
@@ -313,6 +320,11 @@ export function computeCapacity(input: CapacityInput): Capacity {
       best.free.cpu -= r.cpu; best.free.mem -= r.mem;
       takeQuota(r, 1);
       return best.name;
+    },
+    book(r, node, inQuota) {
+      const n = nodes.find((x) => x.name === node);
+      if (n) { n.free.cpu -= r.cpu; n.free.mem -= r.mem; }
+      if (inQuota) takeQuota(r, 1);
     },
     countFit(r) {
       if (r.cpu <= 0 && r.mem <= 0) return 0;
