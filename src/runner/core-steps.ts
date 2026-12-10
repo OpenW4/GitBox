@@ -191,14 +191,16 @@ const executing = new Set<number>();
 /** How many jobs of a task may end with its run open, each leaving the run to the next job; the next job after that loses it. */
 export const RUN_TAKEOVERS_MAX = 3;
 
-/** For the simulator's restart: the runs the stopped process executed are no longer this process's. */
-export function forgetExecutingForTests(): void {
-  executing.clear();
-}
 
 /** How long this process reuses a task's answer to "does it wait for a runner": the schedule's passes and task jobs read it again within seconds. */
 const RUNNABLE_KEEP_MS = 10_000;
 const runnableKept = new Map<number, { at: number; yes: boolean }>();
+
+/** For the simulator's restart and new worlds: what the stopped process kept (the runs it executed, its runnable answers) is not this process's. */
+export function forgetProcessForTests(): void {
+  executing.clear();
+  runnableKept.clear();
+}
 
 /**
  * The facts of `items` by item id, null for one whose facts could not be read: one batch read, and when it fails, each item on its

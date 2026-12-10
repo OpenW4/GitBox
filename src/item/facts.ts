@@ -1170,6 +1170,11 @@ export type TestedHolds = (repo: string, number: number, head: string, shas: rea
 const testedCache = new Map<string, boolean>();
 const testedKey = (item: ItemKey, head: string, sha: string): string => `${keyOf(item)}@${head}@${sha}`;
 
+/** Tests and the simulator, which run several worlds in one process: forgets every answer the loader's caches keep. */
+export function forgetFactsCaches(): void {
+  for (const m of [workflowCache, sensitiveCache, diffUnread, knownBuildCache, reviewIdReads, testedCache]) m.clear();
+}
+
 /** `TestedHolds` through the cache; `later` (inside a transaction) defers an uncached read and answers null. */
 async function testedHolds(read: TestedHolds, item: ItemKey, head: string, shas: readonly string[], later?: (read: () => Promise<unknown>) => void): Promise<Set<string> | null> {
   const known = shas.map((sha) => testedCache.get(testedKey(item, head, sha)));
