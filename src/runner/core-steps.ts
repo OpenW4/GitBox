@@ -933,10 +933,12 @@ export async function statusStep(db: Db, now: string, deps?: Partial<CoreDeps>, 
   const [marks, live] = await db.together(() => Promise.all([loadLaneState(db, ["mark"]), loadLiveJobs(db)]));
   const mark = statusMark(now, live);
   const failures: unknown[] = [];
+  // The marks of the passes that went through, written together after both.
+  const moved: string[] = [];
   const pass = async (step: string, run: (since: string | undefined) => Promise<number>): Promise<number> => {
     try {
       const n = await run(marks.get(`mark|${step}|`)?.value || undefined);
-      await saveLaneState(db, [{ kind: "mark", step, value: mark }]);
+      moved.push(step);
       return n;
     } catch (e) {
       log(`${step === STATUS_MARK ? "status comments" : "merge checks"}: ${e instanceof Error ? e.message : String(e)}`);
@@ -946,6 +948,7 @@ export async function statusStep(db: Db, now: string, deps?: Partial<CoreDeps>, 
   };
   const comments = await pass(STATUS_MARK, (since) => queueStatusEffects(db, now, since !== undefined ? { changedSince: since } : {}));
   const checks = await pass(MERGE_CHECK_MARK, (since) => queueMergeCheckEffects(db, now, since !== undefined ? { changedSince: since } : {}));
+  if (moved.length) await saveLaneState(db, moved.map((step) => ({ kind: "mark" as const, step, value: mark })));
   if (failures.length) throw failures[0];
   return { did: comments + checks, note: `${comments} status comments and ${checks} merge checks queued` };
 }

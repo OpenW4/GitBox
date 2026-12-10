@@ -40,6 +40,12 @@ export const BOOKKEEPING_SETTINGS = [
 // Each family is anchored at the start of the key: a per-repo key is `<key>:<repo>`, so a suffix would match repo names.
 const BOOKKEEPING_SETTING_LIKE = ["leader:%", "warm\\_bytes:%", "sync\\_%points\\_last\\_run", "pipeline\\_fp:%", "build\\_feature:%", "pr\\_builds\\_%"];
 
+/** BOOKKEEPING_SETTING_LIKE as regular expressions: `%` matches anything, a backslash escapes the next character. */
+const BOOKKEEPING_SETTING_RE = BOOKKEEPING_SETTING_LIKE.map((l) => new RegExp(`^${l.split("%").map((p) => p.replace(/\\(.)/g, "$1").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`, "s"));
+
+/** Whether a write of the setting `key` bumps no counter and sends no notification: shownSettings is false for it. */
+export const isBookkeepingSetting = (key: string): boolean => BOOKKEEPING_SETTINGS.includes(key) || BOOKKEEPING_SETTING_RE.some((r) => r.test(key));
+
 /** SQL condition on `key` that is true for the settings that matter to a page. */
 export function shownSettings(key: string): string {
   const names = BOOKKEEPING_SETTINGS.map((k) => `'${k}'`).join(", ");

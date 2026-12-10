@@ -17,7 +17,7 @@ import { budgetLine, PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/writ
 import { defaultPerDay, lanesInOrder, limitSteps, RETRY_DEADLINE_MIN_MS, zeroOnlySteps } from "../stages/registry.ts";
 import { EVAL_EVERY_MS, evalRepo } from "../eval/schedule.ts";
 import { GROOM_MAX_FAILURES, GROOM_SWEEP_MS } from "../groom/schedule.ts";
-import { loadGroomMarks, loadReposWithDueRefs, loadReposWithNewMerges } from "../data/groom/index.ts";
+import { loadGroomDue } from "../data/groom/index.ts";
 import { checkRequest, JobError, now } from "./jobs.ts";
 import { jobFailureDependency, progressThisRun, RETRY_TRIES_MAX, retryVerdict } from "./retry-on.ts";
 import { codeChangedAt, coreHealthOf, loadCoreHealth } from "./core-health.ts";
@@ -231,8 +231,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     extra: async () => String(Math.floor(Date.now() / 3_600_000)),
     detect: async (db, ctx) => {
       if (!ctx.tracked.length) return [];
-      const marks = await loadGroomMarks(db);
-      const [merged, due] = await Promise.all([loadReposWithNewMerges(db, ctx.tracked, marks), loadReposWithDueRefs(db, GROOM_MAX_FAILURES)]);
+      const { marks, merged, due } = await loadGroomDue(db, ctx.tracked, GROOM_MAX_FAILURES);
       const t = Date.now();
       const sweeps = new Set<string>(), repos: string[] = [];
       for (const repo of ctx.tracked) {
@@ -256,12 +255,12 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     detect: async (db, ctx) => {
       const repo = await evalRepo(db);
       if (!repo) return [];
-      const held = await loadCrashHold(db, "eval");
+      const [held, lastPerStep] = await db.together(() => Promise.all([loadCrashHold(db, "eval"), loadLastJobPerStep(db, ["eval"])]));
       if (held !== null) {
         ctx.notes.eval = `eval job ${held} hit the runner's crash limit; no eval is queued until an operator acknowledges its warning`;
         return [];
       }
-      const last = (await loadLastJobPerStep(db, ["eval"])).get("eval");
+      const last = lastPerStep.get("eval");
       const due = last ? Date.parse(last.requested_at) + EVAL_EVERY_MS : 0;
       if (due > Date.now()) { ctx.wake.push(due); return []; }
       return [{ step: "eval", params: { repo } }];
