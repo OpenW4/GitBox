@@ -72,7 +72,7 @@ test("a log chunk with a NUL byte is copied without it, and the next chunk still
   }
 });
 
-test("a run that gave its job up stores its last lines while the next run copies its own, on another host or on the same file, and no text is lost or stored twice", async () => {
+test("a run that gave its job up stores its last lines while the next run copies its own, on another host or on the same file in any process, and no text is lost or stored twice", async () => {
   const dir = mkdtempSync(join(SCRATCH, "job-log-"));
   const db = await connectDb(join(dir, "jobs.db"));
   try {
@@ -100,10 +100,10 @@ test("a run that gave its job up stores its last lines while the next run copies
     await b.copy(db, [second], true);
     appendFileSync(onB, "third run\n");
     await b.copy(db, [third], true);
-    // Claimed again on A: its file holds the first run's text, more bytes than the stored log's last chunk ends at in B's file.
+    // Claimed again on A by a new process: its file holds the first run's text, more bytes than the stored log ends at in B's file.
     const fourth = JobLogCopy.open(id, onA, 4, true);
     appendFileSync(onA, "fourth run\n");
-    await a.copy(db, [fourth], true);
+    await new JobLogs().copy(db, [fourth], true);
     const tail = await storedLogTail(db, id, 4096);
     assert.equal(tail?.log, `${long}first run, last line\nsecond run\nsecond run, later\nsecond run, last line\nthird run\nfourth run\n`);
   } finally {

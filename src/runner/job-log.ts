@@ -3,7 +3,7 @@
 // disk can show the log. One copy writes the new lines of every running job in one INSERT (and, past the cap, one
 // DELETE of the oldest chunks), never a transaction held across file reads. Only the last JOB_LOG_KEEP_BYTES of a job
 // are kept, for JOB_LOG_KEEP_MS; the file keeps everything. Chunks are scrubbed before they are stored, and again when read.
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Db } from "../db/index.ts";
@@ -150,7 +150,11 @@ export class JobLogCopy {
 
   /** Records a failed write of `c`; when it is skipped, the note to store in its place (under its number and offsets), else null. */
   failed(c: Chunk, e: unknown): Chunk | null {
-    if (!isDataError(e) || ++this.#failures < SKIP_AFTER_FAILURES) return null;
+    if (!isDataError(e)) {
+      this.#failures = 0;
+      return null;
+    }
+    if (++this.#failures < SKIP_AFTER_FAILURES) return null;
     this.#failures = 0;
     return { ...c, chunk: `[log text skipped: ${c.next_start - c.start} bytes could not be stored]\n` };
   }
@@ -162,18 +166,38 @@ export class JobLogCopy {
   }
 }
 
-/** Jobs a host remembers the log file and offset of, oldest dropped first. */
-const COPIED_KEPT = 10_000;
+/** The file beside a job's log file that holds how far its text was copied into job_log_chunks. */
+export const copiedPath = (logPath: string): string => `${logPath}.copied`;
+
+/** How far the log file at `logPath` was copied, from the file beside it; 0 when there is none (a file no copy read). */
+function readCopied(logPath: string): number {
+  try {
+    const n = Number(readFileSync(copiedPath(logPath), "utf8"));
+    return Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** Writes how far the log file at `logPath` was copied: a new file renamed over the old, so a reader never sees half of it. */
+function writeCopied(logPath: string, offset: number): void {
+  const path = copiedPath(logPath);
+  try {
+    writeFileSync(`${path}.tmp`, String(offset));
+    renameSync(`${path}.tmp`, path);
+  } catch {
+    // A missing offset only means a resumed run on this file copies it again from its start.
+  }
+}
 
 /**
  * The log copies of one job host: they run one after another, so a copy never reads a file while an earlier copy of it is
- * being written. It remembers per job the file its last copy read and how far, so a resumed run on that file goes on after
- * what this host copied of it, and a run on any other file (another host's run before, or a new disk) copies its file from
- * the start; no text of either is lost or stored twice.
+ * being written. After each copy, the file beside a job's log file records how far it was copied, so a resumed run on that
+ * file, in any process, goes on from there; a run on a file without one (another host's disk, a new disk) copies its file
+ * from the start. No text is lost or stored twice.
  */
 export class JobLogs {
   #queue: Promise<void> = Promise.resolve();
-  #copied = new Map<number, { path: string; offset: number }>();
 
   /**
    * Copies the new lines of `copies` in one INSERT (and, for the jobs past the cap, one DELETE), after the copies queued
@@ -189,20 +213,13 @@ export class JobLogs {
     const resuming = copies.filter((c) => c.resuming);
     if (resuming.length) {
       const cursors = await loadLogCursors(db, resuming.map((c) => c.job));
-      for (const c of resuming) {
-        const copied = this.#copied.get(c.job);
-        c.resume(cursors.get(c.job), copied?.path === c.path ? copied.offset : 0);
-      }
+      for (const c of resuming) c.resume(cursors.get(c.job), readCopied(c.path));
     }
+    const before = copies.map((c) => c.offset);
     try {
       await this.#store(db, copies, final);
     } finally {
-      for (const c of copies) {
-        if (c.resuming) continue;
-        this.#copied.delete(c.job);
-        this.#copied.set(c.job, { path: c.path, offset: c.offset });
-        if (this.#copied.size > COPIED_KEPT) this.#copied.delete(this.#copied.keys().next().value!);
-      }
+      copies.forEach((c, i) => { if (c.offset !== before[i]) writeCopied(c.path, c.offset); });
     }
   }
 
