@@ -33,7 +33,7 @@ import { BuildError, buildEnvsOf } from "../build/envs.ts";
 import { SourceTooLargeError } from "../build/source-limit.ts";
 import { CloneIncompleteError, NAMED_MISSING } from "../build/clone-repair.ts";
 import { isNodeToolchain, repoToolchain, toolchainsOf, type ToolchainChoice } from "../build/toolchain-choice.ts";
-import { finishCallRun } from "../agents/runs.ts";
+import { finishCallRun, finishCallRunWith } from "../agents/runs.ts";
 import { GivenBackError, NoTakerError, StoppedError, WaitLimitError } from "../agents/call.ts";
 import { giveBackCheck, loadPassRouter, runLane, TURN_QUEUE_WAIT_MS } from "../runner/core-route.ts";
 import { readFailure } from "./ci-logs.ts";
@@ -144,7 +144,11 @@ export type EarlierCall = "open" | "read" | "ended";
  * ended the turn before its reply, at a progress limit or a cut (TurnStopLimit), with the model's last text; the report is then null.
  * `cost`: what the turn's call reported, in USD; null when it reported none (a stopped turn: its tokens stay on its agent run).
  */
-export type TurnReply = { callId: string; report: SessionReport | null; error?: string; cost: number | null; model?: string; stopped?: { limit: TurnStopLimit; error: string; lastText: string | null } };
+/**
+ * `ended`: the outcome of the turn's call when the turn left its reply unread and its run open, for the turn's record to take
+ * and end in its own write (turnRecorded).
+ */
+export type TurnReply = { callId: string; report: SessionReport | null; error?: string; cost: number | null; model?: string; stopped?: { limit: TurnStopLimit; error: string; lastText: string | null }; ended?: CallOutcome };
 
 /** The item's own facts a session's inputs come from; each has a real default, and the simulator and tests replace them. */
 export type InputDeps = {
@@ -945,7 +949,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
           to = await routed(as, true);
           adopt = undefined;
         }
-        await recordTurn(db, { sessionId: s.id, session: { addTurns: 1, addCost: r.cost ?? 0 }, runId: run.id, run: { addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) } });
+        await turnRecorded(db, r, { sessionId: s.id, session: { addTurns: 1, addCost: r.cost ?? 0 }, runId: run.id, run: { addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) } });
         return { ...r, ms: Date.now() - started };
       },
     };
@@ -1548,7 +1552,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
     adopt = undefined;
     adoptAskAgain = false;
     n++;
-    await recordTurn(db, {
+    await turnRecorded(db, r, {
       sessionId: session.id, session: { lastCallId: r.callId, addTurns: 1, addCost: r.cost ?? 0 },
       runId: run.id, run: { callId: r.callId, addTurns: 1, addCost: r.cost ?? 0, ...(r.cost === null && { addCostUnreported: 1 }) },
     });
@@ -1744,6 +1748,12 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
   };
 }
 
+/** A turn's record (recordTurn), which also takes its call's reply and ends its run when the turn left them (TurnReply.ended). */
+async function turnRecorded(db: Db, r: TurnReply, rec: Parameters<typeof recordTurn>[1]): Promise<void> {
+  const ended = r.ended;
+  await recordTurn(db, rec, ended ? { callId: Number(r.callId), nowMs: Date.now(), finish: async (also) => await finishCallRunWith(db, ended, also) } : undefined);
+}
+
 async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnReply> {
   const { login, lane } = turnLane(o);
   const tier: Tier = tierOfModel(p.model);
@@ -1792,7 +1802,7 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   const wait = (callId: number) => {
     const check = parkPoint([wakeKey.call(callId), wakeKey.task(o.task.id)]);
     return {
-      log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack, stickyCap: false,
+      log: () => {}, ...(!o.sibling && { maxWaitMs: TURN_QUEUE_WAIT_MS }), giveBack, stickyCap: false, keepReply: true,
       ...(check && { park: async (due: number, leased?: boolean) => {
         if (leased) await check(Date.now() + PARK_LEASED_RECHECK_MS);
         // A held call wakes at its hold's end, so the give-back wait that follows counts from then, not from a later look.
@@ -1845,17 +1855,19 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
     if (e instanceof NoTakerError || e instanceof WaitLimitError) throw new InfraError("runner", `${NO_ROOM} ${(e as Error).message}`, { cause: e });
     throw e;
   }
-  await finishCallRun(db, out);
   if (out.state === "unclaimed") throw new InfraError("runner", `${NO_ROOM} call ${id} was not taken by the session's Task Runner`);
   // A turn its helper ended at a progress limit or a cut is the session's stop or cut, not the call's failure: the task goes on
-  // from the workspace.
+  // from the workspace. The turn's record ends the call's run (turnRecorded), and takes a done call's reply, which the wait left.
   if (out.state === "failed" && out.stop) {
     const limit: TurnStopLimit = out.stop.limit;
-    return { callId: String(id), cost: null, model: p.model, report: null, stopped: { limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null } };
+    return { callId: String(id), cost: null, model: p.model, report: null, stopped: { limit, error: out.error.slice(0, 300), lastText: out.stop.lastText ?? null }, ended: out };
   }
-  if (out.state === "failed") throw new InfraError("call", `call ${id} failed: ${out.error.slice(0, 300)}`);
+  if (out.state === "failed") {
+    await finishCallRun(db, out);
+    throw new InfraError("call", `call ${id} failed: ${out.error.slice(0, 300)}`);
+  }
   const parsed = parseReport(out.text);
-  return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }) };
+  return { callId: String(id), cost: out.costUsd ?? 0, model: p.model, ...("report" in parsed ? { report: parsed.report } : { report: null, error: parsed.error }), ended: out };
 }
 
 export const sessionDeps: SessionDeps = { turn: async (o) => await turnCall(o.db, await itemSessionPrompt(o.db, o.task, o.as, o.toolchains, o.toolchain), o) };
