@@ -224,18 +224,19 @@ async function relinkIn(db: Db, wants: readonly { item: ItemKey; why: string; al
 
 /**
  * relinkIn in a write of its own under the items' domains, so it never reaches another item's rows (tellLinks only sends
- * events); `inside` runs last in it, and `also` names the other items whose rows it writes. Nothing is written when there is
- * nothing to find again.
+ * events); `inside` runs last in it, and `also` names the other items whose rows it writes. With `background` the item core
+ * applies the write's events after the call returns. Nothing is written when there is nothing to find again.
  */
-async function relinkWrite(db: Db, wants: readonly { item: ItemKey; why: string; always?: boolean }[], at: string, o: { reads?: HeadReads; inside?: () => Promise<void>; also?: readonly ItemKey[] } = {}): Promise<void> {
+async function relinkWrite(db: Db, wants: readonly { item: ItemKey; why: string; always?: boolean }[], at: string, o: { reads?: HeadReads; inside?: () => Promise<void>; also?: readonly ItemKey[]; background?: boolean } = {}): Promise<void> {
   if (!wants.length && !o.inside) return;
   const domains = [...new Set([...wants.map((w) => w.item), ...(o.also ?? [])].map(itemDomain))];
   const run = async () => {
     await relinkIn(db, wants, at, o.reads);
     await o.inside?.();
   };
-  if (domains.length) await domainWrite(db, domains, "another item's dependency links", run, { pipeline: true });
-  else await db.write(run, { pipeline: true });
+  const opts = { pipeline: true, ...(o.background ? { afterCommit: "background" as const } : {}) };
+  if (domains.length) await domainWrite(db, domains, "another item's dependency links", run, opts);
+  else await db.write(run, opts);
 }
 
 /** Finds the links of `items` again and tells the items they changed for (computeLinks, tellLinks), in one write. */
@@ -599,7 +600,7 @@ export async function syncPrDeps(db: Db, client: Querier, now: Date = new Date()
 
 /**
  * The deps chore's reads of a round, in one write under their PRs' domains: each read stored, the links it finds and the events
- * that tell the items (the events go through the inbox), and each failure recorded from the one on record (`stored`); a failure
+ * that tell the items (the events go through the inbox; the item core applies them after the chore goes on), and each failure recorded from the one on record (`stored`); a failure
  * that ends the retry series lets the PR go on without its pins.
  */
 async function storeReads(db: Db, results: readonly { item: ItemKey; head: string; read: ReturnType<typeof readDeps> | null; pins: DepPin[] }[], stored: ReadonlyMap<string, PrDeps>, at: string): Promise<void> {
@@ -607,7 +608,7 @@ async function storeReads(db: Db, results: readonly { item: ItemKey; head: strin
   const ok = results.filter((x) => x.read), failed = results.filter((x) => !x.read);
   const reads: HeadReads = new Map(ok.map((x) => [keyOf(x.item), { head: x.head, pins: x.pins }]));
   await relinkWrite(db, ok.map((x) => ({ item: x.item, why: `read:${x.head}`, always: true })), at, {
-    reads, also: failed.map((x) => x.item),
+    reads, also: failed.map((x) => x.item), background: true,
     inside: async () => {
       await savePrDepsMany(db, ok.map((x) => ({ item: x.item, head: x.head, ecosystems: x.read!.ecosystems, pins: x.pins, readAt: at })));
       const fails = await failPrDepsMany(db, failed.map((x) => ({ item: x.item, head: x.head, note: "GitHub did not return the dependency manifests", was: stored.get(keyOf(x.item))?.fail ?? null })), at);
@@ -725,6 +726,6 @@ export async function recheckOffDefault(db: Db, client: Querier, at: string): Pr
   await domainWrite(db, due.map((x) => itemDomain(x.item)), "another item's dependency links", async () => {
     await savePrDepsMany(db, saves);
     await tellLinksAll(db, tells, at);
-  }, { pipeline: true });
+  }, { pipeline: true, afterCommit: "background" });
   return tells.length;
 }
