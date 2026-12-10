@@ -12,13 +12,15 @@ import { putRepos } from "../helpers/repos.ts";
 import { tmpdir } from "../world-db.ts";
 import { expectBudget } from "./budget.ts";
 
+/** Round trips one finish costs on Postgres: the end with its notification, then the wake of the jobs parked on the task. */
+const TRIPS = 2;
 const SHA = "a".repeat(40);
 const CAPS = { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["node-24"] };
 /** The most step results a finish may carry. */
 const MOST_RESULTS = 40;
 
 test("finishing a task of forty steps beside a hundred running tasks costs what finishing one of one step beside one costs", async () => {
-  await expectBudget("task finish", async (k) => {
+  const { one } = await expectBudget("task finish", async (k) => {
     const file = join(tmpdir("budget-finish"), "t.db");
     const db = await connectDb(file);
     process.env.AUTOCRAFT_ARTIFACT_DIR = tmpdir("budget-finish-artifacts");
@@ -38,4 +40,5 @@ test("finishing a task of forty steps beside a hundred running tasks costs what 
       close: () => db.close(),
     };
   }, { perUnit: 0 });
+  if (one.roundTrips > 0) assert.ok(one.roundTrips <= TRIPS, `a finish costs ${one.roundTrips} round trips, at most ${TRIPS}`);
 });

@@ -122,6 +122,23 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
   return { lease, bundle: r.bundle ?? null, harness: r.harness ?? null, harnessVersion: r.harness_version ?? null, referenceRepo: r.reference_repo ?? null, steer: Number(r.steer ?? 0) === 1 };
 }
 
+/**
+ * Whether the lease with `secret` is call `callId`'s and live as loadLiveLease finds it without a write of its own (not lost, its
+ * credential still a runner's of a maintainer or a restricted one, its login recorded), for a statement that reads it beside its
+ * own. False also where loadLiveLease would end the lease first, so a caller that reads false asks loadLiveLease.
+ */
+export function leaseHeldExpr(db: Db, eb: Eb, secret: string, callId: number, now: number): Expression<SqlBool> {
+  const w = schemaEb(eb) as any;
+  if (!validSecret(secret)) return w.lit(false);
+  return w.exists(w.selectFrom("main.remote_calls as hc")
+    .leftJoin("main.mcp_tokens as ht", (j: any) => j.onRef("ht.id", "=", "hc.token_id").on("ht.kind", "=", "runner").on("ht.expires_at", ">", new Date(now).toISOString()))
+    .leftJoin("main.access as ha", (j: any) => j.onRef("ha.login", "=", "ht.login").on("ha.role", "in", ["maintainer", "operator"]))
+    .select(w.lit(1).as("one"))
+    .where("hc.lease_secret_hash", "=", sha256hex(secret)).where("hc.state", "=", "leased").where("hc.id", "=", callId).where("hc.user_login", "is not", null)
+    .where((x: any) => x.not(lostLeaseExpr(db, x, now, "hc")))
+    .where((x: any) => x.or([x("ha.login", "is not", null), x(x.fn.coalesce("ht.restricted", x.lit(0)), "=", 1)])));
+}
+
 const validSecret = (secret: string | undefined): secret is string => !!secret && secret.length <= 200 && secret.startsWith("aclease_");
 
 /** The call by lease secret joined to the runner credential (`mcp_tokens`, `access`), with a `lost` flag. 1 statement; the slow path runs `expireLeases` or `unlease`. */

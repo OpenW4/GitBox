@@ -11,12 +11,14 @@ import { putRepos } from "../helpers/repos.ts";
 import { tmpdir } from "../world-db.ts";
 import { expectBudget, K } from "./budget.ts";
 
+/** Round trips one claim costs on Postgres. */
+const TRIPS = 5;
 const SHA = "a".repeat(40);
 const PLAN = [{ name: "t", cmd: ["true"], network: "none" as const, timeoutSec: 10 }];
 const CAPS = { os: "linux", arch: "x86_64", cpus: 8, memGb: 32, diskGb: 200, display: false, gpu: false, toolchains: ["node-24"] };
 
 test("a claim of a hundred queued tasks costs what a claim of one costs", async () => {
-  await expectBudget("task claim", async (k) => {
+  const { one } = await expectBudget("task claim", async (k) => {
     const file = join(tmpdir("budget-claim"), "t.db");
     const db = await connectDb(file);
     process.env.AUTOCRAFT_ARTIFACT_DIR = tmpdir("budget-claim-artifacts");
@@ -31,4 +33,5 @@ test("a claim of a hundred queued tasks costs what a claim of one costs", async 
       close: () => db.close(),
     };
   }, { perUnit: 0 });
+  if (one.roundTrips > 0) assert.ok(one.roundTrips <= TRIPS, `a claim costs ${one.roundTrips} round trips, at most ${TRIPS}`);
 });

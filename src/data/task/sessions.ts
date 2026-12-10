@@ -108,6 +108,18 @@ export async function noteRun(db: Db, runId: number, p: RunNote): Promise<void> 
   await retryRows(db, () => atomically(db, 1, async () => await q.run(stmt)));
 }
 
+/**
+ * noteRun while the run's task still runs: false, noting nothing, when the task no longer runs or the run has ended. The check
+ * and the note are one statement.
+ */
+export async function noteRunIfRunning(db: Db, runId: number, p: RunNote): Promise<boolean> {
+  const stmt = runNote(db, runId, p);
+  if (!stmt) return false;
+  const q = queryDb(db);
+  const guarded = stmt.where((eb) => eb(eb.selectFrom("main.tasks").select("state").whereRef("main.tasks.id", "=", "main.task_runs.task_id"), "=", "running")).returning("id");
+  return !!(await retryRows(db, () => atomically(db, 1, async () => await q.get(guarded))));
+}
+
 type RunNote = { callId?: string | null; firstCallId?: string; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } };
 
 /** The statement of noteRun; null when `p` notes nothing. */
@@ -211,13 +223,30 @@ export type EarlierTask = { id: number; kind: TaskKind; outcome: Outcome | null;
 
 /** The ended tasks of a session other than `exceptTask`, oldest first. 1 statement. */
 export async function earlierTasks(db: Db, sessionId: number, exceptTask: number): Promise<EarlierTask[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.tasks").select(["id", "kind", "outcome", "result", "pushed_head"])
-    .where("session_id", "=", sessionId).where("id", "<>", exceptTask).where("state", "=", "done").orderBy("id"));
-  return rows.map((r: Raw) => ({
-    id: Number(r.id), kind: r.kind as TaskKind, outcome: (r.outcome ?? null) as Outcome | null,
-    summary: parse<TaskResult>(r.result)?.summary ?? null, pushedHead: str(r.pushed_head),
-  }));
+  return earlierTasksOf(await queryDb(db).all(earlierTasksQuery(db, { sessionId }, exceptTask))).get(sessionId) ?? [];
+}
+
+/**
+ * The query of earlierTasks, for a statement that reads it beside its own: the ended tasks other than `exceptTask` of session
+ * `sessionId`, or of every live session of `item`; earlierTasksOf maps its rows.
+ */
+export const earlierTasksQuery = (db: Db, of: { sessionId: number } | { item: ItemKey }, exceptTask: number) => {
+  const k = queryDb(db).k;
+  const sel = k.selectFrom("main.tasks").select(["id", "kind", "outcome", "result", "pushed_head", "session_id"]);
+  const inSessions = "sessionId" in of ? sel.where("session_id", "=", of.sessionId)
+    : sel.where("session_id", "in", k.selectFrom("main.item_sessions").select("id").where("repo", "=", of.item.repo).where("number", "=", of.item.number).where("state", "=", "live"));
+  return inSessions.where("id", "<>", exceptTask).where("state", "=", "done").orderBy("id");
+};
+
+/** earlierTasksQuery's rows by session, oldest first. Pure. */
+export function earlierTasksOf(rows: readonly Raw[]): Map<number, EarlierTask[]> {
+  const out = new Map<number, EarlierTask[]>();
+  for (const r of rows) {
+    const t: EarlierTask = { id: Number(r.id), kind: r.kind as TaskKind, outcome: (r.outcome ?? null) as Outcome | null, summary: parse<TaskResult>(r.result)?.summary ?? null, pushedHead: str(r.pushed_head) };
+    const sid = Number(r.session_id);
+    (out.get(sid) ?? out.set(sid, []).get(sid)!).push(t);
+  }
+  return out;
 }
 
 /**
@@ -228,9 +257,14 @@ export type EarlierTry = { try: number; outcome: Outcome | null; stopped?: true;
 
 /** The outcome and progress-stop ends of a task's runs before `beforeTry`, oldest first (infra ends are no tries and are left out). 1 statement. */
 export async function earlierTries(db: Db, taskId: number, beforeTry: number): Promise<EarlierTry[]> {
-  const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.task_runs").select(["try", "end_kind", "layer", "outcome", "error"])
-    .where("task_id", "=", taskId).where("try", "<", beforeTry)
-    .where((eb) => eb.or([eb("end_kind", "=", "outcome"), eb.and([eb("end_kind", "=", "infra"), eb("layer", "in", [...STOPPED_LAYERS])])])).orderBy("id"));
-  return rows.map((r: Raw) => ({ try: Number(r.try), outcome: (r.outcome ?? null) as Outcome | null, ...(r.end_kind === "infra" && { stopped: true as const }), error: str(r.error) }));
+  return earlierTriesOf(await queryDb(db).all(earlierTriesQuery(db, taskId, beforeTry)));
 }
+
+/** The query of earlierTries, for a statement that reads it beside its own; earlierTriesOf maps its rows. */
+export const earlierTriesQuery = (db: Db, taskId: number, beforeTry: number) => queryDb(db).k.selectFrom("main.task_runs").select(["try", "end_kind", "layer", "outcome", "error"])
+  .where("task_id", "=", taskId).where("try", "<", beforeTry)
+  .where((eb) => eb.or([eb("end_kind", "=", "outcome"), eb.and([eb("end_kind", "=", "infra"), eb("layer", "in", [...STOPPED_LAYERS])])])).orderBy("id");
+
+/** earlierTriesQuery's rows as earlierTries gives them. Pure. */
+export const earlierTriesOf = (rows: readonly Raw[]): EarlierTry[] =>
+  rows.map((r) => ({ try: Number(r.try), outcome: (r.outcome ?? null) as Outcome | null, ...(r.end_kind === "infra" && { stopped: true as const }), error: str(r.error) }));

@@ -735,5 +735,11 @@ export function deferredCheck(cte: string, n: number, label: string): AliasedRaw
   return sql<number>`case when ${count} = ${sql.lit(n)} then 1 else cast(concat(cast(${`${DEFERRED_MARK} ${label}: `} as text), ${count}) as integer) end`.as("ok");
 }
 
+/** Postgres: a NOTIFY on `channel` whose payload is the value of `payload` as text, as a select column (one per row it is selected on). */
+export const pgNotifyOf = (channel: string, payload: Ex): RawBuilder<null> => sql<null>`pg_notify(${channel}, CAST(${x(payload)} AS TEXT))`;
+
+/** Postgres: takes the transaction-scoped advisory lock `l` (a src/db/domains.ts DomainLock), as a select column. */
+export const advisoryXactLock = (l: { k1: number; k2: number }): RawBuilder<null> => sql<null>`pg_advisory_xact_lock(${sql.lit(l.k1)}, ${sql.lit(l.k2)})`;
+
 /** Postgres: a NOTIFY on `channel` with an empty payload, as a select column; inside a transaction it goes out at the commit. */
 export const pgNotify = (channel: string): RawBuilder<unknown> => sql<unknown>`pg_notify(${channel}, '')`;
