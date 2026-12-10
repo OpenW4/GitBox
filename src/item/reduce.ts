@@ -247,14 +247,16 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
   for (let i = 0; i < order.length; i += size) {
     if (rounds.stop && (await rounds.stop())) return out;
     const part = order.slice(i, i + size);
-    const done = await recheckSome(db, event, part, woken, d);
+    const done = await recheckSome(db, event, part, woken, d, rounds.stop);
     for (const item of part) {
       const id = itemId(item);
       const r = done.get(id);
-      if (r?.ok) {
+      // An item the deadline left: the part ends before it.
+      if (!r) return out;
+      if (r.ok) {
         out.push(r.reduced);
         failures = 0;
-      } else if (r) {
+      } else {
         if (!stepFailureIsOwn(r.error, ++failures)) throw r.error;
         console.error(`core: ${event.kind} re-check of ${id} not applied; the sweep re-runs it: ${r.error instanceof Error ? r.error.message : String(r.error)}`);
       }
@@ -268,25 +270,31 @@ async function recheck(db: Db, event: RecheckEvent, d: ReduceDeps, after?: strin
 /**
  * Re-checks `items` (each once) and gives each one's outcome by its id. An autorepin's item takes its own step with the pins read
  * for it; an item woken by its wait's own key ends on what that key names while its wait holds; the others go through rounds
- * (reduceRound).
+ * (reduceRound), whose own steps after the rounds ask `stop` first: an item it left has no outcome.
  */
-async function recheckSome(db: Db, event: RecheckEvent, items: readonly ItemKey[], woken: ReadonlyMap<string, RecheckKey>, d: ReduceDeps): Promise<Map<string, RoundOutcome>> {
+async function recheckSome(db: Db, event: RecheckEvent, items: readonly ItemKey[], woken: ReadonlyMap<string, RecheckKey>, d: ReduceDeps, stop?: () => Promise<boolean>): Promise<Map<string, RoundOutcome>> {
   const out = new Map<string, RoundOutcome>();
   const round: ItemKey[] = [];
   const keyed: { item: ItemKey; on: RecheckKey }[] = [];
+  // The registered poll of an autorepin's upstream: GitHub is read here, before the steps' write transactions; an item with a
+  // reading takes its own step with it.
+  let pinned: Map<string, Map<string, string | null>>;
+  try {
+    pinned = event.kind === "time-due" ? await d.readPins(db, items) : new Map();
+  } catch (error) {
+    for (const item of items) out.set(itemId(item), { ok: false, error });
+    return out;
+  }
   for (const item of items) {
     const id = itemId(item);
     const key = woken.get(id);
-    try {
-      // The registered poll of an autorepin's upstream: GitHub is read here, before the step's write transaction; such an item
-      // takes its own step with what it read.
-      const pins = event.kind === "time-due" ? await d.readPins(db, item) : undefined;
-      if (pins?.size) {
+    const pins = pinned.get(id);
+    if (pins) {
+      try {
         out.set(id, { ok: true, reduced: await step(db, item, event.at, [], event.kind, d, { pins, ...(key ? { woken: key } : {}) }) });
-        continue;
+      } catch (error) {
+        out.set(id, { ok: false, error });
       }
-    } catch (error) {
-      out.set(id, { ok: false, error });
       continue;
     }
     if (key) keyed.push({ item, on: key });
@@ -306,7 +314,7 @@ async function recheckSome(db: Db, event: RecheckEvent, items: readonly ItemKey[
     }
   }
   if (round.length) {
-    for (const [id, v] of await reduceRound(db, round.map((item) => ({ item, events: [], at: event.at, kind: event.kind })), d, { ownIfLoadFails: true })) out.set(id, v);
+    for (const [id, v] of await reduceRound(db, round.map((item) => ({ item, events: [], at: event.at, kind: event.kind })), d, { ownIfLoadFails: true, ...(stop ? { stop } : {}) })) out.set(id, v);
   }
   return out;
 }
@@ -1852,6 +1860,9 @@ function sweepDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>): R
  */
 const PREDICTED = ["writeItemRow", "moveTask", "insertTask", "insertRun", "insertEventLine", "insertEventLines", "enqueue", "emit", "withdraw"] as const satisfies readonly (keyof ReduceDeps)[];
 
+/** Where the stand-in ids of the tasks a plan run inserts start: above any id the tasks table gives. */
+const PLACEHOLDER_IDS = Number.MAX_SAFE_INTEGER - 1_000_000;
+
 /** What a round's plan run found: how many writes it predicted (0: the step changes nothing). */
 export type Probe = { writes: number };
 
@@ -1864,9 +1875,10 @@ function planDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>, pro
     writeItemRow: wrote(true), moveTask: wrote(true), insertEventLine: wrote(0), insertEventLines: wrote(true), enqueue: wrote([]), emit: wrote(undefined), withdraw: wrote(true),
     insertTask: async (_db, spec, at) => {
       probe.writes++;
-      // The table gives the task its id; the plan run names none that a later write or the result could carry.
+      // The table gives the task its id; the plan run names none that a later write or the result could carry. Its stand-in sorts
+      // after every real task, as the new row's id would, and the plan's tasks in the order they were inserted.
       return {
-        ...spec, id: --placeholder, state: "queued", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at, endedAt: null,
+        ...spec, id: PLACEHOLDER_IDS + ++placeholder, state: "queued", outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at, endedAt: null,
       } as Task;
     },
     insertRun: async (_db, run) => { probe.writes++; return { ...run, id: 0, endedAt: null, end: null } as unknown as Awaited<ReturnType<ReduceDeps["insertRun"]>>; },
@@ -1874,6 +1886,21 @@ function planDeps(d: ReduceDeps, loaded: NonNullable<StepOptions["loaded"]>, pro
   // The facts after its writes follow in memory (applyPlan); a step that would load them again takes its own step.
   let loads = 0;
   return { ...base, ...predicted, loadFacts: async () => { if (loads++ > 0) throw WOULD_READ; return loaded.facts; } };
+}
+
+/** A seam a round's write reached that its plan run did not predict: the round's write fails, and its items take their own steps. */
+const UNPLANNED = new Error("core: a round's write reached a seam its plan run did not predict");
+
+/**
+ * The seams of a step in a round's write (src/item/batch.ts): the PREDICTED writes and the reads its plan run made (its lock read
+ * and the facts), the others refused. The write holds only its items' row locks, so a step that reaches anything else must not
+ * run there: it throws UNPLANNED, which ends the round's write, and its items take their own steps.
+ */
+function roundDeps(d: ReduceDeps, locked: itemData.LockedRow): ReduceDeps {
+  const refuse = () => Promise.reject(UNPLANNED);
+  const allowed: readonly string[] = [...PURE, ...PREDICTED, "loadFacts"];
+  const out = Object.fromEntries(Object.keys(d).map((k) => [k, allowed.includes(k) ? d[k as keyof ReduceDeps] : refuse])) as ReduceDeps;
+  return { ...out, lockItemRowApplied: async () => locked };
 }
 
 /**
@@ -2474,7 +2501,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
   if (o.round) {
     const locked = o.round;
     db.afterCommit(after);
-    const out = await apply({ ...d, lockItemRowApplied: async () => locked });
+    const out = await apply(roundDeps(d, locked));
     noteStep(lineKind, appliedBefore ? "applied" : "locked", out.changed);
     return out;
   }

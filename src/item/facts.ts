@@ -1344,21 +1344,28 @@ function repinWaits(deps: FactsDeps, r: RepinOf, mirrored: string | null | undef
 }
 
 /**
- * Reads the pins of an item's live autorepins from GitHub while it waits `github` on an upstream (the registered poll), outside
- * any transaction; the reducer passes them in as FactsDeps.pins, by upstream id. Empty for an item in any other wait. A failed
- * read gives no reading, so the wait's last one stands and the next poll reads again.
+ * Reads the pins of the items' live autorepins from GitHub while each waits `github` on an upstream (the registered poll), outside
+ * any transaction: the items' rows in one read, and the live tasks of those that wait so in another. The reducer passes them in as
+ * FactsDeps.pins, by upstream id; an item in any other wait has none. A failed read gives no reading, so the wait's last one stands
+ * and the next poll reads again. By item id, only items with a reading.
  */
-export async function readPins(db: Db, item: ItemKey, o?: { read?: (db: Db, target: RepinTarget) => Promise<RepinPin> }): Promise<Map<string, string | null>> {
-  const out = new Map<string, string | null>();
-  const row = (await loadItemRows(db, [item])).get(keyOf(item));
-  if (!row || row.wait?.kind !== "github" || row.wait.detail.what !== "upstream") return out;
+export async function readPins(db: Db, items: readonly ItemKey[], o?: { read?: (db: Db, target: RepinTarget) => Promise<RepinPin> }): Promise<Map<string, Map<string, string | null>>> {
+  const out = new Map<string, Map<string, string | null>>();
+  if (!items.length) return out;
+  const rows = await loadItemRows(db, [...items]);
+  const upstream = items.filter((item) => { const w = rows.get(keyOf(item))?.wait; return w?.kind === "github" && w.detail.what === "upstream"; });
+  if (!upstream.length) return out;
   const read = o?.read ?? ((d: Db, t: RepinTarget) => repinPin(d, t));
-  const live = (await liveTasksMany(db, [item])).get(keyOf(item)) ?? [];
-  for (const r of repinsOf([...live, ...row.requests])) {
-    const key = itemId(r.upstream);
-    if (out.has(key)) continue;
-    const pin = await read(db, { ref: { owner: null, name: r.upstream.repo, number: r.upstream.number }, via: r.via }).catch(() => null);
-    if (pin) out.set(key, pin.state === "wait" ? pin.why : null);
+  const live = await liveTasksMany(db, upstream);
+  for (const item of upstream) {
+    const pins = new Map<string, string | null>();
+    for (const r of repinsOf([...(live.get(keyOf(item)) ?? []), ...rows.get(keyOf(item))!.requests])) {
+      const key = itemId(r.upstream);
+      if (pins.has(key)) continue;
+      const pin = await read(db, { ref: { owner: null, name: r.upstream.repo, number: r.upstream.number }, via: r.via }).catch(() => null);
+      if (pin) pins.set(key, pin.state === "wait" ? pin.why : null);
+    }
+    if (pins.size) out.set(itemId(item), pins);
   }
   return out;
 }

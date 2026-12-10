@@ -12,6 +12,7 @@ import { eventKeyOf } from "../src/item/events.ts";
 import { installFactsDeps, preloadFactsMany, shadowFacts } from "../src/item/facts.ts";
 import type { ReduceDeps } from "../src/item/reduce.ts";
 import { item, setup } from "./helpers/core-cost.ts";
+import { connectDb } from "./helpers/raw-db.ts";
 import { T0, T1, type World } from "./world-db.ts";
 
 shadowFacts(null);
@@ -81,9 +82,9 @@ async function ownSteps(m: Move, times: number): Promise<Record<string, unknown[
  * Runs a round of ITEMS where the move is made after each of the first `times` facts loads. Gives the items each load read, the
  * guard and lock calls, what the moved item had of the push when the next round loaded, and the end.
  */
-async function rounds(m: Move, times: number) {
-  const w = await setup(ITEMS.length, "one");
-  await m.before?.(w);
+async function rounds(m: Move, times: number, given?: World) {
+  const w = given ?? await setup(ITEMS.length, "one");
+  if (!given) await m.before?.(w);
   const loads: number[][] = [];
   const pushedWhenReloaded: number[] = [];
   let guards = 0, locks = 0;
@@ -137,4 +138,44 @@ test(`an item moved under each of ${ROUNDS} rounds takes its own step, and ends 
   assert.deepEqual(r.pushedWhenReloaded, Array.from({ length: ROUNDS - 1 }, () => 0), "no round wrote the moved item");
   assert.deepEqual(r.others, [1, 1]);
   assertSame(await ownSteps(m, ROUNDS), r.end);
+});
+
+test("on Postgres, a writer that holds the item's row lock and changes its task without moving its version: the round's guard sees what it committed", async (t) => {
+  const w = await setup(ITEMS.length, "one");
+  if (w.db.dialect !== "postgres") return t.skip("the row lock wait is Postgres's");
+  await w.db.prepare("INSERT INTO tasks (repo, number, kind, scope, pushes, trigger, state, created_at) VALUES ('app', ?, 'review', 'full', 0, '{}', 'queued', ?)").run(MOVED, T0);
+  const holder = await connectDb(w.file);
+  const watcher = await connectDb(w.file);
+  try {
+    // The holder takes the moved item's row lock and starts its task, as a claim does, and commits only once another
+    // statement waits for a lock: the round's guard.
+    const move: Move = { name: "a task starts under the row lock", move: async () => {
+      let locked!: () => void;
+      const held = new Promise<void>((r) => { locked = r; });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => { release = r; });
+      void holder.write(async () => {
+        await holder.prepare("SELECT number FROM item_state WHERE repo = 'app' AND number = ? FOR UPDATE").all(MOVED);
+        await holder.prepare("UPDATE tasks SET state = 'running' WHERE repo = 'app' AND number = ?").run(MOVED);
+        locked();
+        await gate;
+      }, { rows: true });
+      await held;
+      void (async () => {
+        for (let i = 0; i < 1000; i++) {
+          const r = await watcher.prepare("SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'").get() as { n: number | bigint | string };
+          if (Number(r.n) > 0) break;
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        release();
+      })();
+    } };
+    const r = await rounds(move, 1, w);
+    assert.deepEqual(r.loads, [ITEMS, [MOVED]], "the moved item is left out of the round's write and taken again");
+    assert.deepEqual(r.pushedWhenReloaded, [0], "nothing of its plan was written by the first round");
+    assert.deepEqual(r.others, [1, 1], "the other items' writes committed");
+  } finally {
+    await holder.close();
+    await watcher.close();
+  }
 });

@@ -14,6 +14,7 @@ import { AHEAD_KEEP_MS } from "../runner/core-route.ts";
 import { noteStep, underEmitter } from "./step-stats.ts";
 import type { Reduced } from "./contract.ts";
 import { eventKeyOf } from "./events.ts";
+import { isConflict } from "../db/errors.ts";
 import { depsOf, REVIEW_IDS, step, type Probe, type ReduceDeps } from "./reduce.ts";
 
 /** Items one round loads and writes together. */
@@ -57,14 +58,19 @@ export type RoundOptions = {
   size?: number;
   /** A round whose facts load fails sends its items to their own steps instead of throwing (re-checks). */
   ownIfLoadFails?: boolean;
+  /**
+   * A deadline (a re-check part's, RecheckRounds.stop), asked before each item that takes its own step after the rounds: once it
+   * says so, those left get no outcome.
+   */
+  stop?: () => Promise<boolean>;
 };
 
 /** An item's outcome in reduceRound: its step's result, or what the step failed with. */
 export type RoundOutcome = { ok: true; reduced: Reduced } | { ok: false; error: unknown };
 
 /**
- * Reduces `units` in rounds (one unit per item). Gives each item's outcome by its id. Throws when a round's facts load fails:
- * the items of the rounds before it were applied, the others not.
+ * Reduces `units` in rounds (one unit per item). Gives each item's outcome by its id (none for an item `stop` left). Throws
+ * when a round's facts load fails: the items of the rounds before it were applied, the others not.
  */
 export async function reduceRound(db: Db, units: readonly RoundUnit[], deps?: Partial<ReduceDeps>, o: RoundOptions = {}): Promise<Map<string, RoundOutcome>> {
   const d = depsOf(deps);
@@ -85,6 +91,7 @@ export async function reduceRound(db: Db, units: readonly RoundUnit[], deps?: Pa
   own.push(...pending);
   // The items no round could take: each its own locked step, as a single event's.
   for (const { u, load } of own) {
+    if (o.stop && (await o.stop())) break;
     const id = itemId(u.item);
     try {
       const reduced = await underEmitter(u.events.at(-1) ?? { kind: u.kind }, () => step(db, u.item, u.at, u.events, u.kind, d, {
@@ -184,8 +191,12 @@ async function oneRound(db: Db, units: readonly RoundUnit[], d: ReduceDeps, o: R
         else again.push({ u: w.u, load: w });
       }
     } catch (e) {
-      console.error(`core: a round's write of ${writers.length} items failed; each takes its own step: ${e instanceof Error ? e.message : String(e)}`);
-      own.push(...writers.map((w) => ({ u: w.u, load: w })));
+      // A deadlock or serialization failure may not happen again: the next round takes the items on a new load.
+      if (isConflict(e)) again.push(...writers.map((w) => ({ u: w.u, load: w })));
+      else {
+        console.error(`core: a round's write of ${writers.length} items failed; each takes its own step: ${e instanceof Error ? e.message : String(e)}`);
+        own.push(...writers.map((w) => ({ u: w.u, load: w })));
+      }
     }
   }
   // As in the sweep: a stored review without its id is read live, and the item reduced again on what was stored.

@@ -287,7 +287,14 @@ export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKe
       .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
         .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question"))
       .where(kx.tupleIn(db, ["st.repo", "st.number"], part, ["text", "bigint"])).orderBy("st.repo").orderBy("st.number");
-    const rows = (await q.all(db.dialect === "postgres" && db.inTransaction("write") ? sel.forUpdate("st") : sel)) as (StateDbRow & { applied: string | null; live: string | null; question: number | string | null })[];
+    // On Postgres the rows are locked by a statement of their own first: a READ COMMITTED statement that waits for a row lock
+    // reads the locked row as it is after the wait, but its subqueries (the tasks, the question, the events) as they were when it
+    // started. The read after the locks starts later and sees what the lock's holder committed.
+    if (db.dialect === "postgres" && db.inTransaction("write")) {
+      await q.all(q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where(kx.tupleIn(db, ["st.repo", "st.number"], part, ["text", "bigint"]))
+        .orderBy("st.repo").orderBy("st.number").forUpdate("st"));
+    }
+    const rows = (await q.all(sel)) as (StateDbRow & { applied: string | null; live: string | null; question: number | string | null })[];
     for (const r of rows) {
       const row = itemRowOf(r);
       const id = `${row.item.repo}#${row.item.number}`;
@@ -316,12 +323,17 @@ export async function guardItemRows(db: Db, rows: readonly { item: ItemKey; vers
   const v = kx.valuesTable(db, [...rows].sort((a, b) => a.item.repo.localeCompare(b.item.repo) || a.item.number - b.item.number)
     .map((r) => ({ r: r.item.repo, n: r.item.number, ver: r.version, live: r.live, qid: r.question, keys: JSON.stringify(r.keys) })),
     { r: "text", n: "bigint", ver: "bigint", live: "text", qid: "bigint", keys: "text" }, "v");
+  // Two statements, sent in turn in the write's message: the locks, then the check. A READ COMMITTED statement that waits for a
+  // row lock reads the locked row as it is after the wait, but its subqueries as they were when it started; the check starts
+  // after the locks were taken, so it sees the tasks, question and events their holder committed meanwhile.
+  await q.defer(k.selectFrom("item_state as st").innerJoin(v, (j: any) => j.onRef("v.r", "=", "st.repo").onRef("v.n", "=", "st.number"))
+    .select(["st.repo", "st.number"]).orderBy("st.repo").orderBy("st.number").forUpdate("st"));
   const held = k.selectFrom("item_state as st").innerJoin(v, (j: any) => j.onRef("v.r", "=", "st.repo").onRef("v.n", "=", "st.number"))
     .select(["st.repo", "st.number"]).whereRef("st.version", "=", "v.ver")
     .where(sql`coalesce((select string_agg(t.id::text || ':' || t.state, ',' order by t.id) from tasks t where t.repo = st.repo and t.number = st.number and t.state in ('queued', 'running')), '')`, "=", sql.ref("v.live"))
     .where(sql`(select qn.id from questions qn where qn.repo = st.repo and qn.number = st.number and qn.state = 'open' order by qn.id limit 1)`, "is not distinct from", sql.ref("v.qid"))
     .where(sql<boolean>`not exists (select 1 from item_events e where e.repo = st.repo and e.number = st.number and e.event_key in (select json_array_elements_text(v.keys::json)))`)
-    .orderBy("st.repo").orderBy("st.number").forUpdate("st");
+    .orderBy("st.repo").orderBy("st.number");
   await q.defer(k.with("g", () => held).selectNoFrom([kx.deferredCheck("g", rows.length, "round guard")]));
 }
 

@@ -1009,6 +1009,9 @@ export class Handle implements QueryDb {
 
   requireWriter(why: string, keys?: readonly string[]): void {
     const tx = this.#als.getStore();
+    // A round's write (WriteOptions.joinWrites) holds its items' row locks only: what needs more fails it, and its items take
+    // their own steps (src/item/batch.ts).
+    if (tx?.mode === "write" && tx.state === "open" && tx.joinWrites) throw new Error(`db: a write that holds only row locks reached ${why}`);
     if (tx?.mode !== "write" || tx.state !== "open" || !tx.shared || (keys && domainsCover(tx.locks!, keys))) return;
     tx.restart ??= why;
     throw new RestartUnderWriter(`db: a transaction under the domains ${tx.locks!.join(", ")} reached ${why}: it runs again ${tx.noWriter ? "as a serializable write" : "under the writer lock"}`);

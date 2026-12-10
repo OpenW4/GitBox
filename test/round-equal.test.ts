@@ -18,7 +18,7 @@ import { simWorld } from "./sim/world.ts";
 const START = "2026-12-01T08:00:00.000Z";
 
 function seedList(): number[] {
-  const spec = process.env.ROUND_EQUAL_SEEDS ?? "6";
+  const spec = process.env.ROUND_EQUAL_SEEDS ?? "20";
   const m = /^(\d+)-(\d+)$/.exec(spec);
   const [lo, hi] = m ? [Number(m[1]), Number(m[2])] : [1, Number(spec)];
   return Array.from({ length: hi - lo + 1 }, (_, i) => lo + i);
