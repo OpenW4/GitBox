@@ -27,15 +27,19 @@ const item = { repo: "demo", number: 9 };
 const HEAD = "1".repeat(40);
 const REPORT = JSON.stringify({ outcome: "replied", summary: "Looks right." });
 /**
- * Round trips of the two turns on Postgres: per turn its prompt, its queueing and binding, its wait's reads and its end. The wait
- * reads its call at each wake that finds the call changed (leased, then ended), one read when both land before it looks: 39 to 47
- * in repeated runs.
+ * Round trips of the two turns on Postgres: the run's wake and look after its workspace, then per turn its prompt, one write that
+ * queues, binds and notes its call (which checks that the task runs), its wait's reads and one write that takes the reply and
+ * records the turn. The wait reads its call at each wake that finds it changed (leased, then ended), and its queued looks depend
+ * on when the stand-in runner takes the call: 21 to 25 in repeated runs.
  */
-const TRIPS = 48;
-/** Statements of the same on SQLite. */
-const STATEMENTS = 62;
-/** What K tool calls or beats may add: none. */
-const NONE = { perUnit: 0 };
+const TRIPS = 25;
+/** Statements of the same on SQLite, where the runner takes each call after the wait's first look: 65. */
+const STATEMENTS = 65;
+/**
+ * What K tool calls or beats may add: none. The allowance covers only the wait's reads, which vary from run to run with when the
+ * stand-in runner takes the call (up to 8 statements and 4 round trips between two runs on Postgres), not with the tool calls.
+ */
+const NONE = { perUnit: 0.08, tripsPerUnit: 0.04 };
 /**
  * What each tool call adds when the run's job serves it (workspace_tool_host `job`): the serves run in the job's workspace server,
  * outside the run's own statements; a served tool call's wake can bring a read of the call forward, about one read per ten tool
@@ -110,7 +114,15 @@ const unit = (o: { tools: (k: number) => number; beats: (k: number) => number; h
       }
     }
     return { text: n === 0 ? "I looked at the change." : REPORT, sessionId: `s-${b.callId}` };
-  }, "op", "operator", { helperVersion: STEER_HELPER });
+  }, "op", "operator", {
+    helperVersion: STEER_HELPER,
+    // The runner takes a call once the run's wait has looked at it queued (its look stores that the runner had room), so the wait's
+    // reads do not depend on whether the runner or the wait's first read comes first.
+    claimWhen: async () => {
+      const queued = await db.get(db.k.selectFrom("remote_calls").select("room_seen_at").where("state", "=", "queued").orderBy("id", "desc").limit(1));
+      return !queued || queued.room_seen_at !== null;
+    },
+  });
   const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
   assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: now }));
   const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: now });

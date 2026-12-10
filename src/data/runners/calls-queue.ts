@@ -145,22 +145,7 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
   }
   if (fresh.length) {
     const inserted = await callsWrite(db, [...new Set(fresh.map(({ c }) => jobCallsDomain(c.job.jobId)))], async () => {
-      const rows = fresh.map(({ c, hash }) => {
-        const parent = c.parentId === undefined ? undefined : parentRow.get(c.parentId);
-        const forLogin = c.forLogin ?? parent?.for_login ?? null;
-        const boundSlot = forLogin !== null && (c.forLogin !== undefined ? c.boundSlot === true : Number(parent?.bound_slot) === 1);
-        const lane = c.lane ?? (parent ? parent.lane : laneOfPrompt(c.promptId));
-        // Only a bound call is a restricted review's; a follow-up keeps its parent's mark.
-        const restricted = forLogin !== null && (c.restricted ?? (parent ? Number(parent.restricted) === 1 : false));
-        return {
-          job_id: c.job.jobId, step: c.job.step, stage: c.job.stage, prompt_id: c.promptId, prompt_version: c.promptVersion, tier: c.tier, effort: c.effort, asked_model: c.askedModel,
-          bundle: JSON.stringify(c.bundle), bundle_hash: hash, state: "queued" as const, items: JSON.stringify(c.items), repo: c.job.repo, class: c.job.cls, level: c.level,
-          since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
-          sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
-          fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null, item_session: c.bundle.itemSession ? 1 : 0, restricted: restricted ? 1 : 0,
-          repos: c.repos === undefined ? null : JSON.stringify([...new Set(c.repos)].sort()),
-        };
-      });
+      const rows = fresh.map(({ c, hash }) => callRow(c, c.parentId === undefined ? undefined : parentRow.get(c.parentId), hash, now));
       const inserted: number[] = [];
       for (const b of batches(rows)) for (const r of await q.all(q.k.insertInto("main.remote_calls").values(b).returning("id"))) inserted.push(Number(r.id));
       const items = fresh.flatMap(({ c }, i) => c.items.map((it, pos) => ({ call_id: inserted[i]!, pos, repo: it.repo, number: it.number })));
@@ -171,6 +156,116 @@ export async function enqueueCalls(db: Db, calls: NewCall[], now: number = Date.
     dropQueueCache(db);
   }
   return ids as number[];
+}
+
+type ParentRow = { user_login: string | null; for_login: string | null; bound_slot: number | string; lane: string | null; restricted: number | string };
+
+/** The remote_calls row of new call `c`, a follow-up of `parent` (its row; undefined for a fresh call, or a parent that is gone). Pure. */
+function callRow(c: NewCall, parent: ParentRow | undefined, hash: string, now: number) {
+  const forLogin = c.forLogin ?? parent?.for_login ?? null;
+  const boundSlot = forLogin !== null && (c.forLogin !== undefined ? c.boundSlot === true : Number(parent?.bound_slot) === 1);
+  const lane = c.lane ?? (parent ? parent.lane : laneOfPrompt(c.promptId));
+  // Only a bound call is a restricted review's; a follow-up keeps its parent's mark.
+  const restricted = forLogin !== null && (c.restricted ?? (parent ? Number(parent.restricted) === 1 : false));
+  return {
+    job_id: c.job.jobId, step: c.job.step, stage: c.job.stage, prompt_id: c.promptId, prompt_version: c.promptVersion, tier: c.tier, effort: c.effort, asked_model: c.askedModel,
+    bundle: JSON.stringify(c.bundle), bundle_hash: hash, state: "queued" as const, items: JSON.stringify(c.items), repo: c.job.repo, class: c.job.cls, level: c.level,
+    since: now, seen_at: now, queued_since: now, max_attempts: Math.max(1, c.maxAttempts), timeout_ms: (c.bundle.capSeconds ?? c.bundle.timeoutSeconds) * 1000, parent_id: c.parentId ?? null,
+    sticky_login: parent?.user_login ?? null, reference_repo: c.referenceRepo ?? null, for_login: forLogin, bound_slot: boundSlot ? 1 : 0, lane,
+    fallback_login: forLogin === null ? c.fallbackLogin ?? null : null, workspace_id: c.workspaceId ?? null, item_session: c.bundle.itemSession ? 1 : 0, restricted: restricted ? 1 : 0,
+    repos: c.repos === undefined ? null : JSON.stringify([...new Set(c.repos)].sort()),
+  };
+}
+
+/** The Postgres types of callRow's columns, for a values table of its rows. */
+const CALL_ROW_TYPES = {
+  job_id: "bigint", step: "text", stage: "bigint", prompt_id: "text", prompt_version: "text", tier: "text", effort: "text", asked_model: "text", bundle: "text", bundle_hash: "text", state: "text",
+  items: "text", repo: "text", class: "bigint", level: "bigint", since: "bigint", seen_at: "bigint", queued_since: "bigint", max_attempts: "bigint", timeout_ms: "bigint", parent_id: "bigint",
+  sticky_login: "text", reference_repo: "text", for_login: "text", bound_slot: "bigint", lane: "text", fallback_login: "text", workspace_id: "bigint", item_session: "bigint", restricted: "bigint",
+  repos: "text",
+} as const;
+/** callRow's columns that a follow-up takes from its parent's row when the call does not give them. */
+const PARENT_COLS = ["sticky_login", "lane", "restricted"] as const;
+
+/** Why enqueueBoundCall queued nothing: the run's task no longer runs (or the run ended), the workspace is not live, or another call holds it. */
+export type BoundCallRefusal = { why: "stopped" } | { why: "not-live" } | { why: "in-use"; other: number; state: string };
+
+/**
+ * Queues `c`, a call a Task Runner login is bound to (`forLogin`), for the session in its workspace (`c.workspaceId`), binds the
+ * workspace to it (remote_call_id) and notes it as the latest call of live task run `runId` (call_id; first_call_id when unset),
+ * in one write under `locks` that queues nothing while the run's task does not run or the run ended, while the workspace is not
+ * live, or while another call bound to the workspace is queued or leased and is not the call's parent (bindWorkspaceCall's rule
+ * for a call that holds its workspace alone). On Postgres one statement (a data-modifying WITH), sent with the write's BEGIN and
+ * COMMIT; SQLite runs the same steps in one transaction. Unlike enqueueCalls it adopts no earlier call of a resumed job: the run
+ * holds its call from the statement that queued it, and a resumed run takes it back from there.
+ */
+export async function enqueueBoundCall(db: Db, c: NewCall, o: { runId: number; locks: readonly string[]; liveStates: readonly string[] }, now: number = Date.now()): Promise<{ id: number } | { refused: BoundCallRefusal }> {
+  const workspaceId = c.workspaceId;
+  if (c.forLogin === undefined || workspaceId === undefined) throw new Error("enqueueBoundCall: the call needs forLogin and workspaceId");
+  const q = queryDb(db);
+  const k = q.k as any;
+  const row = callRow(c, undefined, reuseKey(c.bundle, c.items), now);
+  const parentId = c.parentId;
+  // The checks, each a column of one row: the run's task's state, whether the workspace is live, and the first other call bound to it.
+  const other = () => k.selectFrom("main.remote_calls as o").where((eb: Eb) => eb.or([eb("o.workspace_id", "=", workspaceId), eb("o.id", "in", k.selectFrom("main.workspaces as w0").select("w0.remote_call_id").where("w0.id", "=", workspaceId))]))
+    .where("o.state", "in", ["queued", "leased"]).$if(parentId !== undefined, (b: any) => b.where("o.id", "!=", parentId)).orderBy("o.id").limit(1);
+  const checks = (kk: any) => kk.selectNoFrom((eb: Eb) => [
+    kk.selectFrom("main.task_runs as r").innerJoin("main.tasks as t", "t.id", "r.task_id").select("t.state").where("r.id", "=", o.runId).where("r.ended_at", "is", null).as("task_state"),
+    eb.exists(kk.selectFrom("main.workspaces as w").select("w.id").where("w.id", "=", workspaceId).where("w.state", "in", [...o.liveStates])).as("live"),
+    other().select("o.id").as("other_id"), other().select("o.state").as("other_state"),
+  ]);
+  const refusal = (r: { task_state: string | null; live: unknown; other_id: unknown; other_state: string | null }): BoundCallRefusal | null =>
+    r.task_state !== "running" ? { why: "stopped" } : !r.live || r.live === "0" || r.live === "f" ? { why: "not-live" } : r.other_id != null ? { why: "in-use", other: Number(r.other_id), state: String(r.other_state) } : null;
+  const iso = new Date(now).toISOString();
+  if (db.dialect === "postgres") {
+    const v = valuesTable(db, [row], CALL_ROW_TYPES, "v");
+    const x = valuesTable(db, c.items.map((it, pos) => ({ pos, repo: it.repo, number: it.number })), { pos: "bigint", repo: "text", number: "bigint" }, "x");
+    const cols = Object.keys(CALL_ROW_TYPES) as (keyof typeof CALL_ROW_TYPES)[];
+    const given = { sticky_login: false, lane: c.lane !== undefined, restricted: c.restricted !== undefined };
+    let stmt = k.with("chk", checks);
+    if (parentId !== undefined) stmt = stmt.with("p", (kk: any) => kk.selectFrom("main.remote_calls").select(["id", "user_login", "lane", "restricted"]).where("id", "=", parentId));
+    // A follow-up takes the columns it does not give from its parent's row, as callRow does; a parent that is gone gives none.
+    const pick = (eb: Eb, col: (typeof cols)[number]): any => {
+      if (parentId === undefined || !(PARENT_COLS as readonly string[]).includes(col) || given[col as (typeof PARENT_COLS)[number]]) return eb.ref(`v.${col}`);
+      if (col === "sticky_login") return eb.ref("p.user_login");
+      if (col === "lane") return eb.case().when("p.id", "is", null).then(eb.ref("v.lane")).else(eb.ref("p.lane")).end();
+      return eb.fn.coalesce("p.restricted", eb.lit(0));
+    };
+    stmt = stmt
+      .with("ins", (kk: any) => kk.insertInto("main.remote_calls").columns(cols).expression(
+        kk.selectFrom(v).innerJoin("chk", (j: any) => j.onTrue()).$if(parentId !== undefined, (b: any) => b.leftJoin("p", (j: any) => j.onTrue()))
+          .select((eb: Eb) => cols.map((col) => pick(eb, col).as(col)))
+          .where("chk.task_state", "=", "running").where("chk.live", "=", true).where("chk.other_id", "is", null),
+      ).returning("id"))
+      .with("it", (kk: any) => kk.insertInto("main.remote_call_items").columns(["call_id", "pos", "repo", "number"]).expression(kk.selectFrom("ins").innerJoin(x, (j: any) => j.onTrue()).select(["ins.id", "x.pos", "x.repo", "x.number"])))
+      .with("b", (kk: any) => kk.updateTable("main.workspaces").from("ins").set((eb: Eb) => ({ remote_call_id: eb.ref("ins.id"), updated_at: iso })).where("main.workspaces.id", "=", workspaceId))
+      .with("n", (kk: any) => kk.updateTable("main.task_runs").from("ins").set((eb: Eb) => ({ call_id: eb.cast("ins.id", "text"), first_call_id: eb.fn.coalesce("first_call_id", eb.cast("ins.id", "text")) })).where("main.task_runs.id", "=", o.runId))
+      .selectFrom("chk").select((eb: Eb) => [k.selectFrom("ins").select("ins.id").as("id"), "chk.task_state", "chk.live", "chk.other_id", "chk.other_state"]);
+    const [r] = await q.batch([stmt], { locks: o.locks });
+    const got = r!.rows[0] as { id: unknown; task_state: string | null; live: unknown; other_id: unknown; other_state: string | null };
+    if (got.id == null) return { refused: refusal(got) ?? { why: "stopped" } };
+    return { id: queued(db, c, Number(got.id)) };
+  }
+  // SQLite: the same steps in one transaction; a refusal writes nothing.
+  const out = await callsWrite(db, [...o.locks], async () => {
+    const [chk, parent] = await Promise.all([q.get(checks(q.k)), parentId === undefined ? undefined : q.get(q.k.selectFrom("main.remote_calls").select(["user_login", "for_login", "bound_slot", "lane", "restricted"]).where("id", "=", parentId))]);
+    const refused = refusal(chk as any);
+    if (refused) return { refused };
+    const [ins] = await q.all(q.k.insertInto("main.remote_calls").values(callRow(c, parent as ParentRow | undefined, row.bundle_hash, now)).returning("id"));
+    const id = Number(ins!.id);
+    if (c.items.length) await q.run(q.k.insertInto("main.remote_call_items").values(c.items.map((it, pos) => ({ call_id: id, pos, repo: it.repo, number: it.number }))));
+    await q.run(q.k.updateTable("main.workspaces").set({ remote_call_id: id, updated_at: iso }).where("id", "=", workspaceId));
+    await q.run(q.k.updateTable("main.task_runs").set((eb) => ({ call_id: String(id), first_call_id: eb.fn.coalesce("first_call_id", eb.val(String(id))) })).where("id", "=", o.runId));
+    return { id };
+  });
+  return "refused" in out ? out : { id: queued(db, c, out.id) };
+}
+
+/** After a call was queued: its job adopted it, and the queue's cache is dropped. Returns `id`. */
+function queued(db: Db, c: NewCall, id: number): number {
+  if (c.job.jobId !== null) adopt(db, adoptions().adopted, id);
+  dropQueueCache(db);
+  return id;
 }
 
 /** One-call wrapper over `enqueueCalls`. */

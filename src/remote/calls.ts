@@ -166,6 +166,19 @@ export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()
 }
 
 /**
+ * enqueueCall for a call bound to a Task Runner login in a session's workspace (runners.enqueueBoundCall): queued, bound to the
+ * workspace and noted on task run `runId` in one write, under the job's calls domain and `locks`; refused, queuing nothing, while
+ * the run's task does not run, the workspace is not live or another call holds it.
+ */
+export async function enqueueBoundCall(db: Db, c: NewCall, o: { runId: number; locks: readonly string[]; liveStates: readonly string[] }, nowMs: number = Date.now()): ReturnType<typeof runners.enqueueBoundCall> {
+  const s = stepOf(c.promptId), q = callQueue(c.promptId);
+  const { dataRepos: _, ...call } = c;
+  const r = await runners.enqueueBoundCall(db, { ...call, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo } }, { ...o, locks: [runners.jobCallsDomain(s.jobId), ...o.locks] }, nowMs);
+  if ("id" in r) unitCalled();
+  return r;
+}
+
+/**
  * The repos of `names` a discord.* call requires write permission on: those not known to be public (loadPublicNamesOf: a public
  * tracked repo or a filing-only one). A Discord call reads public GitHub data and the Discord user's own message, so one over public
  * repos alone requires none and any Task Runner with a free Interactive slot may take it; a private repo in its data keeps it with
