@@ -26,6 +26,7 @@ import { liveBoundCalls, loadLastCallOf } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, resumeRefusal, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
+import { callLevel } from "../remote/level.ts";
 import { dependencyFetchDownFor, STOPPED_STREAK, workspaceStoppedFor } from "../build/workspace-relay.ts";
 import { NO_MIRROR_NOTE } from "../build/workspace-fetch.ts";
 import { BuildError, buildEnvsOf } from "../build/envs.ts";
@@ -488,7 +489,8 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
   const context = o.kind?.context ? await o.kind.context(db, task) : null;
   const ownDiff = context !== null && context.diff !== undefined;
   const isPr = !ownDiff && task.headAtStart !== null && task.kind !== "implement" && !isIssueReview(task) && await d.isPr(db, task.item, o.rows);
-  const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await Promise.all([
+  // The inputs' reads go out together: each level of their awaits is one round trip, not one per read.
+  const [item, parts, question, diff, logs, ownerStatements, earlier, standing, docs, consumers, reference] = await db.together(() => Promise.all([
     d.item(db, task.item), d.parts(db, task.item), d.question(db, task.item),
     ownDiff ? Promise.resolve(context.diff ?? null) : isPr ? placedDiff(db, task, d, o.movedOk === true) : Promise.resolve(null),
     d.ciLogs(db, task), task.restricted ? Promise.resolve([]) : d.ownerStatements(db, task.item), earlierNote(db, task, session, o.run, o.rows), d.standing(db, task.item),
@@ -498,7 +500,7 @@ export async function sessionInput(db: Db, task: Task, session: ItemSession, o: 
     CONSUMER_KINDS.includes(task.kind) && !task.restricted ? d.consumers(db, task.item.repo) : Promise.resolve([]),
     // A restricted review gets no private reference documentation either: its author controls the machine that holds the lease.
     task.kind === "review" && !task.restricted ? d.reference(task.item.repo) : Promise.resolve(false),
-  ]);
+  ]));
   const files: InputFile[] = logs.map((l, i) => ({ path: ciLogPath(i + 1, l.check), text: l.text }));
   if (diff !== null) files.push({ path: PR_DIFF_PATH, text: diff });
   if (context) files.push(...context.files);
@@ -1674,8 +1676,8 @@ export function parseReport(text: string): { report: SessionReport } | { error: 
 export async function itemSessionPrompt(db: Db, task: Task, as?: TurnAs, toolchains?: ReadonlySet<string>): Promise<SessionPrompt> {
   const id = as?.promptId ?? taskPromptId(task);
   if (!id) throw new HarnessFault(`task ${task.id}: a ${task.kind} task runs no model`);
-  await ensurePrompts(db);
-  const toolchain = isNodeToolchain((await repoToolchain(db, task.item.repo, toolchains)).toolchain) ? "node" : "rust";
+  const [, chain] = await db.together(() => Promise.all([ensurePrompts(db), repoToolchain(db, task.item.repo, toolchains)]));
+  const toolchain = isNodeToolchain(chain.toolchain) ? "node" : "rust";
   const p = claudePromptOf(id), system = claudeParts("item.session", [{ ref: `${task.item.repo}#${task.item.number}`, toolchain }], false);
   if (as && !p.models.includes(as.model)) throw new HarnessFault(`task ${task.id}: prompt ${id} does not run on ${as.model}`);
   return {
@@ -1724,7 +1726,9 @@ async function turnCall(db: Db, p: SessionPrompt, o: TurnRequest): Promise<TurnR
   const queue = async (parent: string | null, prompt = o.prompt): Promise<number> => {
     let id: number;
     try {
-      id = await queueWorkspaceCall(db, await turnCallRequest(db, p, { ...o, prompt }, parent));
+      // The call's settings and its item's level are read in one round trip.
+      const [request, level] = await db.together(() => Promise.all([turnCallRequest(db, p, { ...o, prompt }, parent), callLevel(db, o.task.item)]));
+      id = await queueWorkspaceCall(db, { ...request, level });
     } catch (e) {
       // The workspace is held by other calls (a review's passes still running beside the integrator): a wait for them, not a fault.
       if (e instanceof BuildError && e.status === 409) throw new InfraError("workspace", e.message, { cause: e });

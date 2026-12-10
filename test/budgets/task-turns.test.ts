@@ -1,0 +1,107 @@
+// The round-trip budget of a task run's turns as they run on a Task Runner (src/task/session.ts turnCall): a read-only review whose
+// session is asked twice (its first reply is no report), on a stand-in Task Runner that makes the session's workspace tool calls
+// through the relay and sends progress beats while it holds its reply. The tool calls are served by the workspace's server and
+// read by the dashboard's relay, outside the run, so the run's cost does not grow with them. A beat wakes the run's wait, which
+// reads the call only when it changed state, so the beats of a running call cost the run nothing.
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { test } from "node:test";
+import { allocation } from "../../src/agents/call.ts";
+import { relayWorkspaceCall } from "../../src/build/workspace-relay.ts";
+import { STEER_HELPER } from "../../src/remote/calls.ts";
+import { saveSettings } from "../../src/data/control/settings.ts";
+import { insertRun, insertTask, moveTask, updateSession } from "../../src/data/task/index.ts";
+import { runTask, sessionDeps, type SessionDeps } from "../../src/task/session.ts";
+import type { KindModule } from "../../src/task/contract.ts";
+import type { WorkspaceDeps } from "../../src/task/workspace.ts";
+import { fakeTaskRunner } from "../fake-runner.ts";
+import { withLocalNotify } from "../helpers/local-notify.ts";
+import { connectDb } from "../helpers/raw-db.ts";
+import { putRepos } from "../helpers/repos.ts";
+import { tmpdir } from "../world-db.ts";
+import { asJob, expectBudget } from "./budget.ts";
+
+const item = { repo: "demo", number: 9 };
+const HEAD = "1".repeat(40);
+const REPORT = JSON.stringify({ outcome: "replied", summary: "Looks right." });
+/** Round trips of the two turns on Postgres: per turn its prompt, its queueing and binding, its wait's reads and its end. */
+const TRIPS = 53;
+/** Statements of the same on SQLite. */
+const STATEMENTS = 77;
+/**
+ * What K tool calls or beats may add: none, but a wake can land between them and the call's end and add a read wave of the
+ * waiting call (its five statements in one round trip): a few over K = 100, never one per unit.
+ */
+const NONE = { perUnit: 0.1, tripsPerUnit: 0.05 };
+
+const review: KindModule = {
+  kind: "review", seed: () => ({ at: "head", ref: null }), prompt: () => "Review the change.", scopeSentence: () => null,
+  end: (_t, r) => ({ end: "outcome", outcome: r.outcome, result: { summary: r.summary } }) as never,
+};
+const inputs: SessionDeps["inputs"] = {
+  item: async () => ({ title: "Change", body: "", comments: [] }), parts: async () => [], question: async () => null, standing: async () => null, repoDocs: async () => [],
+  reference: async () => false, isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false, consumers: async () => [],
+};
+
+/** A review run whose session makes `tools` tool calls and sends `beats` progress beats in its first turn. */
+const unit = (o: { tools: (k: number) => number; beats: (k: number) => number }) => async (k: number) => {
+  allocation.pollMs = 10;
+  const file = join(tmpdir("budget-task-turns"), "t.db");
+  const raw = await connectDb(file);
+  const db = withLocalNotify(raw);
+  await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
+  await putRepos(db, { name: item.repo, owner: "storytold", visibility: "public" });
+  const now = new Date().toISOString();
+  await db.run(db.k.insertInto("items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
+  const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD, env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      await updateSession(d, s.id, { workspaceId: String(ws), head: seed.ref ?? HEAD });
+      s.workspaceId = String(ws);
+      s.head = seed.ref ?? HEAD;
+      return { id: String(ws), repo: s.item.repo, head: s.head };
+    },
+    async placeInputs() {},
+    async readChange() { return null; },
+    async releaseWorkspace() {},
+  };
+  let asked = 0;
+  // The runner works on the unit's own handle, outside the measured run, as a Task Runner and the dashboard's relay do.
+  const runner = await fakeTaskRunner(db, async (b, beat) => {
+    const n = asked++;
+    const runId = Number((await db.get(db.k.selectFrom("remote_calls").select("run_id").where("id", "=", b.callId)))!.run_id);
+    if (n === 0) {
+      for (let i = 0; i < o.tools(k); i++) assert.ok((await relayWorkspaceCall(db, { id: b.callId, runId }, "read", { path: `src/${i}.rs` }, { live: async () => true })).text);
+      for (let i = 0; i < o.beats(k); i++) {
+        await beat(`step ${i}`);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    }
+    return { text: n === 0 ? "I looked at the change." : REPORT, sessionId: `s-${b.callId}` };
+  }, "op", "operator", { helperVersion: STEER_HELPER });
+  const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
+  assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: now }));
+  const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "op", helper: null }, callId: null, workspaceId: null, claimedAt: now });
+  return {
+    db, file,
+    run: async (on: typeof db) => {
+      const end = await asJob(on, () => runTask(on, { ...task, state: "running" }, run, review, { ...sessionDeps, workspace, inputs }));
+      assert.equal(end.end === "outcome" && end.outcome, "replied");
+      assert.equal(asked, 2, "the session was asked twice");
+    },
+    close: async () => {
+      await runner.stop();
+      await raw.close();
+    },
+  };
+};
+
+test("a task run's turns cost the same however many tool calls their session makes", { timeout: 600_000 }, async () => {
+  const { one } = await expectBudget("task turns: tool calls", unit({ tools: (k) => k, beats: () => 0 }), NONE);
+  if (one.roundTrips > 0) assert.ok(one.roundTrips <= TRIPS, `two turns cost ${one.roundTrips} round trips, at most ${TRIPS}`);
+  else assert.ok(one.statements <= STATEMENTS, `two turns cost ${one.statements} statements, at most ${STATEMENTS}`);
+});
+
+test("a task run waiting on a running call costs nothing per progress beat", { timeout: 600_000 }, async () => {
+  await expectBudget("task turns: progress beats", unit({ tools: () => 0, beats: (k) => k }), NONE);
+});
