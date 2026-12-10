@@ -85,7 +85,7 @@ test("a review-channel start claimed on a shared runner counts toward its poster
   const now = new Date().toISOString();
   assert.equal(await countReviewStart(db, { repo: "photocraft", number: 5 }, startedAt, 1, now), false, "at the limit it does not count");
   assert.equal(await countReviewStart(db, { repo: "photocraft", number: 5 }, startedAt, 2, now), true);
-  assert.deepEqual(pick((await marks())?.get("photocraft#5")), { login: "pia", counted: true, used: 2 });
+  assert.equal((await marks())?.get("photocraft#5"), undefined, "a counted start of a poster with no restricted runner is no longer read");
   assert.equal(await countReviewStart(db, { repo: "photocraft", number: 5 }, startedAt, 2, now), true, "a counted start stays counted");
 });
 
