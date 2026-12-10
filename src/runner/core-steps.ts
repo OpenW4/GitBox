@@ -249,7 +249,6 @@ const executing = new Set<number>();
 /** How many jobs of a task may end with its run open, each leaving the run to the next job; the next job after that loses it. */
 export const RUN_TAKEOVERS_MAX = 3;
 
-
 /** How long this process reuses a task's answer to "does it wait for a runner": the schedule's passes and task jobs read it again within seconds. */
 const RUNNABLE_KEEP_MS = 10_000;
 const runnableKept = new Map<number, { at: number; yes: boolean }>();
