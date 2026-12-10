@@ -9,7 +9,8 @@ export const REVIEW_WINDOW_MS = 24 * 3_600_000;
 
 /**
  * Records one review the poster `author` (keyed hash) started on the item at `head` (null for an issue); `shared` false for one that
- * goes to the poster's own restricted Task Runner, which the daily limit does not count. With `login`, the item's review-channel mark
+ * goes to the poster's own restricted Task Runner, which the daily limit does not count unless it is claimed on a shared Task Runner
+ * after all (countReviewStart). With `login`, the item's review-channel mark
  * too (reviewChannelMarks): the review the poster's linked login started there, and when.
  */
 export async function addReviewStart(db: Db, row: { author: string; repo: string; number: number; head: string | null; at: string; shared?: boolean; login?: string }): Promise<void> {
@@ -63,6 +64,24 @@ export async function uncountedInFlight(db: Db, author: string, now: string): Pr
     live += new Set(rows.map((r) => `${r.repo}#${Number(r.number)}`)).size;
   }
   return live;
+}
+
+/**
+ * Counts the review-channel start of `item` at `at` toward its poster's daily limit, as its review is claimed on a shared Task Runner:
+ * the start's row becomes `shared` while fewer than `limit` of the poster's starts in the day before `now` count. True when it counts
+ * (or did already); false at the limit, or when the row is gone (removed past the window, where it would count for nothing). One statement.
+ */
+export async function countReviewStart(db: Db, item: { repo: string; number: number }, at: string, limit: number, now: string): Promise<boolean> {
+  const q = queryDb(db);
+  const since = new Date(Date.parse(now) - REVIEW_WINDOW_MS).toISOString();
+  const r = await q.run(q.k.updateTable("main.discord_review_starts as d").set({ shared: 1 })
+    .where("d.repo", "=", item.repo).where("d.number", "=", item.number).where("d.at", "=", at)
+    .where((eb) => eb.or([
+      eb("d.shared", "=", 1),
+      eb(eb.selectFrom("main.discord_review_starts as u").select((e) => e.fn.countAll<number>().as("n"))
+        .where("u.author", "=", eb.ref("d.author")).where("u.shared", "=", 1).where("u.at", ">", since), "<", limit),
+    ])));
+  return Number(r.changes) > 0;
 }
 
 /** Part of a deletion request by Discord user id: the poster's rows. Returns how many. */

@@ -30,6 +30,7 @@ import { reRan, sweep, type SweepCursor, type SweepReport } from "../item/sweep.
 import { infraLayerOf } from "../effects/infra.ts";
 import { StoppedError } from "../agents/call.ts";
 import { takeReplies } from "../data/runners/index.ts";
+import { countReviewStart } from "../data/discord/index.ts";
 import { earlierCallOf, HarnessFault, runCallIds, TaskStoppedError, withdrawRunCalls } from "../task/session.ts";
 import { ParkedError, parkAlso, wakeKey } from "./park.ts";
 import { NewerStateError } from "./saved-state.ts";
@@ -45,7 +46,7 @@ import { claimMergeLanes, finishMergeLane, MERGE_LANE_LEASE_MS, MergeLaneLost, m
 import { release, take } from "./leases.ts";
 import { endedSince, loadLaneState, loadLiveJobs, loadSweepCursor, loadSweepMark, saveLaneState, saveSweepCursor, saveSweepMark, type JobRow, type LiveJob, type SweepMark } from "../data/jobs/index.ts";
 import { MESSAGE_PREFIX, READ_STEP } from "../commands/request.ts";
-import { keepAhead, loadRouteView, primeAhead, queuedCands, queuedCandsOf, routeOn, routeRunnable, slotBudgetOf, type RouteView, type SlotBudget } from "./core-route.ts";
+import { keepAhead, loadRouteView, primeAhead, queuedCands, queuedCandsOf, routeOn, routeRunnable, slotBudgetOf, type ReviewCount, type Route, type RouteView, type SlotBudget } from "./core-route.ts";
 import { Client, type Querier } from "../mirror.ts";
 import { queueSyncRequests } from "../data/mirror/index.ts";
 import { ciReadWork, readCi } from "../item/ci-poll.ts";
@@ -302,7 +303,7 @@ type Loaded = { facts: Facts | null; pre: Preload | null };
  * task's login to the task's job, which checks only its own task there (claimableOn); a job queued without a login reads the same
  * order over all queued tasks, so it claims only what this order gives its task.
  */
-async function routedTasks(db: Db, now: string): Promise<{ routes: Map<number, { task: Task; login: string; restricted?: true }>; fresh: Map<string, Loaded> }> {
+async function routedTasks(db: Db, now: string): Promise<{ routes: Map<number, { task: Task; login: string } & RouteKind>; fresh: Map<string, Loaded> }> {
   // The facts this call read, by item id: claimable reads again only the items whose answer came from runnableKept.
   const fresh = new Map<string, Loaded>();
   const queued = await queuedCands(db, now);
@@ -328,7 +329,7 @@ async function routedTasks(db: Db, now: string): Promise<{ routes: Map<number, {
     return new Set(batch.flatMap(({ task }) => (runnableKept.get(task.id)?.yes ? [task.id] : [])));
   };
   const routes = await routeRunnable(view, cands, runnable, (ahead) => keepAhead(db, nowMs, ahead), slots);
-  return { routes: new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login, ...(r.restricted && { restricted: true as const }) }] as const] : []; })), fresh };
+  return { routes: new Map(cands.flatMap(({ task }) => { const r = routes.get(task.id); return r ? [[task.id, { task, login: r.login, ...routeKind(r) }] as const] : []; })), fresh };
 }
 
 /**
@@ -372,10 +373,10 @@ async function claimable(db: Db, now: string, only?: number): Promise<Claimable[
   if (!routed.length) return [];
   const stale = [...new Map(routed.filter(({ task }) => !fresh.has(itemId(task.item))).map(({ task }) => [itemId(task.item), task.item] as const)).values()];
   const facts = stale.length ? new Map([...fresh, ...await factsOf(db, stale, now)]) : fresh;
-  return routed.flatMap(({ task, login, restricted }) => {
+  return routed.flatMap(({ task, login, ...kind }) => {
     const f = facts.get(itemId(task.item));
     const hold = f?.facts ? queuedHold(task, f.facts) : null;
-    return !!hold && hold !== "harness" && hold.kind === "runner" ? [{ task, login, pre: f?.pre ?? null, ...(restricted && { restricted }) }] : [];
+    return !!hold && hold !== "harness" && hold.kind === "runner" ? [{ task, login, pre: f?.pre ?? null, ...kind }] : [];
   });
 }
 
@@ -403,14 +404,19 @@ async function claimableOn(db: Db, now: string, taskId: number, login: string, k
   // and their load is what the claim's preload starts from; without it the claim loads its own.
   const f = (await factsOf(db, [cand.task.item], now, view)).get(itemId(cand.task.item));
   const hold = f?.facts ? queuedHold(cand.task, f.facts) : null;
-  return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login, pre: f?.pre ?? null, ...(route.restricted && { restricted: route.restricted }) }] : [];
+  return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login, pre: f?.pre ?? null, ...routeKind(route) }] : [];
 }
 
 /**
  * A task a job may claim, on `login`, with the facts load the claim's reduce reads (`pre`) and, read with it, the environments.
- * `restricted`: the route is its starter's restricted Task Runner (core-route.ts restrictedRoute).
+ * `restricted`: the route is its starter's restricted Task Runner (core-route.ts restrictedRoute); `counts`: a review-channel start the
+ * claim counts toward its poster's daily limit (Route.counts).
  */
-type Claimable = { task: Task; login: string; pre: Preload | null; envs?: EnvRecord[]; restricted?: true };
+type Claimable = { task: Task; login: string; pre: Preload | null; envs?: EnvRecord[] } & RouteKind;
+
+/** What of a route the claim reads beside its login (Route): whether it is restricted, and the review-channel start it counts. */
+type RouteKind = { restricted?: true; counts?: ReviewCount };
+const routeKind = (r: Route): RouteKind => ({ ...(r.restricted && { restricted: true as const }), ...(r.counts && { counts: r.counts }) });
 
 /**
  * claimableOn over one facts load of `task`'s item (preloadFactsMany), whose context statement also reads the task's candidate
@@ -459,7 +465,7 @@ function claimOf(loaded: ClaimLoaded, now: string, task: Task, login: string): C
   if (!route) return [];
   const f = loaded.facts.get(itemId(task.item));
   const hold = f ? queuedHold(cand.task, f) : null;
-  return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login, pre: loaded.pre, ...(g.withRead.envs ? { envs: g.withRead.envs } : {}), ...(route.restricted && { restricted: route.restricted }) }] : [];
+  return hold && hold !== "harness" && hold.kind === "runner" ? [{ task: cand.task, login: route.login, pre: loaded.pre, ...(g.withRead.envs ? { envs: g.withRead.envs } : {}), ...routeKind(route) }] : [];
 }
 
 /**
@@ -529,7 +535,7 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     : work.some(({ task }) => task.id === own) ? []
     : o.login !== undefined ? await claimableOn(db, now, own, o.login, await taskOf(own), wrote ? null : started?.loaded)
     : (await taskOf(own))?.state === "queued" ? await claimable(db, now, own) : [];
-  for (const { task: routed, login, pre, envs, restricted } of claims) {
+  for (const { task: routed, login, pre, envs, ...kind } of claims) {
     // The routing reads tasks without their instruction (queuedRouteCands): the run gets the whole task.
     const task = await taskOf(routed.id);
     if (!task) continue;
@@ -538,7 +544,7 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
       // its creation or backoff end when later).
       const claimed = await metered(db, "task-claim", async () => {
         const at = clock();
-        const c = await claim(db, task, login, at, pre, envs, restricted === true);
+        const c = await claim(db, task, login, at, pre, envs, kind);
         const from = Math.max(...[o.queuedAt, task.createdAt, task.notBefore].map((t) => Date.parse(t ?? "")).filter(Number.isFinite));
         if (c) noteUnits(1, { ages: Number.isFinite(from) ? [Date.parse(at) - from] : [] });
         return c;
@@ -591,8 +597,11 @@ async function openCallLeft(db: Db, run: TaskRun, deps: Partial<CoreDeps> | unde
  * transaction holds the item's domain and the workspace slots, which every claim of a slot takes, so claims of other items
  * wait only for each other's slot check and take. The environments are read before it, as no claim changes them (`read`: as the
  * claim's check read them just before, claimRead), and so is what the claim's reduce reads outside the item's rows (prepareStep).
+ * `kind`: the route's restriction, and the review-channel start a claim on a shared runner counts toward its poster's daily limit;
+ * at the limit nothing is claimed and the task stays queued, and the routing leaves it until the limit's window frees a review.
  */
-export async function claim(db: Db, task: Task, login: string, at: string, given?: Preload | null, read?: EnvRecord[], restricted = false): Promise<{ task: Task; run: TaskRun } | null> {
+export async function claim(db: Db, task: Task, login: string, at: string, given?: Preload | null, read?: EnvRecord[], kind: RouteKind = {}): Promise<{ task: Task; run: TaskRun } | null> {
+  const restricted = kind.restricted === true;
   let full = false;
   const envs = read ?? await sessionEnvironments(db, Date.parse(at));
   const pre = await prepared(db, task.item, at, given);
@@ -604,6 +613,7 @@ export async function claim(db: Db, task: Task, login: string, at: string, given
       full = true;
       return null;
     }
+    if (kind.counts && !restricted && !(await countReviewStart(db, task.item, kind.counts.at, kind.counts.limit, at))) return null;
     const r = await claimRun(db, task.id, { taskId: task.id, try: task.tries + 1, runner: { login, helper: null }, callId: null, workspaceId: null, claimedAt: at }, { id });
     if (!r) return null;
     // The route decides whether this try runs on the starter's restricted Task Runner (src/remote/restricted.ts).
