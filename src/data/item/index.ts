@@ -393,6 +393,26 @@ export async function itemsWaitingOn(db: Db, keys: RecheckKey[]): Promise<{ item
   return out;
 }
 
+/**
+ * Sets the `runner` wait (ref, start and detail) of many rows waiting on a runner in one statement per 500, each only while its
+ * version is still `version` (a compare-and-set that takes only the rows' locks), bumping it and `updated_at`. Returns the ids
+ * (`repo#number`) of the rows written: a row another write changed since it was read is left as it is.
+ */
+export async function writeRunnerWaits(db: Db, rows: readonly { item: ItemKey; version: number; ref: string; since: string; detail: unknown }[], at: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(rows, 500)) {
+    const v = kx.valuesTable(db, part.map((r) => ({ r: r.item.repo, n: r.item.number, was: r.version, ref: r.ref, since: r.since, detail: JSON.stringify(r.detail) })),
+      { r: "text", n: "bigint", was: "bigint", ref: "text", since: "text", detail: "text" }, "v");
+    const done = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.updateTable("main.item_state").from(v)
+      .set((eb) => ({ wait_ref: eb.ref("v.ref"), wait_since: eb.ref("v.since"), wait_detail: eb.ref("v.detail"), updated_at: at, version: eb("version", "+", 1) }))
+      .whereRef("repo", "=", "v.r").whereRef("number", "=", "v.n").whereRef("version", "=", "v.was").where("state", "=", "waiting").where("wait_kind", "=", "runner")
+      .returning(["repo", "number"]))));
+    for (const r of done) out.add(keyOf({ repo: r.repo, number: Number(r.number) }));
+  }
+  return out;
+}
+
 /** The rows waiting on a Task Runner under any of `refs` (`login:<login>`, `repo:<repo>`), in one statement, by repo and number. */
 export async function runnerWaitRows(db: Db, refs: readonly string[]): Promise<ItemRow[]> {
   if (!refs.length) return [];

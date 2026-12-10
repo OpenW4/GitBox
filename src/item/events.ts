@@ -79,7 +79,19 @@ export async function drainInbox(db: Db, now: string, limit = 200, o: { timeUp?:
 async function applyInParts(db: Db, e: RecheckEvent, row: InboxRow, now: string, timeUp?: () => Promise<boolean>): Promise<boolean | "stopped"> {
   const { reduce } = await import("./reduce.ts");
   const from = row.resumeAfter ?? null;
-  const rounds: RecheckRounds = { after: from, ...(timeUp && { stop: timeUp }) };
+  // The row's claim lasts INBOX_LEASE_MS: a part that runs longer takes it again (with where it got to) before it runs out, so no
+  // other drain starts the same re-check meanwhile.
+  let leaseEnds = Date.now() + INBOX_LEASE_MS;
+  const rounds: RecheckRounds = {
+    after: from,
+    stop: async () => {
+      if (Date.now() > leaseEnds - INBOX_LEASE_MS / 5) {
+        leaseEnds = Date.now() + INBOX_LEASE_MS;
+        await resumeInbox(db, row.id, rounds.after, new Date(leaseEnds).toISOString());
+      }
+      return timeUp ? await timeUp() : false;
+    },
+  };
   try {
     await underEmitter(e, () => reduce(db, e, { rounds }));
   } catch (err) {
@@ -184,11 +196,7 @@ async function applyOne(db: Db, e: Event, row: InboxRef): Promise<boolean> {
   // import would make every module that reads them load the whole core (an import cycle).
   const { reduce } = await import("./reduce.ts");
   try {
-    // A runner change re-steps only the items its runner takes now (src/item/runner-wake.ts).
-    if (e.kind === "runner-changed") {
-      const { applyRunnerChange } = await import("./runner-wake.ts");
-      await underEmitter(e, () => applyRunnerChange(db, e));
-    } else await underEmitter(e, () => reduce(db, e));
+    await underEmitter(e, () => reduce(db, e));
   } catch (err) {
     await keep(db, e, row, err);
     return false;

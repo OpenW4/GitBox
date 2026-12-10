@@ -70,3 +70,39 @@ test("a runner change steps only the items the runner takes now; the next ones f
   assert.equal((await loadItemRows(db, [items[2]!])).get("app#3")!.state, "working", "the claim stepped the next item");
   w.close();
 });
+
+test("a shared runner going offline under many waiting items steps none of them and rewrites their waits in one go", async () => {
+  const w = await (await world()).repo();
+  const db = w.db as unknown as Db;
+  const q = queryDb(db);
+  const now = new Date().toISOString();
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES ('core_v2', '1')").run();
+  // pool's Task Runner takes anything, and stopped reporting an hour ago; maint, who approved the PRs, has none.
+  await w.db.prepare("INSERT INTO access (login, role) VALUES ('pool', 'maintainer'), ('maint', 'maintainer')").run();
+  const tok = await q.get(q.k.insertInto("main.mcp_tokens").values({ login: "pool", token_hash: "t-pool", label: "test", created_at: now, expires_at: new Date(Date.now() + 86_400_000).toISOString(), kind: "runner", can_run: 1, can_agent: 1 }).returning("id"));
+  await q.run(q.k.insertInto("main.remote_helpers").values({ token_id: Number(tok!.id), login: "pool", readiness: "ready", reason: null, harness: "claude", models: JSON.stringify({ top: "claude-opus-4-5", mid: "claude-sonnet-4-5", small: "claude-haiku-4-5" }), reserve: "{}", reported_at: Date.now() - 3_600_000, slots: 3, busy: 0, idle_claim_at: Date.now() }));
+
+  // Many PRs maint approved wait on the repo's shared runners, as their steps left them while pool was online.
+  const n = 30;
+  for (let i = 1; i <= n; i++) {
+    await w.pr(i);
+    const task = await insertTask(db, { item: { repo: "app", number: i }, kind: "fix", scope: null, pushes: true, instruction: "fix it", trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
+    await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, seen_head, wait_kind, wait_ref, wait_since, wait_detail, updated_at)
+      VALUES ('app', ?, 'pr', 'waiting', 'merge', 'maint', ?, 'github', ?, ?, 'runner', 'repo:app', ?, ?, ?)`)
+      .run(i, now, HEAD, HEAD, now, JSON.stringify({ task: "fix", taskId: task.id }), now);
+  }
+
+  const later = new Date(Date.parse(now) + 1_000).toISOString();
+  const stepped = await applyRunnerChange(db, { kind: "runner-changed", login: "pool", at: later, keys: [{ kind: "runner", ref: "login:pool" }, { kind: "runner", ref: "repo:app" }] });
+  assert.deepEqual(stepped, [], "the runner takes none of them, so none takes a step");
+  const rows = await w.rows("SELECT wait_ref, wait_since, version FROM item_state WHERE repo = 'app' ORDER BY number");
+  assert.equal(rows.length, n);
+  for (const r of rows) {
+    assert.equal(r.wait_ref, "login:maint", "each now waits on its approver's runner");
+    assert.equal(r.wait_since, later, "from the change");
+    assert.equal(Number(r.version), 1);
+  }
+  const lines = await w.rows("SELECT number FROM item_events WHERE kind = 'runner-changed'");
+  assert.equal(lines.length, n, "one history line for each wait that moved");
+  w.close();
+});
