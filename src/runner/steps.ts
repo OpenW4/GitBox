@@ -544,7 +544,7 @@ export const STEPS: StepDef[] = [
     params: [],
     run: async (ctx) => {
       const { itemStep } = await import("./core-steps.ts");
-      const r = await itemStep(ctx.db, new Date().toISOString(), undefined, { log: ctx.log });
+      const r = await itemStep(ctx.db, new Date().toISOString(), undefined, { log: ctx.log, timeUp: ctx.timeUp });
       ctx.acted(r.did);
       return r.note ?? `${r.did} items moved`;
     },

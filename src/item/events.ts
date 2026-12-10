@@ -5,12 +5,13 @@
 import type { Db } from "../db/index.ts";
 import { noteUnits } from "../db/path-meter.ts";
 import { readConfig, SETTINGS } from "../data/control/index.ts";
-import { addInbox, claimDueInbox, findInbox, inboxTries, removeInbox, removeInboxEvent, removeInboxMany, retryInbox } from "../data/item/index.ts";
+import { addInbox, claimDueInbox, findInbox, inboxTries, releaseInbox, removeInbox, removeInboxEvent, removeInboxMany, resumeInbox, retryInbox, type InboxRow } from "../data/item/index.ts";
 import { INFRA_BACKOFF_MS } from "../task/contract.ts";
 import type { CloseWaitKind } from "../merge/train/types.ts";
 import { noteEmit, underEmitter } from "./step-stats.ts";
 import { REVIEWS_READ } from "../merge/writer-reviews.ts";
 import { INBOX_LEASE_MS, itemId, type Event, type EventKind, type ItemEvent, type RecheckEvent, type State, type Wait } from "./contract.ts";
+import type { RecheckRounds } from "./reduce.ts";
 
 /**
  * Hands events to the reducer. Inside a write transaction they are stored with it and applied once it has committed, so an
@@ -41,19 +42,73 @@ export async function emitOn(db: Db, events: readonly Event[]): Promise<void> {
 
 /**
  * Applies the inbox rows due by `now` (a commit that never applied its events, a retry come due). Returns how many it
- * applied. Called by the item step (src/runner/core-steps.ts).
+ * applied. Called by the item step (src/runner/core-steps.ts). `timeUp`: true once the step's job used its slice of its deadline;
+ * the drain then starts no further row, and the rows it claimed and did not start are due again at once. A re-check goes in parts
+ * (applyInParts): a part the deadline stopped keeps where it got to on its row, and the next drain goes on from there.
  */
-export async function drainInbox(db: Db, now: string, limit = 200): Promise<number> {
+export async function drainInbox(db: Db, now: string, limit = 200, o: { timeUp?: () => Promise<boolean> } = {}): Promise<number> {
   if (!(await coreOn(db))) return 0;
   const rows = await claimDueInbox(db, now, new Date(Date.parse(now) + INBOX_LEASE_MS).toISOString(), limit);
   let applied = 0;
   const done: typeof rows = [];
-  for (const r of rows) if (await applyOne(db, r.event, { id: r.id, tries: r.tries })) { applied++; done.push(r); }
+  for (const [i, r] of rows.entries()) {
+    if (o.timeUp && (await o.timeUp())) {
+      await releaseInbox(db, rows.slice(i).map((x) => x.id), now);
+      break;
+    }
+    const parts = isRecheck(r.event) && r.event.kind !== "runner-changed";
+    const result = parts ? await applyInParts(db, r.event as RecheckEvent, r, now, o.timeUp) : await applyOne(db, r.event, { id: r.id, tries: r.tries });
+    if (result === true) { applied++; done.push(r); }
+    if (result === "stopped") {
+      await releaseInbox(db, rows.slice(i + 1).map((x) => x.id), now);
+      break;
+    }
+  }
   // For the `core-inbox` round (src/runner/core-steps.ts itemStep): the rows applied, aged from when each was stored. A row kept
   // for a retry counts when it is applied.
   const t = Date.now();
   noteUnits(applied, { ages: done.flatMap((r) => (r.createdAt ? [t - Date.parse(r.createdAt)] : [])) });
   return applied;
+}
+
+/**
+ * Applies a stored re-check from where an earlier part stopped (RecheckRounds): true when every item was tried and the row is
+ * deleted; "stopped" when `timeUp` ended the part, which leaves the row due again at `now` with where it got to; false when the
+ * re-check failed, which keeps the row for a retry (keep), also with where it got to.
+ */
+async function applyInParts(db: Db, e: RecheckEvent, row: InboxRow, now: string, timeUp?: () => Promise<boolean>): Promise<boolean | "stopped"> {
+  const { reduce } = await import("./reduce.ts");
+  const from = row.resumeAfter ?? null;
+  // The row's claim lasts INBOX_LEASE_MS: a part that runs longer takes it again (with where it got to) before it runs out, so no
+  // other drain starts the same re-check meanwhile.
+  let leaseEnds = Date.now() + INBOX_LEASE_MS;
+  const rounds: RecheckRounds = {
+    after: from,
+    stop: async () => {
+      if (Date.now() > leaseEnds - INBOX_LEASE_MS / 5) {
+        leaseEnds = Date.now() + INBOX_LEASE_MS;
+        await resumeInbox(db, row.id, rounds.after, new Date(leaseEnds).toISOString());
+      }
+      return timeUp ? await timeUp() : false;
+    },
+  };
+  try {
+    await underEmitter(e, () => reduce(db, e, { rounds }));
+  } catch (err) {
+    if (rounds.after !== from) await resumeInbox(db, row.id, rounds.after, now).catch(() => {});
+    await keep(db, e, { id: row.id, tries: row.tries }, err);
+    return false;
+  }
+  if (!rounds.done) {
+    await resumeInbox(db, row.id, rounds.after, now);
+    return "stopped";
+  }
+  try {
+    await removeInbox(db, row.id);
+  } catch {
+    // Applied: a row left behind is applied again from where it got to, which changes nothing.
+  }
+  return true;
 }
 
 type InboxRef = { id: number | null; tries: number };
