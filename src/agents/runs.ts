@@ -11,7 +11,6 @@ import { scrub } from "../runner/scrub.ts";
 import type { Outcome } from "../remote/calls.ts";
 import { scrubError } from "./text.ts";
 import { WriteBatch } from "./batch.ts";
-import type { Compilable } from "kysely";
 import type { Db } from "../db/index.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 
@@ -61,7 +60,7 @@ export async function finishCallRun(db: Db, o: Outcome, summary?: string): Promi
  * finishCallRun with `also`, the caller's row writes that go with it (a turn's record of its reply, src/task/session.ts), in one
  * write: on Postgres one round trip.
  */
-export async function finishCallRunWith(db: Db, o: Outcome, also: readonly Compilable<unknown>[]): Promise<void> {
+export async function finishCallRunWith(db: Db, o: Outcome, also: inference.RowWrites): Promise<void> {
   const e = callRunEnd(o);
   await inference.finishRuns(db, e ? [e] : [], scrub, also);
   if (e) setImmediate(runEnded);

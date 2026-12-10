@@ -142,13 +142,16 @@ export async function openRun(db: Db, s: RunStart, scrub?: Scrub): Promise<numbe
   return (await openRuns(db, [s], scrub))[0]!;
 }
 
+/** Row writes a data function hands another to send with its own (finishRuns `also`); opaque outside src/data. */
+export type RowWrites = readonly Compilable<unknown>[];
+
 /**
  * Ends runs with one `UPDATE ... FROM` guarded by `state = 'running'` (per 500 runs), with the upsert of their outputs (a text is bytes, so it cannot
  * ride in the JSON values): on Postgres in the same statement, on SQLite one more. Returns the runs ended. A run that was no longer running keeps its
  * row, and its output is not written. `also`: the caller's row writes that do not depend on these, written with them: on Postgres in the
  * same round trip (one batch), on SQLite in the same transaction.
  */
-export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub, also: readonly Compilable<unknown>[] = []): Promise<number> {
+export async function finishRuns(db: Db, ends: RunEnd[], scrub?: Scrub, also: RowWrites = []): Promise<number> {
   if (ends.length === 0) {
     if (also.length) await retryRows(db, () => queryDb(db).batch(also, { rows: true }));
     return 0;
