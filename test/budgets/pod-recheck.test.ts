@@ -32,6 +32,8 @@ test("a freed workspace re-checks a hundred items waiting for a pod for the pool
       await createEnv(db, { id: "pods", label: "Pods", kind: "kubernetes", slots: 1, settings: { image: "autocraft:test", workspaceSlots: 1 } }, "op");
       const now = new Date().toISOString();
       await db.run(db.k.insertInto("workspaces").values({ repo: "other", base_sha: "b".repeat(40), env_id: "pods", state: "requested", state_at: now, created_at: now, updated_at: now }));
+      // A parked workspace with resumes left: the pool reads its bound calls, to count it if the launcher is about to resume it.
+      await db.run(db.k.insertInto("workspaces").values({ repo: "other", base_sha: "c".repeat(40), env_id: "pods", state: "parked", state_at: now, created_at: now, updated_at: now }));
     });
     const waiting = async (): Promise<number> => Number((await w.db.get(w.db.k.selectFrom("item_state").select((eb) => eb.fn.countAll().as("n"))
       .where("state", "=", "waiting").where("wait_kind", "=", "pod").where("wait_ref", "=", "workspace:app")))!.n);
