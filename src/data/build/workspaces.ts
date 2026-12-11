@@ -1,9 +1,8 @@
 // Workspaces (`workspaces`) (package build-b).
-// reads: runners.remote_calls (through runners.loadCalls)
+// reads: runners.remote_calls
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { loadCalls } from "../runners/index.ts";
 import { wakeJobs, wakeKey } from "../jobs/index.ts";
 import { patchRows } from "./row-patch.ts";
 import { loadSizings } from "./sizes.ts";
@@ -68,7 +67,7 @@ const BG_TOOLS = ["shell", "shell_status", "shell_kill"];
 /**
  * One pass of the workspace launcher for `envId`: the live rows; per ready workspace the calls running with their deadlines; the
  * session's background-shell bookkeeping since its pod was created; and the state of each bound remote call that is queued or leased.
- * Three statements in one wave, then one `runners.loadCalls` when a live row is bound to a call.
+ * Three statements in one wave, then one (liveBoundCalls) when a live row is bound to a call.
  */
 export async function loadWorkspacePass(db: Db, envId: string, nowMs: number): Promise<WorkspacePass> {
   const q = queryDb(db), { k } = q;
@@ -212,24 +211,25 @@ export async function patchWorkspaces(db: Db, rows: { id: number; whereState?: W
 /**
  * The calls bound to each workspace that are queued or leased: the one workspaces.remote_call_id names (the session's call, which
  * holds the workspace alone) and the read-only siblings beside it (remote_calls.workspace_id). Workspaces with none are absent.
- * 2 statements.
+ * 1 statement.
  */
 export async function liveBoundCalls(db: Db, rows: readonly Pick<WorkspaceRow, "id" | "remote_call_id">[]): Promise<Map<number, BoundCall[]>> {
   const out = new Map<number, BoundCall[]>();
   if (!rows.length) return out;
   const q = queryDb(db);
-  const siblings = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "workspace_id"]).where(kx.inList(db, "workspace_id", rows.map((r) => Number(r.id)), "bigint"))
-    .where("state", "in", ["queued", "leased"]));
   const primary = new Map(rows.flatMap((r) => (r.remote_call_id === null ? [] : [[Number(r.remote_call_id), Number(r.id)] as const])));
-  const owner = new Map<number, number>([...siblings.map((c) => [Number(c.id), Number(c.workspace_id)] as const), ...primary]);
-  const states = owner.size ? await loadCalls(db, [...owner.keys()]) : new Map();
-  for (const [id, ws] of owner) {
-    const call = states.get(id);
-    const s = call?.state;
+  const calls = await q.all(q.k.selectFrom("main.remote_calls").select(["id", "workspace_id", "state", "since", "queued_since", "leased_at"])
+    .where((eb) => eb.or([kx.inList(db, "workspace_id", rows.map((r) => Number(r.id)), "bigint"), ...(primary.size ? [kx.inList(db, "id", [...primary.keys()], "bigint")] : [])]))
+    .where("state", "in", ["queued", "leased"]).orderBy("id"));
+  for (const c of calls) {
+    const id = Number(c.id), s = c.state;
     if (s !== "queued" && s !== "leased") continue;
+    // The call a workspace names as its session's is that workspace's, whatever workspace_id it carries.
+    const ws = primary.get(id) ?? Number(c.workspace_id);
     let l = out.get(ws);
     if (!l) out.set(ws, l = []);
-    l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? call!.queuedSince ?? call!.since : null, leasedSince: s === "leased" ? call!.leasedAt ?? call!.since : null });
+    const since = Number(c.since);
+    l.push({ id, state: s, alone: primary.has(id), queuedSince: s === "queued" ? (c.queued_since === null ? since : Number(c.queued_since)) : null, leasedSince: s === "leased" ? (c.leased_at === null ? since : Number(c.leased_at)) : null });
   }
   return out;
 }
