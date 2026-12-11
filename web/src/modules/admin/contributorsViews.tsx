@@ -162,7 +162,7 @@ function Table({ list, operator, filter, onSort }: { list: ContributorList; oper
           <tr className="border-b border-line">
             <Th k="login" sort={sort} onSort={onSort}>Login</Th>
             <Th k="tier" sort={sort} onSort={onSort} className="w-[220px]">Status</Th>
-            <Th k="merged" sort={sort} onSort={onSort} right className="w-[110px]">Merged</Th>
+            <Th k="merged" sort={sort} onSort={onSort} right className="w-[150px]">Merged</Th>
             <Th k="closed" sort={sort} onSort={onSort} right className="w-[80px] whitespace-normal leading-tight">Closed unmerged</Th>
             <Th k="open" sort={sort} onSort={onSort} right className="w-[64px]">Open</Th>
             <Th k="rate" sort={sort} onSort={onSort} right className="w-[90px]">Merge rate</Th>
@@ -240,7 +240,7 @@ function RuleMerged({ c, className }: { c: Contributor; className?: string }) {
   if (!c.ruleMerged) return null;
   return (
     <span className={cn("whitespace-nowrap text-xs text-ink/60", className)} title={t("Merged by the automatic merge rule alone: not counted for the whitelist")}>
-      {t("+{n} by the rule", { n: num(c.ruleMerged) })}
+      {t("+{n} by the rule, not counted", { n: num(c.ruleMerged) })}
     </span>
   );
 }
