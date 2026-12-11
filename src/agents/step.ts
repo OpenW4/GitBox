@@ -5,6 +5,7 @@
 import { ItemWithdrawnError, NoTakerError, poolRoom, repoBatches } from "./call.ts";
 import { jevAvailable, jevRateLimitedUntil, jevStatus } from "./jev.ts";
 import { add, askClaude, askJev, pool, promptVersion, saveUsages, type AskOptions, type UsageRow, type LintedReply, type Usage } from "../classify/run.ts";
+import { inRound } from "./runs.ts";
 import { CLAUDE_PROMPTS, JEV_PROMPTS, JEV_USD_PER_INPUT_TOKEN, renderJev, type ClaudePromptId, type JevPromptId } from "../prompts/index.ts";
 import type { DupeAsk, DupePair } from "../dupes/pair.ts";
 import type { Item } from "../classify/parse.ts";
@@ -179,10 +180,7 @@ export async function runModelStep<I, V, C = void>(db: Db, step: ClaudeStep<I, V
     if (u.sink) {
       if (u.keepEarlier) await keepEarlierUsage(db, u.run, [u.agent]);
       u.sink.push(row);
-    } else if (u.keepEarlier) {
-      // The rename and the new row commit together: a crash between them would leave the old row renamed and no new one.
-      await db.write(async () => { await keepEarlierUsage(db, u.run, [u.agent]); await saveUsages(db, [row]); });
-    } else await saveUsages(db, [row]);
+    } else await saveUsages(db, [row], { keepEarlier: u.keepEarlier });
   }
   if (untaken) throw untaken;
   const runId = opts.usage?.run;
@@ -281,18 +279,25 @@ export async function runTiered<It, JV, HV, C = void, B = It[]>(db: Db, tier: Ti
   // The items the wait held, recorded as they are held: the wait may have ended by the time the pool finishes.
   const held = out.held;
   if (toJev.length && await jevAvailable(db) && !await limited()) {
-    await pool(toJev.map((x) => async () => {
-      const ref = tier.ref(x);
-      if (!await jevAvailable(db)) return;
-      if (await limited()) { held.add(ref); return; }
-      const r = await runModelStep(db, tier.jev, x, {
-        ctx: opts.ctx, usage: opts.jevUsage?.(x), cancelled: opts.cancelled, available: async () => await jevAvailable(db) && !await limited(),
-        onJevProc: (p) => { if (jevStatus(p.stderr) === "429") held.add(ref); },
-      });
-      if (!r.ok && (held.has(ref) || await limited())) { held.add(ref); return; }
-      out.jev.set(ref, r.ok ? r.value : null);
-      await keepAnswers(db, tier, [x], out.jev, kept);
-    }), opts.jevWidth ?? (async () => (await loadLiveConfig(db)).jevParallel));
+    // The pass's Jev calls are one round (src/agents/runs.ts inRound): their runs, and the answers they gave, are written together
+    // when it ends. A job stopped before then asks Jev again for the answers it had not written.
+    const answered: It[] = [];
+    try {
+      await inRound(db, async () => await pool(toJev.map((x) => async () => {
+        const ref = tier.ref(x);
+        if (!await jevAvailable(db)) return;
+        if (await limited()) { held.add(ref); return; }
+        const r = await runModelStep(db, tier.jev, x, {
+          ctx: opts.ctx, usage: opts.jevUsage?.(x), cancelled: opts.cancelled, available: async () => await jevAvailable(db) && !await limited(),
+          onJevProc: (p) => { if (jevStatus(p.stderr) === "429") held.add(ref); },
+        });
+        if (!r.ok && (held.has(ref) || await limited())) { held.add(ref); return; }
+        out.jev.set(ref, r.ok ? r.value : null);
+        answered.push(x);
+      }), opts.jevWidth ?? (async () => (await loadLiveConfig(db)).jevParallel)));
+    } finally {
+      await keepAnswers(db, tier, answered, out.jev, kept);
+    }
   } else if (toJev.length && await jevAvailable(db)) for (const x of toJev) held.add(tier.ref(x));
   const down = !await jevAvailable(db);
   // Jev went down meanwhile: Haiku decides alone, nothing is held for the wait. A held item that did get an answer is not held.

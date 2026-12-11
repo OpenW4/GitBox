@@ -5,11 +5,11 @@ import { createHash } from "node:crypto";
 import { currentJobId } from "../agents/call.ts";
 import type { BuildSummary, BuildTask, BuildTaskDetail, Capabilities, Requires, SandboxEnv, TaskFilter, TaskPage, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import {
-  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, loadInputTasks, loadJobStepTasks, moveTaskToJob, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadEnvs, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
+  appendTaskLogs, cancelTasks, claimTasks, cloneTasks as cloneTaskRows, createTaskOnce as createTaskRowOnce, createTasks, loadInputTasks, loadJobStepTasks, moveTaskToJob, failQueuedTasks, finishTask as saveFinish, loadCancelIds, loadClaimInputs, loadConfidentialReadyAt, loadLogTails, loadMemorySummary, loadTaskDetail, loadTaskPage,
   loadTaskStates, loadTasks, loadWorkerTask, pruneTaskBatch, QueueFullError, reapStaleTasks, startTasks, StatusError, TaskAccessError, touchTasks, loseTasks,
   LOG_TAIL_BYTES, LOST_AFTER_MS, loadTaskSummary, MAX_CHUNK_BYTES, warmKeyOfRepo,
 } from "../data/build/index.ts";
-import type { ClaimInputs, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
+import type { ClaimInputs, EnvRecord, NewTask, TaskRecord, TaskState, Warm } from "../data/build/index.ts";
 import { WARM_TOOLCHAINS } from "../data/build/index.ts";
 import { readConfig, type Config } from "../data/control/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
@@ -291,18 +291,20 @@ export async function pickTasks(
   o: {
     fit?: ClaimFit; hold?: ChooseOptions["hold"]; holdAfterMs?: number; warm?: { version: string; rev: number; image: string | null }; inputs?: ClaimInputs; config?: Config;
     warmMinIntervalMinutes?: number;
+    /** Also look for the tasks whose worker stopped answering (ClaimInputs.stale). */
+    stale?: boolean;
   } = {},
 ): Promise<{ inputs: ClaimInputs } & Chosen> {
-  let warm = o.warm;
-  if (!o.inputs && warm === undefined) {
-    // A warm writer's claim reads the warm facts of its toolchain image.
-    const env = (await loadEnvs(db, { ids: [envId] }))[0];
+  // A warm writer's claim reads the warm facts of its toolchain image, decided from the environment the inputs read.
+  const warmOf = (env: EnvRecord | null) => {
     const s = env?.kind === "kubernetes" ? envSettings(env) : null;
-    if (s?.warmWriter) warm = { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) };
-  }
-  const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, warm);
-  const config = o.config ?? await readConfig(db, claimConfigKeys(read));
-  const warmMinIntervalMinutes = o.warmMinIntervalMinutes ?? await warmMinInterval(db);
+    return s?.warmWriter ? { version: autocraftVersion(), rev: WARM_PRODUCER_REV, image: toolchainImage(s, [...WARM_TOOLCHAINS]) } : undefined;
+  };
+  const read = o.inputs ?? await loadClaimInputs(db, envId, nowMs, o.warm ?? warmOf, { ...(o.stale && { stale: true }) });
+  const [config, warmMinIntervalMinutes] = await db.together(() => Promise.all([
+    o.config ?? readConfig(db, claimConfigKeys(read)),
+    o.warmMinIntervalMinutes ?? warmMinInterval(db),
+  ]));
   const out = await chooseTasks(read, { free, nowMs, fit: o.fit, hold: o.hold, holdAfterMs: o.holdAfterMs, config, warmMinIntervalMinutes });
   return { inputs: read, ...out };
 }
@@ -312,14 +314,24 @@ export async function pickTasks(
  * two environments never get the same task.
  */
 export async function claim(db: Db, envId: string, free: number, nowMs: number = Date.now(), fit?: ClaimFit): Promise<ClaimResult> {
-  await reapLost(db, nowMs);
-  const { picks, failed } = await pickTasks(db, envId, free, nowMs, { fit });
+  // The tasks whose worker stopped answering are lost first (reapLost), read with the claim's inputs; the pick is made again after.
+  let chosen = await pickTasks(db, envId, free, nowMs, { fit, stale: true });
+  if (chosen.inputs.stale?.length) {
+    await reapLost(db, nowMs, chosen.inputs.stale);
+    chosen = await pickTasks(db, envId, free, nowMs, { fit });
+  }
+  const { picks, failed, inputs } = chosen;
   const at = new Date(nowMs).toISOString();
   if (failed.length) await failQueuedTasks(db, failed, at);
   const won = new Set(picks.length ? await claimTasks(db, envId, picks, at) : []);
-  const [records, gate] = won.size ? await Promise.all([loadTasks(db, [...won], { patch: true }), gateConfig(db)]) : [new Map<number, TaskRecord>(), NO_GATE];
-  const repos = [...records.values()].map((t) => t.repo);
-  const [limits, clone] = await Promise.all([sourceLimits(db, repos), cloneSourceRepos(db, repos)]);
+  const repoOf = new Map(inputs.candidates.map((t) => [t.id, t.repo]));
+  const repos = [...new Set([...won].flatMap((id) => repoOf.get(id) ?? []))];
+  // What the claimed tasks need, and the tasks to cancel, in one wave.
+  const [records, gate, limits, clone, cancel] = await db.together(() => Promise.all([
+    won.size ? loadTasks(db, [...won], { patch: true }) : Promise.resolve(new Map<number, TaskRecord>()),
+    won.size ? gateConfig(db) : Promise.resolve(NO_GATE),
+    sourceLimits(db, repos), cloneSourceRepos(db, repos), cancelIds(db, envId),
+  ]));
   const tasks = picks.flatMap((p): ClaimedTask[] => {
     const t = records.get(p.id);
     return t && won.has(p.id) ? [{
@@ -328,7 +340,7 @@ export async function claim(db: Db, envId: string, free: number, nowMs: number =
       ...(t.patch ? { patch: t.patch } : {}), ...(t.warmKey && t.warmRole ? { warm: { key: t.warmKey, role: t.warmRole } } : {}),
     }] : [];
   });
-  return { tasks, cancel: await cancelIds(db, envId) };
+  return { tasks, cancel };
 }
 
 const removeFiles = async (r: { files: number[] }): Promise<void> => await removeArtifactDirs(r.files);

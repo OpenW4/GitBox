@@ -15,10 +15,12 @@ export type LiveJob = { id: number; step: string; state: JobState; repo: string 
 /** `dispatched`: the runner dispatched it to the job workers (jobs.dispatched_at), `rank` its place in their claim order. */
 export type QueuedJob = { id: number; step: string; repo: string | null; params: string; limit: number | null; requested_by: string; resumes: number; dispatched: boolean; rank: number | null };
 export type RunningState = { id: number; cancel_requested_at: string | null; error: string | null; started_at: string | null; queued: boolean; lastLeaseAt: number | null };
-export type LogCursor = { lastSeq: number; lastNextStart: number; bytes: number[] };
-export type JobPatch = { progress?: string | null; items?: number; acted?: number };
-/** What `openJobPulse` needs of the claimed row: a resumed job's counts add to those of its earlier runs. */
-export type PulseRow = Pick<JobRow, "id"> & Partial<Pick<JobRow, "items" | "acted" | "resumes" | "started_at">>;
+/** A job's stored log: the sequence number and size of every stored chunk, oldest first. */
+export type LogCursor = { kept: { seq: number; bytes: number }[] };
+/** A running job's progress and counts, and `jobItems`, the rows of the items it handled, written by the same statement. */
+export type JobPatch = { progress?: string | null; items?: number; acted?: number; jobItems?: NewJobItem[] };
+/** What `openJobPulse` needs of the claimed row: a resumed job's counts add to those of its earlier runs; its flags, when given, serve the first looks. */
+export type PulseRow = Pick<JobRow, "id"> & Partial<Pick<JobRow, "items" | "acted" | "resumes" | "started_at" | "cancel_requested_at" | "error">>;
 export type JobFlags = { cancel_requested_at: string | null; error: string | null; started_at: string | null };
 export type JobResult = { usage?: string | null; summary?: string | null; error?: string | null; leaseSkips?: number; leaseSkipKeys?: string[]; /** What the pulse had not written yet (`JobPulse.end`). */ patch?: JobPatch;
   /**

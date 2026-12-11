@@ -132,7 +132,7 @@ function world(rows: ItemRow[], decide: (f: Facts) => Next) {
     },
     retryRule: (tries, end) => end.end === "outcome" && tries.work + 1 >= 2 ? { type: "failed-twice", tries: tries.work + 1, why: "it failed" } : { type: "retry-now", try: tries.work + 2, note: "again" },
     ask: async (_db, item, a, when) => ({ id: 1, item, kind: a.kind, text: a.text, recommendation: a.recommendation, options: [], cause: a.cause, taskId: null, askedAt: when, inbox: [], state: "open" }) as Question,
-    withdraw: async () => {},
+    withdraw: async () => true,
     answer: async () => null,
     enqueue: async (_db, effects) => { s.effects.push(...effects); return effects.map(() => 0); },
     followUpEffects: async () => [],
@@ -191,7 +191,7 @@ test("an event applied twice changes nothing", async () => {
     const lines = s.lines.length;
     let locks = 0;
     const stop = db.observe((e) => { if (e.kind === "write-lock") locks++; });
-    await reduce(db, { kind: "runner-changed", login: "mira", at: at(6), keys: [{ kind: "runner", ref: "login:mira" }] }, { deps });
+    await reduce(db, { kind: "opt-in-changed", repo: REPO, at: at(6), keys: [{ kind: "runner", ref: "login:mira" }] }, { deps });
     stop();
     assert.equal(locks, 0, "a re-check that changes nothing holds no write lock");
     assert.equal(s.lines.length, lines);
@@ -208,7 +208,7 @@ test("a re-check key re-runs exactly the items waiting on it", async () => {
     const podWait: Wait = { kind: "pod", ref: `workspace:${REPO}`, since: at(5), detail: { pool: "workspace" } };
     const { s, deps } = world([waiting(1, "mira"), waiting(2, "mira"), waiting(3, "zoe"), rowOf(4)], (f) => ({ type: "wait", wait: podWait, effects: [], why: "a workspace pod" }));
 
-    const out = await reduce(db, { kind: "runner-changed", login: "mira", at: at(5), keys: [{ kind: "runner", ref: "login:mira" }] }, { deps });
+    const out = await reduce(db, { kind: "opt-in-changed", repo: REPO, at: at(5), keys: [{ kind: "runner", ref: "login:mira" }] }, { deps });
 
     assert.deepEqual([...new Set(s.nextCalls)].sort(), [itemId(key(1)), itemId(key(2))]);
     assert.deepEqual(out.map((r) => itemId(r.item)).sort(), [itemId(key(1)), itemId(key(2))]);
@@ -584,7 +584,7 @@ test("a question next() asks again unchanged stays open instead of being withdra
     };
     // The stored copy comes back from JSON, as the questions table returns it.
     deps.ask = async (_db, item, q, when) => { asks++; open = JSON.parse(JSON.stringify({ id: asks, item, ...q, options: q.options ?? [], taskId: 7, askedAt: when, inbox: [], state: "open" })) as Question; return open; };
-    deps.withdraw = async () => { withdrawals++; open = null; };
+    deps.withdraw = async () => { withdrawals++; open = null; return true; };
     for (const min of [1, 2, 3]) await recheckItem(db, key(1), at(min), "sweep", { deps });
     assert.equal(asks, 1, "asked once");
     assert.equal(withdrawals, 0, "never withdrawn to be asked again");
@@ -1633,7 +1633,7 @@ test("a person's update beside an open question is queued plainly and starts wit
       const f = await load(...args);
       return f && ({ ...f, question: open && structuredClone(open) } as Facts);
     };
-    deps.withdraw = async () => { withdrawals++; open = null; };
+    deps.withdraw = async () => { withdrawals++; open = null; return true; };
     await recheckItem(db, key(1), at(1), "sweep", { deps });
     const started = [...s.tasks.values()];
     assert.equal(started.length, 1);

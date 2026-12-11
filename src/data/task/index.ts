@@ -10,7 +10,7 @@ import { callOriginOf, callOriginsQuery, callsOf, callsQuery, type CallOrigin, t
 import { itemsFrom, itemsQuery, refKey, reposOf, reposQuery, type ItemOf, type RepoRow } from "../mirror/index.ts";
 import { triesKey, type By, type ItemKey, type RouteRow, type Tries, type TriesKey, type Via } from "../../item/contract.ts";
 import { GATE_STAGE_PREFIX, GIVEN_BACK, infraErrorKey, NO_ROOM, REPORT_LOST, STOPS_CONTINUED_MAX, type CannotBlock, type GateRecord, type InfraLayer, type ItemSession, type PassRecord, type ReviewSteer, type RunEnd, type SessionLimit, type SourceSizeEnd, type CloneIncompleteEnd, type PackagesMissingEnd, type Break, type Task, type TaskKind, type TaskResult, type TaskRun, type TaskSpec, type TaskState, type TaskTrigger } from "../../task/contract.ts";
-import { liveSessionsQuery, runRecordOf, runRecordQuery, sessionRowsOf, sessionsQuery } from "./sessions.ts";
+import { earlierTasksOf, earlierTasksQuery, earlierTriesOf, earlierTriesQuery, liveSessionsQuery, runRecordOf, runRecordQuery, sessionRowsOf, sessionsQuery, type EarlierTask, type EarlierTry } from "./sessions.ts";
 import { settingsQuery } from "../control/settings.ts";
 import { sameTakeover } from "../../task/takeover-text.ts";
 import { isStopLayer, STOP_LAYERS, STOPPED_LAYERS, stopsOfRuns, wentOnOfLayer, type TaskStops } from "./stops.ts";
@@ -283,6 +283,22 @@ export async function planTasksMany(db: Db, items: readonly ItemKey[]): Promise<
   return out;
 }
 
+/** What moveTask sets on a task. */
+export type TaskPatch = { state: TaskState; at: string; outcome?: Task["outcome"]; result?: TaskResult | null; pushedHead?: string | null; tries?: number; infraFailures?: number; notBefore?: string | null; sessionId?: number | null };
+
+/** Task `t` as the table holds it after a moveTask with `patch` matched it. Pure. */
+export function movedTask(t: Task, patch: TaskPatch): Task {
+  const out: Task = { ...t, state: patch.state, endedAt: patch.state === "done" || patch.state === "cancelled" ? patch.at : null };
+  if (patch.outcome !== undefined) out.outcome = patch.outcome;
+  if (patch.result !== undefined) out.result = patch.result === null ? null : parse<TaskResult | null>(json(patch.result), null);
+  if (patch.pushedHead !== undefined) out.pushedHead = patch.pushedHead;
+  if (patch.tries !== undefined) out.tries = patch.tries;
+  if (patch.infraFailures !== undefined) out.infraFailures = patch.infraFailures;
+  if (patch.notBefore !== undefined) out.notBefore = patch.notBefore;
+  if (patch.sessionId !== undefined) out.sessionId = patch.sessionId;
+  return out;
+}
+
 /**
  * Moves a task's state; false when it was not in `from`. A move to done or cancelled sets `ended_at` to `at`; a field left out of
  * the patch is not changed. A move to done or cancelled also drops the passes record (pass_record) of the task's ended runs, which
@@ -290,7 +306,7 @@ export async function planTasksMany(db: Db, items: readonly ItemKey[]): Promise<
  * record (scripts/review-cost.mjs reads it when the result has none). A run not yet ended keeps its record, from which its end
  * (src/runner/core-steps.ts lose) withdraws its calls.
  */
-export async function moveTask(db: Db, id: number, from: TaskState[], patch: { state: TaskState; at: string; outcome?: Task["outcome"]; result?: TaskResult | null; pushedHead?: string | null; tries?: number; infraFailures?: number; notBefore?: string | null; sessionId?: number | null }): Promise<boolean> {
+export async function moveTask(db: Db, id: number, from: TaskState[], patch: TaskPatch): Promise<boolean> {
   if (!from.length) return false;
   const q = queryDb(db);
   const set: Record<string, unknown> = { state: patch.state, ended_at: patch.state === "done" || patch.state === "cancelled" ? patch.at : null };
@@ -452,7 +468,16 @@ const pushRow = <T>(m: Map<string, T[]>, key: string, row: T): void => { const l
  * item, so up to 9 statements for 10,000 items with full chains).
  */
 export async function triesAtMany(db: Db, specs: readonly TriesSpec[], releasedAt: string | null = null): Promise<Map<string, Partial<Record<TriesKey, Tries>>>> {
-  if (!specs.length) return new Map();
+  return triesOfMany(await triesRowsMany(db, specs), specs, releasedAt);
+}
+
+/**
+ * The rows triesAtMany counts from (triesOfMany): the tasks and runs in each spec's scope; with a spec that has a head, AutoCraft's
+ * own updates and the done CI fixes and updates at the heads of each such spec's own chain. 2 statements per chunk of 10,000
+ * items, and with a head up to 2 more per chunk (carryOwnChain's reads).
+ */
+export async function triesRowsMany(db: Db, specs: readonly TriesSpec[]): Promise<TriesRows> {
+  if (!specs.length) return { tasks: [], runs: [] };
   const q = queryDb(db);
   const tasks: unknown[] = [], runs: unknown[] = [];
   for (const part of kx.chunks(specs)) {
@@ -463,9 +488,38 @@ export async function triesAtMany(db: Db, specs: readonly TriesSpec[], releasedA
     for (const r of taskRows) tasks.push(r);
     for (const r of runRows) runs.push(r);
   }
-  const out = triesOfMany({ tasks, runs }, specs, releasedAt);
-  await carryOwnChains(db, specs.flatMap((s) => (s.head === null ? [] : [{ item: s.item, head: s.head, since: s.since, out: out.get(keyOf(s.item))! }])));
-  return out;
+  const headed = specs.filter((s): s is TriesSpec & { head: string } => s.head !== null);
+  if (!headed.length) return { tasks, runs };
+  return { tasks, runs, ...(await carryRows(db, headed)) };
+}
+
+/**
+ * What triesAt carries to `head` from the heads AutoCraft's own updates came from (an update or conflict task nobody requested
+ * that pushed the head, followed back up to OWN_CHAIN_MAX times): their CI fixes' not-the-PR's ends (tagged with their head)
+ * and the default-branch heads of their not-ours updates, in the window of `since` as the head's own are, so a further CI fix
+ * that finds the same is asked about instead of run again. `update.ownFrom` names those heads. `ci-fix.undiagnosed` is the
+ * newest CI fix end at the head or those heads when it is undiagnosedEnd, `answered` when it is outside the window (an answer or
+ * command reset the tries after it). These are its rows: an item's own updates, and its done CI fixes and updates at its own
+ * chain's heads, oldest first.
+ */
+async function carryRows(db: Db, items: readonly { item: ItemKey; head: string }[]): Promise<{ own: unknown[]; carry: unknown[] }> {
+  const q = queryDb(db);
+  const own: unknown[] = [], carry: unknown[] = [];
+  const ownBy = new Map<string, OwnRow[]>();
+  for (const part of kx.chunks(items.map((i): [string, number] => [i.item.repo, i.item.number]))) {
+    for (const r of await q.all(ownChainQuery(db, part), { label: "task.carryOwnChains.own" })) { own.push(r); pushRow(ownBy, `${r.repo}#${Number(r.number)}`, r as OwnRow); }
+  }
+  const heads = items.flatMap((i) => [i.head, ...ownChainOf(ownBy.get(keyOf(i.item)) ?? [], i.head)].map((h): [string, number, string] => [i.item.repo, i.item.number, h]));
+  for (const part of kx.chunks(heads)) {
+    const rows = await q.all(q.k.selectFrom("tasks as t")
+      .select(["t.repo", "t.number", "t.id", "t.kind", "t.scope", "t.pushes", "t.outcome", "t.result", "t.trigger", "t.head_at_start", "t.created_at", "t.ended_at"])
+      .where((eb) => kx.tupleIn(db, [eb.ref("t.repo"), eb.ref("t.number"), eb.ref("t.head_at_start")], part, ["text", "bigint", "text"]))
+      .where("t.state", "=", "done").where("t.kind", "in", ["ci-fix", "update"]).orderBy("t.id"), { label: "task.carryOwnChains.tasks" });
+    for (const r of rows) carry.push(r);
+  }
+  // One item's tuples may fall into two chunks, whose rows then arrive in two runs: carryOwnChain wants them oldest first.
+  carry.sort((a, b) => Number((a as CarryRow).id) - Number((b as CarryRow).id));
+  return { own, carry };
 }
 
 /** The rows of triesQueries and the carry queries, as triesFromRows reads them. */
@@ -539,6 +593,46 @@ export function triesOfMany(rows: TriesRows, specs: readonly TriesSpec[], releas
     }
   }
   return out;
+}
+
+/**
+ * triesRowsMany's rows of `item` after a step moved tasks (`moved`, each as the table holds it now) and inserted others
+ * (`inserted`), read again at the same `head` with a tries window `since` no wider than the one they were read with: the rows of
+ * `rows` of the item, changed in memory. Null when they cannot follow in memory: a window that widened, a task that came into
+ * scope with runs not read, or a move that changed AutoCraft's own chain from the head (whose tasks were not read). Pure.
+ */
+export function triesRowsAfter(rows: TriesRows, item: ItemKey, o: { head: string | null; since: string | null; readSince: string | null; moved: readonly Task[]; inserted: readonly Task[] }): TriesRows | null {
+  const { head, since } = o;
+  if (o.readSince !== null && (since === null || since < o.readSince)) return null;
+  const mine = (r: unknown): boolean => { const x = r as { repo: string; number: number | string }; return x.repo === item.repo && Number(x.number) === item.number; };
+  const taskRow = (t: Task) => ({
+    repo: t.item.repo, number: t.item.number, id: t.id, kind: t.kind, scope: t.scope, pushes: t.pushes ? 1 : 0, state: t.state, outcome: t.outcome,
+    result: t.result === null ? null : json(t.result), trigger: json(t.trigger), tries: t.tries, head_at_start: t.headAtStart, created_at: t.createdAt, ended_at: t.endedAt,
+  });
+  const live = (state: string): boolean => state === "queued" || state === "running";
+  const byId = new Map<number, unknown>(rows.tasks.filter(mine).map((r) => [Number((r as TriesTaskRow).id), r]));
+  for (const t of o.moved) {
+    if (byId.has(t.id)) byId.set(t.id, taskRow(t));
+    else if (live(t.state)) return null;
+  }
+  for (const t of o.inserted) byId.set(t.id, taskRow(t));
+  const runs = rows.runs.filter(mine) as TriesRunRow[];
+  const endedSince = new Set(runs.filter((r) => since !== null && r.ended_at !== null && r.ended_at >= since).map((r) => Number(r.task_id)));
+  const inScope = (t: TriesTaskRow): boolean => live(t.state)
+    || ((head === null || t.head_at_start === head) && (since === null || t.created_at >= since || endedSince.has(Number(t.id))));
+  const tasks = [...byId.values()].filter((r) => inScope(r as TriesTaskRow)).sort((a, b) => Number((a as TriesTaskRow).id) - Number((b as TriesTaskRow).id));
+  const kept = new Set(tasks.map((r) => Number((r as TriesTaskRow).id)));
+  const out: TriesRows = { tasks, runs: runs.filter((r) => kept.has(Number(r.task_id))) };
+  if (!rows.own || !rows.carry) return out;
+  const own = (rows.own.filter(mine) as OwnRow[]).slice();
+  const carry = new Map<number, unknown>((rows.carry.filter(mine) as CarryRow[]).map((r) => [Number(r.id), r]));
+  for (const t of o.moved) {
+    if (t.state === "done" && (t.kind === "update" || t.kind === "conflict") && t.requestedBy === null && t.pushedHead !== null) own.push({ repo: item.repo, number: item.number, head_at_start: t.headAtStart, pushed_head: t.pushedHead } as OwnRow);
+    if (t.state === "done" && (t.kind === "ci-fix" || t.kind === "update")) { const { state: _s, tries: _t, ...r } = taskRow(t); carry.set(t.id, r); }
+    else carry.delete(t.id);
+  }
+  if (head !== null && JSON.stringify(ownChainOf(own, head)) !== JSON.stringify(ownChainOf(rows.own.filter(mine) as OwnRow[], head))) return null;
+  return { ...out, own, carry: [...carry.values()].sort((a, b) => Number((a as CarryRow).id) - Number((b as CarryRow).id)) };
 }
 
 /** triesAt's counts of one item from its tasks and runs in scope (oldest first), before carryOwnChain. */
@@ -728,35 +822,6 @@ function triesOfRows(taskRows: readonly TriesTaskRow[], runRows: readonly TriesR
   return out;
 }
 
-/**
- * What triesAt carries to `head` from the heads AutoCraft's own updates came from (an update or conflict task nobody requested
- * that pushed the head, followed back up to OWN_CHAIN_MAX times): their CI fixes' not-the-PR's ends (tagged with their head)
- * and the default-branch heads of their not-ours updates, in the window of `since` as the head's own are, so a further CI fix
- * that finds the same is asked about instead of run again. `update.ownFrom` names those heads. `ci-fix.undiagnosed` is the
- * newest CI fix end at the head or those heads when it is undiagnosedEnd, `answered` when it is outside the window (an answer or
- * command reset the tries after it).
- */
-async function carryOwnChains(db: Db, items: readonly { item: ItemKey; head: string; since: string | null; out: Partial<Record<TriesKey, Tries>> }[]): Promise<void> {
-  if (!items.length) return;
-  const q = queryDb(db);
-  const ownBy = new Map<string, OwnRow[]>(), rowsBy = new Map<string, CarryRow[]>();
-  for (const part of kx.chunks(items.map((i): [string, number] => [i.item.repo, i.item.number]))) {
-    const own = await q.all(ownChainQuery(db, part), { label: "task.carryOwnChains.own" });
-    for (const r of own) pushRow(ownBy, `${r.repo}#${Number(r.number)}`, r as OwnRow);
-  }
-  const chains = items.map((i) => ownChainOf(ownBy.get(keyOf(i.item)) ?? [], i.head));
-  const heads = items.flatMap((i, n) => [i.head, ...chains[n]].map((h): [string, number, string] => [i.item.repo, i.item.number, h]));
-  for (const part of kx.chunks(heads)) {
-    const rows = await q.all(q.k.selectFrom("tasks as t")
-      .select(["t.repo", "t.number", "t.id", "t.kind", "t.scope", "t.pushes", "t.outcome", "t.result", "t.trigger", "t.head_at_start", "t.created_at", "t.ended_at"])
-      .where((eb) => kx.tupleIn(db, [eb.ref("t.repo"), eb.ref("t.number"), eb.ref("t.head_at_start")], part, ["text", "bigint", "text"]))
-      .where("t.state", "=", "done").where("t.kind", "in", ["ci-fix", "update"]).orderBy("t.id"), { label: "task.carryOwnChains.tasks" });
-    for (const r of rows) pushRow(rowsBy, `${r.repo}#${Number(r.number)}`, r as unknown as CarryRow);
-  }
-  // One item's tuples may fall into two chunks, whose rows then arrive in two runs: carryOwnChain wants them oldest first.
-  items.forEach((i, n) => carryOwnChain((rowsBy.get(keyOf(i.item)) ?? []).sort((a, b) => Number(a.id) - Number(b.id)), i.head, i.since, chains[n], i.out));
-}
-
 /** The heads AutoCraft's own updates of an item (`own`: its done update and conflict tasks nobody requested that pushed) came from, back from `head`, newest first. */
 function ownChainOf(own: readonly OwnRow[], head: string): string[] {
   const from = new Map<string, string>();
@@ -909,12 +974,12 @@ const runOf = (r: RunDbRow): TaskRun => ({
   ...(r.no_log_checks !== null && { noLogChecks: parse<string[] | null>(r.no_log_checks, null) }),
 });
 
-export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun> {
+export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, restricted: 0 | 1 = 0): Promise<TaskRun> {
   const q = queryDb(db);
   return db.write(async () => {
     const r = await q.get(q.k.insertInto("task_runs").values({
       task_id: run.taskId, try: run.try, runner_login: run.runner?.login ?? null, runner_helper: run.runner?.helper ?? null, call_id: run.callId,
-      workspace_id: run.workspaceId, claimed_at: run.claimedAt,
+      workspace_id: run.workspaceId, claimed_at: run.claimedAt, restricted,
     }).returning(RUN_COLS));
     return runOf(r as RunDbRow);
   });
@@ -924,19 +989,41 @@ export async function insertRun(db: Db, run: Omit<TaskRun, "id" | "endedAt" | "e
  * Moves a queued task to running and inserts its run: null when the task was not queued (moveTask's guard), else the run. On
  * Postgres one statement (the update as a CTE the insert reads), on SQLite the two statements in turn.
  */
-export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">): Promise<TaskRun | null> {
-  if (db.dialect !== "postgres") return (await moveTask(db, taskId, ["queued"], { state: "running", at: run.claimedAt })) ? await insertRun(db, run) : null;
+export async function claimRun(db: Db, taskId: number, run: Omit<TaskRun, "id" | "endedAt" | "end" | "gate" | "turns" | "cost" | "transcript">, o: { id?: number | null; restricted?: boolean } = {}): Promise<TaskRun | null> {
+  const restricted = o.restricted === true ? 1 : 0;
+  if (db.dialect !== "postgres") return (await moveTask(db, taskId, ["queued"], { state: "running", at: run.claimedAt })) ? await insertRun(db, run, restricted) : null;
   const q = queryDb(db);
   return db.write(async () => {
     const k = q.k as any;
-    const r = await q.get(k.with("m", () => k.updateTable("main.tasks").set({ state: "running", ended_at: null }).where("id", "=", taskId).where("state", "in", ["queued"]).returning("id"))
-      .insertInto("main.task_runs").columns(["task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at"])
+    const id = o.id ?? null;
+    const moved = k.with("m", () => k.updateTable("main.tasks").set({ state: "running", ended_at: null }).where("id", "=", taskId).where("state", "in", ["queued"]).returning("id"));
+    const insert = (b: any) => b.insertInto("main.task_runs").columns([...(id === null ? [] : ["id"]), "task_id", "try", "runner_login", "runner_helper", "call_id", "workspace_id", "claimed_at", "restricted"])
       .expression((eb: any) => eb.selectFrom("m").select([
+        ...(id === null ? [] : [eb.cast(eb.val(id), "bigint").as("id")]),
         "m.id", eb.cast(eb.val(run.try), "bigint").as("try"), eb.cast(eb.val(run.runner?.login ?? null), "text").as("runner_login"), eb.cast(eb.val(run.runner?.helper ?? null), "text").as("runner_helper"),
         eb.cast(eb.val(run.callId), "text").as("call_id"), eb.cast(eb.val(run.workspaceId), "text").as("workspace_id"), eb.cast(eb.val(run.claimedAt), "text").as("claimed_at"),
-      ])).returning(RUN_COLS));
+        eb.cast(eb.val(restricted), "bigint").as("restricted"),
+      ]));
+    // With its id taken beforehand (nextRunId), deferred in a pipelined write (predicted: the task was still queued), so the
+    // statements the claim issues next go in the same message. Data-modifying CTEs must be at the top level.
+    if (id !== null && q.defers()) {
+      await q.defer(moved.with("w", (b: any) => insert(b).returning("id")).selectNoFrom([kx.deferredCheck("w", 1, `claim of task ${taskId}`)]));
+      return { ...run, id, endedAt: null, end: null, gate: [], turns: 0, cost: 0, transcript: null };
+    }
+    const r = await q.get(insert(moved).returning(RUN_COLS));
     return r ? runOf(r as RunDbRow) : null;
   });
+}
+
+/**
+ * Postgres, in a pipelined write (Db.defers): an id for the run a claim inserts (claimRun `id`), taken from the table's identity
+ * sequence. A read that goes in the message of the statements issued beside it. Null elsewhere: the insert takes its own.
+ */
+export async function nextRunId(db: Db): Promise<number | null> {
+  if (db.dialect !== "postgres" || !db.defers()) return null;
+  const q = queryDb(db);
+  const r = await q.get(q.k.selectNoFrom(kx.nextSerial("task_runs", "id").as("id")));
+  return r ? Number(r.id) : null;
 }
 
 /**
@@ -1112,9 +1199,14 @@ export async function itemRunCost(db: Db, item: ItemKey): Promise<{ cost: number
 }
 
 export async function runsOf(db: Db, taskId: number): Promise<TaskRun[]> {
-  const q = queryDb(db);
-  return (await q.all(q.k.selectFrom("task_runs").select(RUN_COLS).where("task_id", "=", taskId).orderBy("id"))).map((r) => runOf(r as RunDbRow));
+  return (await queryDb(db).all(runsQuery(db, taskId))).map((r) => runOf(r as RunDbRow));
 }
+
+/** The query of runsOf, for a statement that reads it beside its own. */
+const runsQuery = (db: Db, taskId: number) => queryDb(db).k.selectFrom("task_runs").select(RUN_COLS).where("task_id", "=", taskId).orderBy("id");
+
+/** The passes and steer records of a task run, as a wake reads them for its earlier runs (RunRowsRead.records). */
+export type RunRecords = { pass: PassRecord | null; steer: ReviewSteer | null };
 
 /**
  * The change topics whose counters a task run's kept rows (src/task/run-rows.ts) are read at: its task and its steer record (task_runs
@@ -1128,7 +1220,15 @@ export type RunRowPart = keyof typeof RUN_ROW_TOPICS;
  * passes record, the calls `callIds` with the session each continues and the prompt it was queued with, the calls bound to the
  * workspace, the environments, the repo and the item (its `ref` row).
  */
-export type RunRowsWake = { item: ItemKey; callIds: readonly number[] };
+export type RunRowsWake = {
+  item: ItemKey; callIds: readonly number[];
+  /** The run's try: the wake also reads the earlier tries' ends (earlierTries), the task's runs and the ended tasks of the item's live sessions. */
+  try?: number;
+  /** With `try`, the passes and steer records of the task's earlier runs that ended on infrastructure (what a fresh try carries). */
+  records?: boolean;
+  /** The calls the run's passes record names, with the session each continues and the prompt it was queued with (an open one's). */
+  passCalls?: boolean;
+};
 
 /** The rows readRunRows read; a kept part it skipped is undefined, and so is a part it was not asked for. */
 export type RunRowsRead = {
@@ -1140,8 +1240,18 @@ export type RunRowsRead = {
   /** The run's passes record (null: none, or the run is gone). */
   pass?: PassRecord | null;
   sessions?: ItemSession[];
+  /** The task's runs, oldest first, the run itself included. */
+  runs?: TaskRun[];
+  /** The ends of the task's tries before the run's (earlierTries). */
+  tries?: EarlierTry[];
+  /** The ended tasks other than this one of each of the item's live sessions (earlierTasks), by session id. */
+  earlier?: Map<number, EarlierTask[]>;
+  /** RunRecords of the task's earlier runs that ended on infrastructure, by run id. */
+  records?: Map<number, RunRecords>;
   calls?: Map<number, CallSummary>;
   origins?: Map<number, CallOrigin>;
+  /** With `passCalls`, the ids of the calls the passes record names that `calls` holds (the others are gone). */
+  passCalls?: number[];
   bound?: BoundCall[];
   envs?: EnvRecord[];
   repo?: RepoRow | null;
@@ -1150,12 +1260,14 @@ export type RunRowsRead = {
 
 /**
  * A task run's rows in one statement: the counters of RUN_ROW_TOPICS, the task, workspace `workspaceId` when given and run
- * `runId`'s steer record when given (its passes record too with `wake`); with `wake`, also the parts RunRowsWake names. A kept part (one of RUN_ROW_TOPICS) whose topic's
- * counter equals the one in `kept` is not read (undefined): no write to its table committed since the caller read it. The
- * sessions and calls have no counter of their own and are read whenever asked for. Inside a write transaction every part is read,
- * as Postgres moves the counters only at commit.
+ * `runId`'s steer record when given (its passes record too with `wake`); with `wake`, also the parts RunRowsWake names; with
+ * `slow`, that item's and repo's rows and the environments; with `envs`, the environments; with `earlierOf`, the ended tasks of
+ * that session (earlierTasks). A kept part (one of RUN_ROW_TOPICS)
+ * whose topic's counter equals the one in `kept` is not read (undefined): no write to its table committed since the caller read
+ * it. The sessions, calls and runs have no counter of their own and are read whenever asked for. Inside a write transaction every
+ * part is read, as Postgres moves the counters only at commit.
  */
-export async function readRunRows(db: Db, o: { taskId: number; workspaceId: number | null; runId?: number; wake?: RunRowsWake; kept: Partial<Record<RunRowPart, number>> }): Promise<RunRowsRead> {
+export async function readRunRows(db: Db, o: { taskId: number; workspaceId: number | null; runId?: number; wake?: RunRowsWake; slow?: ItemKey; envs?: boolean; earlierOf?: number; kept: Partial<Record<RunRowPart, number>> }): Promise<RunRowsRead> {
   const k = queryDb(db).k;
   const fresh = db.inTransaction("write");
   const part = (query: SelectQueryBuilder<any, any, any>, name: RunRowPart): kx.ColumnRead => {
@@ -1171,6 +1283,7 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
   if (o.workspaceId !== null) cols.workspace = part(workspacesByIdQuery(db, [o.workspaceId]), "workspace");
   if (o.runId !== undefined) cols.steer = part(runRecordQuery(db, o.runId, "steer_record"), "steer");
   const w = o.wake;
+  const slow = w?.item ?? o.slow;
   if (w) {
     const ids = [...new Set(w.callIds)];
     if (o.runId !== undefined) cols.pass = runRecordQuery(db, o.runId, "pass_record");
@@ -1179,10 +1292,27 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
       cols.calls = callsQuery(db, ids);
       cols.origins = callOriginsQuery(db, ids);
     }
+    if (w.passCalls && o.runId !== undefined) {
+      const named = passCallIds(db, o.runId);
+      cols.passCalls = callsQuery(db, named);
+      // Only an open call is taken back, the only reader of its origin.
+      cols.passOrigins = callOriginsQuery(db, named).where((eb) => eb.or([eb("state", "in", ["queued", "leased"]), eb.and([eb("state", "=", "done"), eb("consumed_at", "is", null)])]));
+    }
     if (o.workspaceId !== null) cols.bound = boundCallsQuery(db, o.workspaceId);
-    cols.envs = part(envsColumns(db).envs, "envs");
-    cols.repo = part(reposQuery(db, { names: [w.item.repo] }), "repo");
-    cols.item = part(itemsQuery(db, [w.item], "ref"), "item");
+    if (w.try !== undefined) {
+      cols.runs = runsQuery(db, o.taskId);
+      cols.tries = earlierTriesQuery(db, o.taskId, w.try);
+      cols.earlier = earlierTasksQuery(db, { item: w.item }, o.taskId);
+      if (w.records && o.runId !== undefined) {
+        cols.records = k.selectFrom("task_runs").select(["id", "pass_record", "steer_record"]).where("task_id", "=", o.taskId).where("id", "<", o.runId).where("end_kind", "=", "infra");
+      }
+    }
+  }
+  if (o.earlierOf !== undefined && !w) cols.earlier = earlierTasksQuery(db, { sessionId: o.earlierOf }, o.taskId);
+  if (slow || o.envs) cols.envs = part(envsColumns(db).envs, "envs");
+  if (slow) {
+    cols.repo = part(reposQuery(db, { names: [slow.repo] }), "repo");
+    cols.item = part(itemsQuery(db, [slow], "ref"), "item");
   }
   const r = await kx.readColumns(db, cols, "task.readRunRows");
   const seq = (t: string): number => Number((r.seqs ?? []).find((x) => x.topic === t)?.seq ?? 0);
@@ -1193,12 +1323,24 @@ export async function readRunRows(db: Db, o: { taskId: number; workspaceId: numb
   if (w) {
     if (o.runId !== undefined) out.pass = runRecordOf<PassRecord>(r.pass?.[0], "pass_record");
     out.sessions = sessionRowsOf(r.sessions ?? []);
-    out.calls = callsOf(r.calls ?? []);
-    out.origins = new Map((r.origins ?? []).map((x) => [Number(x.id), callOriginOf(x as Parameters<typeof callOriginOf>[0])]));
+    out.calls = callsOf([...(r.calls ?? []), ...(r.passCalls ?? [])]);
+    out.origins = new Map([...(r.origins ?? []), ...(r.passOrigins ?? [])].map((x) => [Number(x.id), callOriginOf(x as Parameters<typeof callOriginOf>[0])]));
+    if (cols.passCalls) out.passCalls = [...new Set((r.passCalls ?? []).map((x) => Number(x.id)))];
     if (o.workspaceId !== null) out.bound = boundCallsOf(r.bound ?? []);
-    if (r.envs !== null) out.envs = envsOf(r.envs ?? [], [], []);
-    if (r.repo !== null) out.repo = reposOf(r.repo ?? []).get(w.item.repo) ?? null;
-    if (r.item !== null) out.item = itemsFrom<"ref">(r.item ?? []).get(refKey(w.item.repo, w.item.number)) ?? null;
+    if (w.try !== undefined) {
+      out.runs = (r.runs ?? []).map((x) => runOf(x as unknown as RunDbRow));
+      out.tries = earlierTriesOf(r.tries ?? []);
+      out.earlier = earlierTasksOf(r.earlier ?? []);
+      if (cols.records) {
+        out.records = new Map((r.records ?? []).map((x) => [Number(x.id), { pass: runRecordOf<PassRecord>(x, "pass_record"), steer: runRecordOf<ReviewSteer>(x, "steer_record") }]));
+      }
+    }
+  }
+  if (o.earlierOf !== undefined && !w) out.earlier = earlierTasksOf(r.earlier ?? []);
+  if (cols.envs && r.envs !== null) out.envs = envsOf(r.envs ?? [], [], []);
+  if (slow) {
+    if (r.repo !== null) out.repo = reposOf(r.repo ?? []).get(slow.repo) ?? null;
+    if (r.item !== null) out.item = itemsFrom<"ref">(r.item ?? []).get(refKey(slow.repo, slow.number)) ?? null;
   }
   return out;
 }
@@ -1285,6 +1427,15 @@ export async function loadSlotUse(db: Db, env: string, states: readonly Workspac
 }
 
 /**
+ * The enabled environments (loadEnvs) and the slot use of the workspaces in `states` of every environment, which slotUseOf narrows to
+ * one (slotUseColumns' rows), in one statement: what the session environment's pool reads (src/item/facts.ts loadPool).
+ */
+export async function loadEnvsAndSlotUse(db: Db, states: readonly WorkspaceStateName[], nowMs: number): Promise<{ envs: EnvRecord[]; use: Parameters<typeof slotUseOf>[0] }> {
+  const r = await kx.readColumns(db, { ...envsColumns(db, { enabled: true }), ...slotUseColumns(db, states) }, "task.loadEnvsAndSlotUse");
+  return { envs: envsOf(r.envs ?? [], r.running ?? [], r.logSteps ?? [], nowMs), use: r };
+}
+
+/**
  * The queries of loadSlotUse as columns (`kx.readColumns`), for a statement that reads them beside its own; without `env`, the
  * workspaces of every environment, which slotUseOf narrows to one.
  */
@@ -1326,6 +1477,12 @@ export async function liveRunLanes(db: Db, nowMs: number): Promise<RunLane[]> {
 
 /** A live run as liveRunLanes gives it. */
 export type RunLane = { taskId: number; login: string; kind: TaskKind; pushes: boolean; requestedBy: { login: string } | null; calling: boolean; elsewhere: string[]; ownQueued: number };
+
+/** The calls run `runId`'s passes record names, as a condition on remote_calls.id (the record holds call ids as text). */
+function passCallIds(db: Db, runId: number) {
+  const pass = kx.jsonObjectValues(db, "pr.pass_record", "$.calls", "call", "pc");
+  return (eb: kx.AnyEb) => eb("id", "in", kx.schemaEb(eb).selectFrom("task_runs as pr").crossJoin(pass.from).select(kx.digitsInt(db, pass.value, 15).as("v")).where("pr.id", "=", runId));
+}
 
 /**
  * The queries of liveRunLanes in one statement's columns (`kx.readColumns`): `lanes` the runs, `queued` the queued calls among
@@ -1414,10 +1571,32 @@ export type TaskJobRows = {
 
 /** Task `taskId` with its open and lost-end runs, and the settings under `keys`, in one statement. */
 export async function taskJobRows(db: Db, taskId: number, keys: readonly string[]): Promise<TaskJobRows> {
-  const r = await kx.readColumns(db, {
+  return taskJobRowsOf(await kx.readColumns(db, taskJobColumns(db, taskId, keys), "task.jobRows"));
+}
+
+/** The queries of taskJobRows as columns (`kx.readColumns`), for a statement that reads them beside its own. */
+export function taskJobColumns(db: Db, taskId: number, keys: readonly string[]) {
+  return {
     task: queryDb(db).k.selectFrom("tasks").select(TASK_COLS).where("id", "=", taskId),
     live: liveRunsQuery(db, { taskId }), ended: endedRunsQuery(db, { taskId }), settings: settingsQuery(db, keys),
-  }, "task.jobRows");
+  };
+}
+
+/** Columns a statement reads beside its own (`kx.readColumns`, a facts load's `carry`). */
+export type CarriedColumns = Readonly<Record<string, kx.ColumnRead>>;
+
+/**
+ * TaskJobRows from taskJobColumns read as columns of another statement (`carried`: its rows by column name); null when that
+ * statement did not carry them.
+ */
+export function taskJobRowsOfCarried(carried: Readonly<Record<string, unknown>> | undefined): TaskJobRows | null {
+  if (!carried?.task || !carried.settings) return null;
+  const col = (name: string): Record<string, unknown>[] => [...(kx.columnRows(carried[name]) ?? [])];
+  return taskJobRowsOf({ task: col("task"), live: col("live"), ended: col("ended"), settings: col("settings") });
+}
+
+/** TaskJobRows from taskJobColumns' rows. Pure. */
+export function taskJobRowsOf(r: Readonly<Partial<Record<keyof ReturnType<typeof taskJobColumns>, readonly Record<string, unknown>[] | null>>>): TaskJobRows {
   const task = r.task?.[0];
   return {
     task: task ? taskOf(task as unknown as TaskDbRow) : null,

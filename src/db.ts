@@ -218,6 +218,8 @@ const BASE_COLUMNS: [table: string, column: string, type: string][] = [
   ["merge_repo_state", "outside_sha", "TEXT"],
   ["merge_repo_state", "outside_at", "TEXT"],
   ["merge_repo_state", "outside_first", "TEXT"],
+  // The train's per-PR marks across passes, which may run in any merge job (src/data/merge/train.ts TrainMarks): JSON.
+  ["merge_repo_state", "train_marks", "TEXT"],
   ["fixups", "source", "TEXT"],
   // A model patch waiting for its lint task: the patch, the task, the lint round and the lint state (pending, requeued).
   ["fixups", "patch", "TEXT"],
@@ -513,7 +515,7 @@ const BASE_INDEXES = [
   // A repo's questions of one kind, open or answered since a time: the car repin reads both (src/data/item openQuestionsIn,
   // answeredQuestionsSince).
   "CREATE INDEX IF NOT EXISTS main.questions_kind ON questions(repo, kind, state, answered_at)",
-  // The PRs that hold a commit a dependency pin names (src/data/deps prsWithCommit).
+  // The PRs that hold a commit a dependency pin names (src/data/deps prsWithCommits).
   "CREATE INDEX IF NOT EXISTS main.pr_commits_oid ON pr_commits(repo, oid)",
   // The refused runs newest first (the Agents page's Refused filter), and the later leases of a refused run's call.
   "CREATE INDEX IF NOT EXISTS main.agent_runs_refused ON agent_runs(id) WHERE refusal IS NOT NULL",
@@ -779,15 +781,26 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // An inbox event's identity (src/data/item/inbox-key.ts): one row per event, so a retry or a resend updates its row. NULL only on a
   // row an older release stored, which the migration keys (src/db/inbox-keys.ts).
   ["item_event_inbox", "event_key", "TEXT"],
+  // A re-check event the inbox drain applies in parts (src/item/events.ts drainInbox): the id (`repo#number`) of the last item it
+  // tried, after which the next part goes on. NULL: none tried yet.
+  ["item_event_inbox", "resume_after", "TEXT"],
   // Restricted Task Runners (src/remote/restricted.ts): a runner credential a Discord member connected from an allowed channel, with
   // no agent, answering or command scope, that leases only the reviews its owner started from a review channel. `discord_user` is the
   // keyed hash of the Discord user who connected it.
   ["mcp_tokens", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   ["mcp_tokens", "discord_user", "TEXT"],
+  // The Discord server a restricted Task Runner was connected on and the roles its member held there then (" id id "): the runner
+  // ends when the server stops allowing them (src/remote/restricted.ts removeUnqualified).
+  ["mcp_tokens", "discord_guild", "TEXT"],
+  ["mcp_tokens", "discord_roles", "TEXT"],
+  // A restricted Task Runner's Discord user id, sealed with the Discord key: the periodic member check reads the member's roles with it.
+  ["mcp_tokens", "discord_user_sealed", "TEXT"],
   // A channel where `/autocraft runner connect` and `setup` are allowed (a thread counts under its parent's).
   ["discord_channels", "runner", "INTEGER NOT NULL DEFAULT 0"],
   // A review that ran (or runs) on its starter's restricted Task Runner: its result is not used for any decision.
   ["tasks", "restricted", "INTEGER NOT NULL DEFAULT 0"],
+  // A try that ran on its starter's restricted Task Runner: its error is that runner's own text, which the self-eval does not read.
+  ["task_runs", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   // A call of a restricted review's run: only then may a restricted Task Runner lease it.
   ["remote_calls", "restricted", "INTEGER NOT NULL DEFAULT 0"],
   // 0 for a review-channel review that went to the poster's own restricted Task Runner: not counted against the daily limit.
@@ -835,6 +848,8 @@ const STATE_INDEXES = [
   "CREATE INDEX IF NOT EXISTS main.tasks_done_ended ON tasks(ended_at) WHERE state = 'done'",
   // One inbox row per event (src/data/item/inbox.ts addInbox inserts or finds it by its key).
   "CREATE UNIQUE INDEX IF NOT EXISTS main.item_event_inbox_key ON item_event_inbox(event_key)",
+  // One restricted Task Runner per login (src/data/access/tokens.ts approveRunnerLoginRestricted inserts on conflict do nothing).
+  "CREATE UNIQUE INDEX IF NOT EXISTS main.mcp_tokens_restricted_runner ON mcp_tokens(login) WHERE restricted = 1 AND kind = 'runner'",
 ];
 
 // Columns added to existing tables after their first release. CREATE TABLE IF NOT EXISTS leaves an older table as it was, so these are added here.

@@ -5,6 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 import { noteUnits } from "../../db/path-meter.ts";
+import { freshConfig, SETTINGS } from "../control/index.ts";
 import {
   INFRA_RECHECK_MS, UPSTREAM_POLL_MS, type AfterReview, type By, type Carry, type CarriedFrom, type Cause, type HeadLeft, type EventKind, type EventLine, type FailingTest, type Ignored, type ItemKey, type ItemKind, type ItemRow, type MergeQueued,
   type MergeRefused, type MergeStarted, type Parked, type Part, type UpdateFirst, type DroppedWork, type Question, type QuestionKind, type QuestionOption, type RecheckKey,
@@ -21,7 +22,7 @@ export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows,
 /** A query another statement reads as one of its columns (kx.readColumns, readFactsContext `carry`). */
 export type { ColumnRead } from "../../db/kx.ts";
 export { emptyRound, loadFactsRound, roundAsks, type RoundAsks, type RoundRows } from "./facts-round.ts";
-export { addInbox, claimDueInbox, findInbox, inboxDue, inboxTries, releaseFailedInbox, removeInbox, removeInboxEvent, removeInboxMany, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
+export { addInbox, claimDueInbox, findInbox, inboxDue, inboxTries, releaseFailedInbox, releaseInbox, removeInbox, removeInboxEvent, removeInboxMany, resumeInbox, retryInbox, stuckInbox, type InboxRow, type StuckInbox } from "./inbox.ts";
 export { addNotes, forgetReplyAuthor, loadMessage, markNotesRead, noteAudience, noteParticipants, unreadNotes, unrepliedMessages, withWriteAccess, type NoteRow } from "./notes.ts";
 
 const parse = <T>(text: string | null | undefined, fallback: T): T => {
@@ -265,6 +266,79 @@ export async function lockItemRowApplied(db: Db, item: ItemKey, eventKeys: reado
   };
 }
 
+/**
+ * lockItemRowApplied with `live` for a set of items in one statement (the reducer's round, src/item/batch.ts): each item's row,
+ * locked on Postgres in (repo, number) order inside a write, the keys of its own `keys` applied to it, its live tasks and open
+ * question. Items without a row are absent. Keyed by `<repo>#<number>`.
+ */
+export async function lockItemRowsApplied(db: Db, items: readonly { item: ItemKey; keys: readonly string[] }[]): Promise<Map<string, LockedRow>> {
+  const out = new Map<string, LockedRow>();
+  if (!items.length) return out;
+  const q = queryDb(db);
+  const keys = [...new Set(items.flatMap((x) => x.keys))];
+  const wanted = new Map(items.map((x) => [`${x.item.repo}#${x.item.number}`, new Set(x.keys)]));
+  for (const part of kx.chunks(items.map((x): [string, number] => [x.item.repo, x.item.number]))) {
+    const sel = q.k.selectFrom("item_state as st").select(STATE_COLS.map((c) => `st.${c}` as const))
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("item_events as e").select("e.event_key")
+        .whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number").where(kx.inList(db, "e.event_key", keys)).orderBy("e.event_key")).as("applied"))
+      .select((eb) => kx.jsonRows(db, eb.selectFrom("tasks as t").select(["t.id", "t.state"]).whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number")
+        .where("t.state", "in", ["queued", "running"]).orderBy("t.id")).as("live"))
+      .select((eb) => eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
+        .where("qn.state", "=", "open").orderBy("qn.id").limit(1).as("question"))
+      .where(kx.tupleIn(db, ["st.repo", "st.number"], part, ["text", "bigint"])).orderBy("st.repo").orderBy("st.number");
+    // On Postgres the rows are locked by a statement of their own first: a READ COMMITTED statement that waits for a row lock
+    // reads the locked row as it is after the wait, but its subqueries (the tasks, the question, the events) as they were when it
+    // started. The read after the locks starts later and sees what the lock's holder committed.
+    if (db.dialect === "postgres" && db.inTransaction("write")) {
+      await q.all(q.k.selectFrom("item_state as st").select(["st.repo", "st.number"]).where(kx.tupleIn(db, ["st.repo", "st.number"], part, ["text", "bigint"]))
+        .orderBy("st.repo").orderBy("st.number").forUpdate("st"));
+    }
+    const rows = (await q.all(sel)) as (StateDbRow & { applied: string | null; live: string | null; question: number | string | null })[];
+    for (const r of rows) {
+      const row = itemRowOf(r);
+      const id = `${row.item.repo}#${row.item.number}`;
+      const own = wanted.get(id) ?? new Set<string>();
+      out.set(id, {
+        row, applied: new Set(kx.parseJsonRows<{ event_key: string }>(r.applied).map((x) => x.event_key).filter((k) => own.has(k))),
+        live: liveSignature(kx.parseJsonRows<{ id: number | string; state: string }>(r.live)), question: r.question === null ? null : Number(r.question),
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * The guard of a round's write on Postgres (src/item/batch.ts), deferred in its pipelined transaction (defers() must hold): locks
+ * each item's row, in (repo, number) order, and checks that its version, live tasks (LockedRow.live) and open question are those
+ * the round's load read, and that none of its event keys was applied since. Any item that differs fails the statement, and with
+ * it the transaction, which Db.write then runs again without the pipeline (where the round reads the rows with
+ * lockItemRowsApplied instead).
+ */
+export async function guardItemRows(db: Db, rows: readonly { item: ItemKey; version: number; live: string; question: number | null; keys: readonly string[] }[]): Promise<void> {
+  if (!rows.length) return;
+  const q = queryDb(db);
+  if (!q.defers()) throw new Error("guardItemRows outside a pipelined write");
+  const k = q.k as any;
+  const v = kx.valuesTable(db, [...rows].sort((a, b) => a.item.repo.localeCompare(b.item.repo) || a.item.number - b.item.number)
+    .map((r) => ({ r: r.item.repo, n: r.item.number, ver: r.version, live: r.live, qid: r.question, keys: JSON.stringify(r.keys) })),
+    { r: "text", n: "bigint", ver: "bigint", live: "text", qid: "bigint", keys: "text" }, "v");
+  // Two statements, sent in turn in the write's message: the locks, then the check. A READ COMMITTED statement that waits for a
+  // row lock reads the locked row as it is after the wait, but its subqueries as they were when it started; the check starts
+  // after the locks were taken, so it sees the tasks, question and events their holder committed meanwhile.
+  await q.defer(k.selectFrom("item_state as st").innerJoin(v, (j: any) => j.onRef("v.r", "=", "st.repo").onRef("v.n", "=", "st.number"))
+    .select(["st.repo", "st.number"]).orderBy("st.repo").orderBy("st.number").forUpdate("st"));
+  const held = k.selectFrom("item_state as st").innerJoin(v, (j: any) => j.onRef("v.r", "=", "st.repo").onRef("v.n", "=", "st.number"))
+    .select(["st.repo", "st.number"]).whereRef("st.version", "=", "v.ver")
+    .where((eb: any) => eb(eb.fn.coalesce(eb.selectFrom("tasks as t").select(kx.groupConcat(db, kx.concat(kx.concat("t.id", kx.literal(":")), "t.state"), ",", "t.id").as("s"))
+      .whereRef("t.repo", "=", "st.repo").whereRef("t.number", "=", "st.number").where(kx.literalIn("t.state", ["queued", "running"])), eb.val("")), "=", eb.ref("v.live")))
+    .where((eb: any) => eb(eb.selectFrom("questions as qn").select("qn.id").whereRef("qn.repo", "=", "st.repo").whereRef("qn.number", "=", "st.number")
+      .where("qn.state", "=", "open").orderBy("qn.id").limit(1), "is not distinct from", eb.ref("v.qid")))
+    .where((eb: any) => eb.not(eb.exists(eb.selectFrom("item_events as e").select(eb.lit(1).as("one")).whereRef("e.repo", "=", "st.repo").whereRef("e.number", "=", "st.number")
+      .where("e.event_key", "in", eb.selectFrom(kx.jsonEach(db, "v.keys", "j")).select("j.value")))))
+    .orderBy("st.repo").orderBy("st.number");
+  await q.defer(k.with("g", () => held).selectNoFrom([kx.deferredCheck("g", rows.length, "round guard")]));
+}
+
 /** Live tasks as LockedRow.live gives them: `<id>:<state>` in id order. */
 export const liveSignature = (tasks: readonly { id: number | string; state: string }[]): string =>
   tasks.map((t) => ({ id: Number(t.id), state: t.state })).sort((a, b) => a.id - b.id).map((t) => `${t.id}:${t.state}`).join(",");
@@ -392,6 +466,35 @@ export async function itemsWaitingOn(db: Db, keys: RecheckKey[]): Promise<{ item
   return out;
 }
 
+/**
+ * Sets the `runner` wait (ref, start and detail) of many rows waiting on a runner in one statement per 500, each only while its
+ * version is still `version` (a compare-and-set that takes only the rows' locks), bumping it and `updated_at`. Returns the ids
+ * (`repo#number`) of the rows written: a row another write changed since it was read is left as it is.
+ */
+export async function writeRunnerWaits(db: Db, rows: readonly { item: ItemKey; version: number; ref: string; since: string; detail: unknown }[], at: string): Promise<Set<string>> {
+  const out = new Set<string>();
+  const q = queryDb(db);
+  for (const part of kx.chunks(rows, 500)) {
+    const v = kx.valuesTable(db, part.map((r) => ({ r: r.item.repo, n: r.item.number, was: r.version, ref: r.ref, since: r.since, detail: JSON.stringify(r.detail) })),
+      { r: "text", n: "bigint", was: "bigint", ref: "text", since: "text", detail: "text" }, "v");
+    const done = await retryRows(db, () => atomically(db, 1, () => q.all(q.k.updateTable("main.item_state").from(v)
+      .set((eb) => ({ wait_ref: eb.ref("v.ref"), wait_since: eb.ref("v.since"), wait_detail: eb.ref("v.detail"), updated_at: at, version: eb("version", "+", 1) }))
+      .whereRef("repo", "=", "v.r").whereRef("number", "=", "v.n").whereRef("version", "=", "v.was").where("state", "=", "waiting").where("wait_kind", "=", "runner")
+      .returning(["repo", "number"]))));
+    for (const r of done) out.add(keyOf({ repo: r.repo, number: Number(r.number) }));
+  }
+  return out;
+}
+
+/** The rows waiting on a Task Runner under any of `refs` (`login:<login>`, `repo:<repo>`), in one statement, by repo and number. */
+export async function runnerWaitRows(db: Db, refs: readonly string[]): Promise<ItemRow[]> {
+  if (!refs.length) return [];
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("item_state").select(STATE_COLS).where("state", "=", "waiting").where("wait_kind", "=", "runner")
+    .where(kx.inList(db, "wait_ref", [...new Set(refs)])).orderBy("repo").orderBy("number"));
+  return [...itemRowsFrom(rows).values()];
+}
+
 /** Items in any of the states, ordered by repo and number; `after` continues a page after that item. */
 export async function itemsInStates(db: Db, states: readonly State[], o?: { repo?: string; after?: ItemKey; limit?: number }): Promise<ItemKey[]> {
   if (!states.length) return [];
@@ -459,7 +562,7 @@ export async function rowsOffMirror(db: Db, limit = 500): Promise<{ item: ItemKe
 
 /**
  * The pull requests of `prs` a full review that read the code ended at, at their current head (the mirror's): the head it was
- * started at. By `repo#number`. 1 statement per chunk.
+ * started at. A review on its starter's restricted Task Runner decides nothing (src/remote/restricted.ts) and does not count. By `repo#number`. 1 statement per chunk.
  */
 export async function fullReviewedAtHeads(db: Db, prs: readonly ItemKey[]): Promise<Set<string>> {
   const out = new Set<string>();
@@ -467,7 +570,7 @@ export async function fullReviewedAtHeads(db: Db, prs: readonly ItemKey[]): Prom
   const q = queryDb(db);
   for (const part of kx.chunks(prs.map((p): [string, number] => [p.repo, p.number]))) {
     const rows = await q.all(q.k.selectFrom("main.tasks as t").innerJoin("main.items as i", (j) => j.onRef("i.repo", "=", "t.repo").onRef("i.number", "=", "t.number"))
-      .select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.scope", "=", "full").where("t.state", "=", "done")
+      .select(["t.repo", "t.number"]).distinct().where(kx.refIn(db, "t", part)).where("t.kind", "=", "review").where("t.scope", "=", "full").where("t.state", "=", "done").where("t.restricted", "=", 0)
       .where(() => kx.inList(db, "t.outcome", ["replied", "needs-decision", "nothing-to-do"]))
       .whereRef("t.head_at_start", "=", "i.head_oid"));
     for (const r of rows) out.add(keyOf({ repo: r.repo as string, number: Number(r.number) }));
@@ -595,57 +698,75 @@ export async function itemsOfLogin(db: Db, login: string, states: readonly State
  * (the takeover's time, CORE_TIMERS "Review takeover"; with the detail's `proof`, the end of the infra backoff after which a
  * stopped proof runs again), and `github` CI-read waits (and mirror waits stored before them) on a head's unread checks at their report bound (the detail's `until`,
  * CORE_TIMERS "CI report bound"). `after` is the previous call's `now`; without it only `until` waits due by `now` are returned.
+ * An infra wait with no end on a layer whose stored health check fails (core_health) takes no hourly mark: the layer's next
+ * passing check re-checks it (`health-changed`). One statement reads every row it may return.
  */
 export async function waitsDue(db: Db, now: string, o?: { after?: string; limit?: number }): Promise<ItemKey[]> {
   const q = queryDb(db);
   const after = o?.after;
-  let timed = q.k.selectFrom("item_state").select(["repo", "number", "wait_until"]).where("state", "=", "waiting").where("wait_until", "is not", null).where("wait_until", "<=", now);
-  if (after !== undefined) timed = timed.where("wait_until", ">", after);
-  const rows = await q.all(timed.orderBy("wait_until").orderBy("repo").orderBy("number"));
+  const timedDue = (eb: kx.Eb) => eb.and([eb("wait_until", "is not", null), eb("wait_until", "<=", now), ...(after !== undefined ? [eb("wait_until", ">", after)] : [])]);
+  const [rows, failing] = await Promise.all([
+    q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_kind", "wait_since", "wait_until", "wait_detail"]).where("state", "=", "waiting")
+      .where((eb) => (after !== undefined ? eb.or([timedDue(eb), eb("wait_kind", "in", ["infra", "github", "ci"])]) : timedDue(eb)))
+      .orderBy("wait_until").orderBy("repo").orderBy("number")),
+    after !== undefined ? failingLayers(db) : Promise.resolve(new Set<string>()),
+  ]);
+  const nowMs = Date.parse(now);
+  const timed = rows.filter((r) => r.wait_until !== null && r.wait_until <= now && (after === undefined || r.wait_until > after));
   // In the item step's `core-item` round (src/db/path-meter.ts): how long each wait has been due.
-  noteUnits(0, { ages: rows.map((r) => Date.parse(now) - Date.parse(r.wait_until as string)).filter(Number.isFinite) });
-  const out: ItemKey[] = rows.map((r) => ({ repo: r.repo, number: Number(r.number) }));
+  noteUnits(0, { ages: timed.map((r) => nowMs - Date.parse(r.wait_until as string)).filter(Number.isFinite) });
+  const out: ItemKey[] = timed.map((r) => ({ repo: r.repo, number: Number(r.number) }));
   if (after !== undefined) {
-    const infra = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "infra"));
-    const nowMs = Date.parse(now);
     const afterMs = Date.parse(after);
-    for (const r of infra) {
+    const key = (r: { repo: string; number: number | string }) => ({ repo: r.repo, number: Number(r.number) });
+    const byKind = (kind: string) => rows.filter((r) => r.wait_kind === kind);
+    for (const r of byKind("infra")) {
       const since = Date.parse(r.wait_since as string);
       // A mark falls in (after, now] when the count of whole periods since `since` is higher at `now` than at `after`.
       const marks = (t: number): number => Math.max(0, Math.floor((t - since) / INFRA_RECHECK_MS));
       // A task's backoff ends at the detail's `until` (InfraWait).
-      const until = parse<{ until?: unknown }>(r.wait_detail as string | null, {}).until;
-      const ends = typeof until === "string" ? Date.parse(until) : NaN;
-      if (marks(nowMs) > marks(afterMs) || (ends > afterMs && ends <= nowMs)) out.push({ repo: r.repo, number: Number(r.number) });
+      const d = parse<{ until?: unknown; layer?: unknown; ends?: unknown; error?: unknown }>(r.wait_detail as string | null, {});
+      const ends = typeof d.until === "string" ? Date.parse(d.until) : NaN;
+      if (ends > afterMs && ends <= nowMs) { out.push(key(r)); continue; }
+      const waitsOnCheck = d.ends === undefined && typeof d.layer === "string" && failing.has(d.layer) && !(d.layer === "workspace" && d.error !== undefined);
+      if (!waitsOnCheck && marks(nowMs) > marks(afterMs)) out.push(key(r));
     }
-    const upstream = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_since", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "github"));
-    for (const r of upstream) {
+    for (const r of byKind("github")) {
       const detail = parse<{ what?: string; takeoverAt?: unknown; until?: unknown }>(r.wait_detail as string | null, {});
       if (detail.what === "changes-requested" && typeof detail.takeoverAt === "string") {
         const at = Date.parse(detail.takeoverAt);
-        if (at > afterMs && at <= nowMs) out.push({ repo: r.repo, number: Number(r.number) });
+        if (at > afterMs && at <= nowMs) out.push(key(r));
         continue;
       }
       // A CI-read wait on unread checks (or a mirror wait stored before "ci-read"), at the end of its report bound (GithubWait `until`).
       if ((detail.what === "ci-read" || detail.what === "mirror") && typeof detail.until === "string") {
         const at = Date.parse(detail.until);
-        if (at > afterMs && at <= nowMs) out.push({ repo: r.repo, number: Number(r.number) });
+        if (at > afterMs && at <= nowMs) out.push(key(r));
         continue;
       }
       if (detail.what !== "upstream") continue;
       const since = Date.parse(r.wait_since as string);
       // The start counts as a mark, so the first reading comes at the next call after the wait began.
       const marks = (t: number): number => (t < since ? 0 : Math.floor((t - since) / UPSTREAM_POLL_MS) + 1);
-      if (marks(nowMs) > marks(afterMs)) out.push({ repo: r.repo, number: Number(r.number) });
+      if (marks(nowMs) > marks(afterMs)) out.push(key(r));
     }
-    const ci = await q.all(q.k.selectFrom("item_state").select(["repo", "number", "wait_detail"]).where("state", "=", "waiting").where("wait_kind", "=", "ci"));
-    for (const r of ci) {
+    for (const r of byKind("ci")) {
       const d = parse<{ reportBy?: unknown; settleBy?: unknown }>(r.wait_detail as string | null, {});
       const due = [d.reportBy, d.settleBy].some((by) => typeof by === "string" && Date.parse(by) > afterMs && Date.parse(by) <= nowMs);
-      if (due) out.push({ repo: r.repo, number: Number(r.number) });
+      if (due) out.push(key(r));
     }
   }
-  return o?.limit === undefined ? out : out.slice(0, o.limit);
+  // A row that is both timed and of a kind read for its marks comes once.
+  const seen = new Set<string>();
+  const unique = out.filter((i) => (seen.has(keyOf(i)) ? false : (seen.add(keyOf(i)), true)));
+  return o?.limit === undefined ? unique : unique.slice(0, o.limit);
+}
+
+/** The layers whose stored health check fails (the core health setting, src/runner/core-health.ts). */
+async function failingLayers(db: Db): Promise<Set<string>> {
+  const raw = (await freshConfig(db, [SETTINGS.coreHealth.name])).coreHealth;
+  const layers = parse<{ layers?: Record<string, { healthy?: unknown } | undefined> }>(raw, {}).layers ?? {};
+  return new Set(Object.entries(layers).flatMap(([l, seen]) => (seen?.healthy === false ? [l] : [])));
 }
 
 // ---- questions
@@ -735,7 +856,9 @@ export async function insertQuestion(db: Db, q0: Omit<Question, "id" | "state" |
       repo: q0.item.repo, number: q0.item.number, kind: q0.kind, text: q0.text, recommendation: json(q0.recommendation), options: json(q0.options),
       cause: json(q0.cause), task_id: q0.taskId, asked_at: q0.askedAt, inbox: json(q0.inbox), state: "open",
     }).returning("id"));
-    return { ...q0, id: Number(r?.id), state: "open" } satisfies Question;
+    // As the table gives it back (questionOf): its JSON columns read back as JSON reads them.
+    const back = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+    return { ...q0, recommendation: back(q0.recommendation), options: back(q0.options), cause: back(q0.cause), inbox: back(q0.inbox), id: Number(r?.id), state: "open" } satisfies Question;
   });
 }
 
@@ -755,10 +878,18 @@ export async function withdrawQuestion(db: Db, id: number, why: string, at: stri
 
 /** Open questions whose inbox names the login, oldest first. */
 export async function openQuestionsFor(db: Db, login: string): Promise<Question[]> {
+  return (await openQuestionsForMany(db, [login])).get(login) ?? [];
+}
+
+/** openQuestionsFor of several logins in one statement, by login. */
+export async function openQuestionsForMany(db: Db, logins: readonly string[]): Promise<Map<string, Question[]>> {
+  const out = new Map<string, Question[]>(logins.map((l) => [l, []]));
+  if (!logins.length) return out;
   const q = queryDb(db);
-  const needle = `%${kx.likeEscape(JSON.stringify(login))}%`;
-  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where((eb) => kx.like(db, "inbox", eb.val(needle), "\\")).orderBy("id"));
-  return rows.map((r) => questionOf(r as QuestionDbRow)).filter((x) => x.inbox.includes(login));
+  const needles = [...new Set(logins)].map((l) => `%${kx.likeEscape(JSON.stringify(l))}%`);
+  const rows = await q.all(q.k.selectFrom("questions").select(QUESTION_COLS).where("state", "=", "open").where((eb) => eb.or(needles.map((n) => kx.like(db, "inbox", eb.val(n), "\\")))).orderBy("id"));
+  for (const x of rows.map((r) => questionOf(r as QuestionDbRow))) for (const l of logins) if (x.inbox.includes(l)) out.get(l)!.push(x);
+  return out;
 }
 
 /** The started items of each repo (working, waiting or asking) and those asking a person. */

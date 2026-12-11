@@ -67,5 +67,5 @@ export function trainMerge(): MergeAdapter & { told: Map<number, number> } {
     if (e.kind === "car-place") told.set(e.item.number, (told.get(e.item.number) ?? 0) + 1);
     await apply(e);
   };
-  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}) }) };
+  return { told, run: (db, repo, job, apply, o) => runQueue(db, repo, job, { train, log: () => {}, ...(apply ? { apply: counted(apply) } : {}), ...(o?.flush ? { flush: o.flush } : {}), ...(o?.timeUp ? { timeUp: o.timeUp } : {}), ...(o?.held ? { held: true } : {}) }) };
 }

@@ -14,7 +14,7 @@ import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
 import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, guardReads, liveOf, type GuardReads, type Live } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghRerunFailed, ghRestartRuns, httpStatus, type CloseHow } from "../github/write.ts";
+import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghRerunFailed, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
 import { authFailure, defaultLaneDeps, laneOf } from "../github/user-lane.ts";
 import { readGate } from "../merge/changes-requested.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
@@ -24,9 +24,10 @@ import { writeMergeCheck } from "../merge/check.ts";
 import { CI_RERUN_ID, ciRepos, rerunCi } from "../autoci/index.ts";
 import { readLive } from "../github/live.ts";
 import { loadItemRow } from "../data/item/index.ts";
+import { loadRestrictedOf } from "../data/access/index.ts";
 import { loadItems } from "../data/mirror/index.ts";
-import { loadRunApprovals, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
-import { NOT_WAITING, NO_PERMISSION } from "../merge/ci-approval.ts";
+import { loadRunApprovals, notWaitingKey, RUNS_DENIED, saveRunResults } from "../data/merge/index.ts";
+import { NO_PERMISSION } from "../merge/ci-approval.ts";
 import type { WaitingRun } from "../data/merge/types.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
@@ -87,7 +88,8 @@ const authorizeLine = (ref: string): string => {
 
 /**
  * A review that ran on its author's own restricted Task Runner (Effect `comment` with `own`, src/remote/restricted.ts), posted as that
- * author (`as`) with their GitHub App user token only (src/github/write.ts ghOwnReview), never as AutoCraft. With no usable token,
+ * author (`as`) with their GitHub App user token only (src/github/write.ts ghOwnReview), never as AutoCraft, and only while that
+ * runner is still connected (data/access loadRestrictedOf); otherwise nothing is posted. With no usable token,
  * or one GitHub refuses, nothing is posted anywhere, the poster is told how to authorize where they asked (`own.replyRef`), and the
  * effect ends: the next review after an authorization is posted. Only a review that was posted is also sent to the Discord request
  * (the bot's reply carries the text only after it went out as its author).
@@ -110,6 +112,12 @@ async function ownReview(db: Db, d: WriterDeps, e: Of<"comment">, row: EffectRow
     await tell(authorizeLine(itemId(e.item)), "authorize line");
     return { posted: false, as: e.as, why: "no posting authorization" };
   };
+  // Posted only while the author's restricted Task Runner is live and its Discord account still linked to them: a runner that was
+  // removed, unlinked or no longer allowed posts nothing, whatever authorization the author has (a dashboard user's sign-in too).
+  if (!await loadRestrictedOf(db, e.as)) {
+    await tell(t("The review of {ref} on your own Task Runner was not posted: that Task Runner is no longer connected.", { ref: itemId(e.item) }), "not-connected line");
+    return { posted: false, as: e.as, why: "no restricted Task Runner" };
+  }
   const lane = await (d.userLane ?? vaultLane)(db, e.as);
   if (lane === "transient") throw new InfraError("github", `${itemId(e.item)}: ${e.as}'s posting authorization could not be refreshed now`);
   if (!lane) return await unauthorized();
@@ -216,7 +224,11 @@ async function waitingRuns(db: Db, d: WriterDeps, item: ItemKey, head: string): 
   return { runs, failed: stored?.failed ?? {} };
 }
 
-/** Approves the fork's runs waiting at the head. A refusal of the identity is stored (RUNS_DENIED), which the facts read as `forkApprovalRefused`. */
+/**
+ * Approves the fork's runs waiting at the head. A refusal of the identity is stored (RUNS_DENIED), which the facts read as
+ * `forkApprovalRefused`. A run GitHub answered 'not waiting for approval' for gets its notWaitingKey mark, which keeps it from being
+ * approved again or counted as waiting at this head once a checks sync lists it again.
+ */
 async function approveRuns(db: Db, d: WriterDeps, e: Of<"approve-runs">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
   const g = await guardCoreRuns(db, e.item, "approve-ci", e.head, e.as, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
@@ -225,10 +237,11 @@ async function approveRuns(db: Db, d: WriterDeps, e: Of<"approve-runs">, row: Ef
   const fails: Record<string, number> = { ...before };
   let denied = false, other: string | null = null;
   for (const run of runs) {
-    if (run.event !== "pull_request") { left.push(run); continue; }
+    if (run.event !== "pull_request" || notWaitingKey(run.id) in fails) { left.push(run); continue; }
     const r = await ghApproveRun({ db, login: ACTOR }, d.exec, g, run.id, { head: e.head, workflow: run.name, effect: row.id });
     const text = `${r.stderr} ${r.stdout}`;
-    if (r.code === 0 || NOT_WAITING.test(text)) done.push(run.id);
+    if (r.code === 0) done.push(run.id);
+    else if (NOT_WAITING.test(text)) { done.push(run.id); fails[notWaitingKey(run.id)] = 1; }
     else if (NO_PERMISSION.test(text)) { denied = true; left.push(run); }
     else { other = oneLine(text) || `exit code ${r.code}`; fails[String(run.id)] = (fails[String(run.id)] ?? 0) + 1; left.push(run); }
   }
@@ -504,7 +517,7 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     comment: (db, e, row, batch) => (e.own ? ownReview(db, d, e, row, batch) : comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch), e.more)),
     "comment-edit": (db, e, row, batch) => editComment(db, d, e, row, batch),
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
-    "merge-check": (db, e, row) => writeMergeCheck(db, e, row, { exec: d.exec }),
+    "merge-check": (db, e, row, batch) => writeMergeCheck(db, e, row, { exec: d.exec, ...(batch && { batch }) }),
     reply: (db, e, row, batch) => reply(db, d, e, row, batch),
     "approve-runs": (db, e, row, batch) => approveRuns(db, d, e, row, batch),
     "rerun-failed": (db, e, row, batch) => rerunFailed(db, d, e, row, batch),

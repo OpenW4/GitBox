@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { filtered, repoShown, runVisible } from "./fragments.ts";
 import type { HiddenRepos, JobUsage, RunVisibility, UsageModelRow, UsageReport, UsageRow } from "./types.ts";
-import { atomically, retryRows } from "../../db/rows.ts";
+import { retryRows } from "../../db/rows.ts";
 
 const USAGE_COLS = ["stage", "model", "items", "input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "started_at", "ended_at", "cost_usd"] as const;
 /** Sums come back as numeric text on Postgres. */
@@ -12,23 +12,55 @@ const num = (v: unknown): number => (v === null || v === undefined ? 0 : Number(
 const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
 const seconds = (a: string | null, b: string | null): number => (a && b ? Math.max(0, Math.round((Date.parse(b) - Date.parse(a)) / 1000)) : 0);
 
-/** Upserts usage rows, expanding subagent rows (`u.extra`); 1 statement per 500 rows. The last row of an (run, agent) wins. */
-export async function recordUsage(db: Db, rows: UsageRow[]): Promise<void> {
-  if (rows.length === 0) return;
-  const q = queryDb(db);
-  const out = new Map<string, { run_id: string; agent: string; stage: string; model: string; items: number; input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number; started_at: string; ended_at: string; cost_usd: number | null }>();
+/** A `token_usage` row as stored. */
+export type UsageDbRow = { run_id: string; agent: string; stage: string; model: string; items: number; input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number; started_at: string; ended_at: string; cost_usd: number | null };
+
+/** The stored rows of usage rows: each subagent model (`u.extra`) gets a row of its own; of two rows of one (run, agent) the last wins. */
+export function usageDbRows(rows: readonly UsageRow[]): UsageDbRow[] {
+  const out = new Map<string, UsageDbRow>();
   for (const { runId, agent, stage, model, items, u, start, end } of rows) {
     const row = (a: string, m: string, n: number, x: UsageRow["u"]) => ({ run_id: runId, agent: a, stage, model: m, items: n, input_tokens: x.input, output_tokens: x.output, cache_read_tokens: x.cacheRead, cache_write_tokens: x.cacheWrite, started_at: start, ended_at: end, cost_usd: x.cost });
     out.set(`${runId}\0${agent}`, row(agent, model, items, u));
     for (const e of u.extra ?? []) out.set(`${runId}\0${agent}+${e.model}`, row(`${agent}+${e.model}`, e.model, 0, e.usage));
   }
-  // An upsert of values computed here: a row write, run again after a deadlock.
-  const parts = kx.batches([...out.values()]);
-  await retryRows(db, () => atomically(db, parts.length, async () => {
-    for (const part of parts) {
-      await q.run(q.k.insertInto("main.token_usage").values(part).onConflict((oc) => oc.columns(["run_id", "agent"]).doUpdateSet(kx.excluded(USAGE_COLS))));
-    }
-  }));
+  return [...out.values()];
+}
+
+/** The columns an upsert of a usage row replaces. */
+export const USAGE_SET = USAGE_COLS;
+
+/** The upserts of usage rows, expanding subagent rows (`u.extra`): 1 statement per 500 rows, for a write that sends them with its own. */
+export function usageUpserts(db: Db, rows: readonly UsageRow[]) {
+  const q = queryDb(db);
+  return kx.batches(usageDbRows(rows)).map((part) =>
+    q.k.insertInto("main.token_usage").values(part).onConflict((oc) => oc.columns(["run_id", "agent"]).doUpdateSet(kx.excluded(USAGE_COLS))));
+}
+
+/**
+ * Upserts usage rows, expanding subagent rows (`u.extra`); 1 statement per 500 rows. The last row of an (run, agent) wins. With
+ * `keepEarlier` the rows of an earlier pass under the same (run, agent) are renamed first in the same write (keepEarlierUsage), so their cost stays on
+ * record. On Postgres one round trip, a row write: values computed here, run again after a deadlock.
+ */
+export async function recordUsage(db: Db, rows: UsageRow[], o: { keepEarlier?: boolean } = {}): Promise<void> {
+  if (rows.length === 0) return;
+  const q = queryDb(db);
+  const parts = usageWrites(db, rows, o);
+  await retryRows(db, () => q.batch(parts, { rows: true }));
+}
+
+/** recordUsage's statements, for a write that sends them with its own. */
+export function usageWrites(db: Db, rows: readonly UsageRow[], o: { keepEarlier?: boolean } = {}) {
+  if (!rows.length) return [];
+  const keep = o.keepEarlier ? [...Map.groupBy(rows, (r) => r.runId)].flatMap(([run, rs]) => keepEarlierStatements(db, run, rs.map((r) => r.agent))) : [];
+  return [...keep, ...usageUpserts(db, rows)];
+}
+
+/** keepEarlierUsage's statements, for a write that sends them with its own: 1 per 10,000 agents. */
+export function keepEarlierStatements(db: Db, runId: string, agents: readonly string[]) {
+  const q = queryDb(db);
+  return kx.chunks([...new Set(agents)]).map((part) => q.k.updateTable("main.token_usage")
+    .set((eb) => ({ agent: eb(eb("agent", "||", eb.val("@")), "||", eb.fn.coalesce("started_at", eb.val(""))) }))
+    .where("run_id", "=", runId).where(kx.inList(db, "agent", part)));
 }
 
 /**
@@ -39,11 +71,7 @@ export async function keepEarlierUsage(db: Db, runId: string, agents: string[]):
   if (agents.length === 0) return 0;
   const q = queryDb(db);
   let n = 0;
-  for (const part of kx.chunks(agents)) {
-    n += Number((await q.run(q.k.updateTable("main.token_usage")
-      .set((eb) => ({ agent: eb(eb("agent", "||", eb.val("@")), "||", eb.fn.coalesce("started_at", eb.val(""))) }))
-      .where("run_id", "=", runId).where(kx.inList(db, "agent", part)))).changes);
-  }
+  for (const stmt of keepEarlierStatements(db, runId, agents)) n += Number((await q.run(stmt)).changes);
   return n;
 }
 

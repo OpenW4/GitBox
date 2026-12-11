@@ -94,7 +94,7 @@ function world(kind: Task["kind"], trigger: TaskTrigger, o: { parts?: Part[]; ow
       s.asked.push(q);
       return q;
     },
-    withdraw: async () => {},
+    withdraw: async () => true,
     enqueue: async (_db, effects) => (s.effects.push(...structuredClone(effects)), effects.map(() => 0)),
     followUpEffects: async () => [],
     postMergeReviewDue: async () => null,

@@ -1,12 +1,13 @@
 // What a task run's session costs the database while it waits: a read-only review whose real turns
 // (src/task/session.ts turnCall) run on a stand-in Task Runner that makes M workspace tool calls per call through the relay and then
 // holds its reply. Its first reply is not the report, so the session is asked again (N = 2 replies). While the wakes reach the
-// process (an in-process bus stands in for Postgres NOTIFY on SQLite) the run's statements grow with N + M, not with the hold: a
-// hold many times the poll interval adds no more than a few tool calls do. On a plain SQLite handle, which gets no
+// process (an in-process bus stands in for Postgres NOTIFY on SQLite) the run's statements grow with N + M at most, not with the
+// hold: a hold many times the poll interval adds no more than a few tool calls do (the workspace server takes the tool calls on
+// their own wake, outside the run's reads). On a plain SQLite handle, which gets no
 // wakes, the same hold is polled every poll interval. A wait for a starting workspace ends at its wake, not at its next poll.
 import assert from "node:assert/strict";
 import { setTimeout as sleep } from "node:timers/promises";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { allocation } from "../src/agents/call.ts";
 import { relayWorkspaceCall } from "../src/build/workspace-relay.ts";
 import { STEER_HELPER } from "../src/remote/calls.ts";
@@ -83,7 +84,16 @@ async function measure(o: { tools: number; holdMs: number; wakes: boolean }): Pr
       const task = await insertTask(db, { item, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, now);
       assert.ok(await moveTask(db, task.id, ["queued"], { state: "running", at: now }));
       const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: LOGIN, helper: null }, callId: null, workspaceId: null, claimedAt: now });
-      const { value, stats } = await db.meter(() => runTask(db, { ...task, state: "running" }, run, review, { ...sessionDeps, workspace, inputs }));
+      // The clock stands still for the run, as in the budget tests (test/budgets/budget.ts): the caches that age by wall time would
+      // otherwise read again as often as a loaded machine makes the run slow, and the counts compared would be the machine's.
+      mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      let measured: Awaited<ReturnType<typeof db.meter<Awaited<ReturnType<typeof runTask>>>>>;
+      try {
+        measured = await db.meter(() => runTask(db, { ...task, state: "running" }, run, review, { ...sessionDeps, workspace, inputs }));
+      } finally {
+        mock.timers.reset();
+      }
+      const { value, stats } = measured;
       return { stats, end: value.end === "outcome" ? value.outcome : value.end, calls };
     } finally {
       await runner.stop();
@@ -94,21 +104,28 @@ async function measure(o: { tools: number; holdMs: number; wakes: boolean }): Pr
 }
 
 test("a task run's session costs statements per reply and tool call, not per poll interval of its wait", { timeout: 120_000 }, async () => {
-  const shortHold = 20, longHold = 1500;
+  const shortHold = 20, longHold = 1500, longerHold = 4500;
   // A first run fills the process's caches (settings, the runner snapshot), which the measured runs then share.
   await measure({ tools: 2, holdMs: shortHold, wakes: true });
   const short = await measure({ tools: 2, holdMs: shortHold, wakes: true });
   // Four more tool calls, with the short hold and with each reply held 75 times longer: 150 poll intervals.
   const tools = await measure({ tools: 6, holdMs: shortHold, wakes: true });
   const long = await measure({ tools: 6, holdMs: longHold, wakes: true });
-  for (const [name, m] of [["short", short], ["six-tool", tools], ["long", long]] as const) {
+  const longer = await measure({ tools: 6, holdMs: longerHold, wakes: true });
+  for (const [name, m] of [["short", short], ["six-tool", tools], ["long", long], ["longer", longer]] as const) {
     assert.equal(m.end, "replied", `the ${name} run ends with the report`);
     assert.equal(m.calls, 2, `the ${name} run's session was asked twice (N = 2)`);
   }
-  const [c2, c6, cLong] = [cost(short.stats), cost(tools.stats), cost(long.stats)];
-  console.log(`session cost (N=2): M=2 ${c2}, M=6 ${c6}, M=6 with the long hold ${cLong}`);
-  assert.ok(c6 >= c2, `four more tool calls cost no less: ${c6} against ${c2}`);
-  assert.ok(cLong - c6 <= c6 - c2, `the long hold adds no more than four tool calls do: ${cLong} against ${c6}, and ${c6} against ${c2}`);
+  const [c2, c6, cLong, cLonger] = [cost(short.stats), cost(tools.stats), cost(long.stats), cost(longer.stats)];
+  console.log(`session cost (N=2): M=2 ${c2}, M=6 ${c6}, M=6 with the long hold ${cLong}, with the longer hold ${cLonger}`);
+  // One read of the call per reply either way: on Postgres the NOTIFY timing decides how the call's wakes coalesce into reads
+  // (a reply and the lease's end in one read or in two). One read is a round trip of the fused poll and one of the queue's read
+  // on Postgres, and about eight statements on SQLite.
+  const slack = 2 * (long.stats.roundTrips > 0 ? 2 : 8);
+  assert.ok(c6 + slack >= c2, `four more tool calls cost no less: ${c6} against ${c2}`);
+  assert.ok(cLong - c6 <= c6 - c2 + slack, `the long hold adds no more than four tool calls do: ${cLong} against ${c6}, and ${c6} against ${c2}`);
+  // A cost per poll interval of the wait would grow with the hold: three times the hold costs what the hold costs.
+  assert.ok(Math.abs(cLonger - cLong) <= slack, `a hold three times as long costs the same: ${cLonger} against ${cLong}`);
 });
 
 test("without wakes the same hold is polled every poll interval", { timeout: 120_000, skip: sqliteOnly("a Postgres handle always gets its wakes") }, async () => {

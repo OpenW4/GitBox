@@ -13,7 +13,7 @@
  * - `.orderBy("x", (o) => o.asc().nullsFirst())`, `eb("a", "is distinct from", b)`, `eb.and/or/not`, `$if`
  * - `eb.fn.count/sum/max/min/coalesce`, `eb.case()`, `eb.exists(...)`, `with(...)`, `union(...)`, `returning(...)`
  */
-import type { AliasedRawBuilder, Expression, ExpressionBuilder, InsertObject, RawBuilder, SelectQueryBuilder, SqlBool } from "kysely";
+import type { AliasedRawBuilder, Compilable, Expression, ExpressionBuilder, InsertObject, RawBuilder, SelectQueryBuilder, SqlBool } from "kysely";
 import type { Db, Dialect, Param } from "./index.ts";
 import { nowParam, pgPath, quote, rowidOf } from "./portable.ts";
 import { queryDb } from "./query-db.ts";
@@ -531,15 +531,17 @@ export async function replaceRow<T extends keyof DB & string>(db: Db, table: T, 
  * rowids in the order given. Call inside `db.write`.
  */
 export async function replaceRows<T extends keyof DB & string>(db: Db, table: T, key: readonly string[], rows: readonly InsertObject<DB, T>[]): Promise<void> {
-  const q = queryDb(db), k = q.k as any;
-  for (const chunk of batches(rows)) {
-    if (db.dialect !== "postgres") {
-      await q.run(k.insertInto(table).orReplace().values(chunk));
-      continue;
-    }
-    await q.run(k.deleteFrom(table).where((eb: ExpressionBuilder<any, any>) => eb.or(chunk.map((row) => eb.and(key.map((c) => eb(c, "=", (row as Record<string, unknown>)[c])))))));
-    await q.run(k.insertInto(table).values(chunk));
-  }
+  const q = queryDb(db);
+  for (const stmt of replaceRowsStatements(db, table, key, rows)) await q.run(stmt);
+}
+
+/** replaceRows' statements, in order, for a write that sends them with its own (QueryDb.batch). */
+export function replaceRowsStatements<T extends keyof DB & string>(db: Db, table: T, key: readonly string[], rows: readonly InsertObject<DB, T>[]): Compilable<unknown>[] {
+  const k = queryDb(db).k as any;
+  return batches(rows).flatMap((chunk) => db.dialect !== "postgres" ? [k.insertInto(table).orReplace().values(chunk)] : [
+    k.deleteFrom(table).where((eb: ExpressionBuilder<any, any>) => eb.or(chunk.map((row) => eb.and(key.map((c) => eb(c, "=", (row as Record<string, unknown>)[c])))))),
+    k.insertInto(table).values(chunk),
+  ]);
 }
 
 // ---- full-text search -----------------------------------------------------------------------------------------------
@@ -716,6 +718,15 @@ export type Eb = AnyEb;
 export const ref = <T = unknown>(e: Ex): Expression<T> => x(e) as Expression<T>;
 
 /**
+ * Postgres: the next value of `table`'s serial column `column`, as text: the table itself, not a scoped view of it (src/db/scoped.ts),
+ * found as the table of that name in the first schema on the search path that holds one.
+ */
+export function nextSerial(table: string, column: string): RawBuilder<string> {
+  return sql<string>`nextval(pg_get_serial_sequence((select quote_ident(n.nspname) || '.' || ${sql.lit(table)} from pg_class c join pg_namespace n on n.oid = c.relnamespace
+    where c.relname = ${sql.lit(table)} and c.relkind = 'r' and n.nspname = any(current_schemas(false)) order by array_position(current_schemas(false), n.nspname) limit 1), ${sql.lit(column)}))::text`;
+}
+
+/**
  * Postgres: the check column of a deferred write (QueryDb.defer) whose written rows are CTE `cte`: 1 when it holds `n` rows, else
  * the statement fails with 22P02 on the text DEFERRED_MARK, `label` and the count. The failing cast reads the CTE, so the planner
  * cannot evaluate it ahead of the CASE. The label is a parameter, so the statement's text does not change with it (the call-site
@@ -725,6 +736,12 @@ export function deferredCheck(cte: string, n: number, label: string): AliasedRaw
   const count = sql`(select count(*) from ${sql.table(cte)})`;
   return sql<number>`case when ${count} = ${sql.lit(n)} then 1 else cast(concat(cast(${`${DEFERRED_MARK} ${label}: `} as text), ${count}) as integer) end`.as("ok");
 }
+
+/** Postgres: a NOTIFY on `channel` whose payload is the value of `payload` as text, as a select column (one per row it is selected on). */
+export const pgNotifyOf = (channel: string, payload: Ex): RawBuilder<null> => sql<null>`pg_notify(${channel}, CAST(${x(payload)} AS TEXT))`;
+
+/** Postgres: takes the transaction-scoped advisory lock `l` (a src/db/domains.ts DomainLock), as a select column. */
+export const advisoryXactLock = (l: { k1: number; k2: number }): RawBuilder<null> => sql<null>`pg_advisory_xact_lock(${sql.lit(l.k1)}, ${sql.lit(l.k2)})`;
 
 /** Postgres: a NOTIFY on `channel` with an empty payload, as a select column; inside a transaction it goes out at the commit. */
 export const pgNotify = (channel: string): RawBuilder<unknown> => sql<unknown>`pg_notify(${channel}, '')`;

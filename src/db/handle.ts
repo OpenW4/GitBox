@@ -25,6 +25,8 @@ export interface Tx {
   lock?: string;
   /** The transaction takes no writer lock (WriteOptions.rows). */
   rows?: boolean;
+  /** Writes without options inside it join it (WriteOptions.joinWrites). */
+  joinWrites?: boolean;
   /** The writer-lock domains the transaction declared (WriteOptions.locks), deduplicated. */
   locks?: readonly string[];
   /** Set by the engine at BEGIN: the transaction holds the writer lock shared with its domains' locks (Postgres, domains enabled). */
@@ -378,10 +380,16 @@ export function busyScopes(count: boolean): string | undefined {
 /** The most statements one shareReads scope keeps. */
 const SHARED_READS_MAX = 2000;
 
-/** Statements that write the settings table, which a settings snapshot must notice whoever issues them. */
-const SETTINGS_WRITE = /^\s*(?:insert\s+into|update|delete\s+from)\s+"?(?:main"?\."?)?settings"?(?![\w.])/i;
-let settingsWriteHook: ((db: object) => void) | null = null;
-export const onSettingsWrite = (fn: (db: object) => void): void => { settingsWriteHook = fn; };
+/**
+ * Statements that write a control table: the settings, which a settings snapshot must notice whoever issues them, and both, which
+ * the process's held readings of them (src/data/control/held.ts) must drop before a later read on the handle, whoever issues them.
+ */
+// Qualified with any schema: Kysely writes "main" as "public" on Postgres.
+const CONTROL_WRITE = /^\s*(?:insert\s+into|update|delete\s+from)\s+(?:"?\w+"?\.)?"?(settings|tracked_repos)"?(?![\w.])/i;
+export type ControlTable = "settings" | "tracked_repos";
+const controlTableOf = (text: string): ControlTable | null => (CONTROL_WRITE.exec(text)?.[1]?.toLowerCase() as ControlTable | undefined) ?? null;
+let controlWriteHook: ((db: object, table: ControlTable) => void) | null = null;
+export const onControlWrite = (fn: (db: object, table: ControlTable) => void): void => { controlWriteHook = fn; };
 
 /** Runs an `afterCommit` callback; its error is logged, since the transaction it waited for has committed. */
 async function runAfterCommit(fn: () => void | Promise<void>): Promise<void> {
@@ -744,22 +752,35 @@ export class Handle implements QueryDb {
   }
 
   /**
-   * Runs a statement, telling the settings hook about it before and after it runs (a parallel read between the two must not keep the old
-   * rows), and again once the enclosing transaction ends, since a read inside it may have cached a value that rolled back.
+   * Runs statements, telling the control hook of each control table they write before and after they run (a parallel read between the
+   * two must not keep the old rows), and again once the enclosing transaction ends, since a read inside it may have cached a value
+   * that rolled back.
    */
-  async #settingsWrite<T>(text: string, go: () => Promise<T>): Promise<T> {
-    if (!settingsWriteHook || !SETTINGS_WRITE.test(text)) return await go();
+  async #controlWrite<T>(texts: readonly string[], go: () => Promise<T>): Promise<T> {
+    const hook = controlWriteHook;
+    const tables = hook ? [...new Set(texts.map(controlTableOf).filter((t): t is ControlTable => t !== null))] : [];
+    if (!hook || !tables.length) return await go();
     const tx = this.#current();
-    if (tx) this.#settingsTx.add(tx);
-    settingsWriteHook(this);
+    if (tx) {
+      const had = this.#controlTx.get(tx) ?? new Set<ControlTable>();
+      for (const t of tables) had.add(t);
+      this.#controlTx.set(tx, had);
+    }
+    for (const t of tables) hook(this, t);
     try {
       return await go();
     } finally {
-      settingsWriteHook(this);
+      for (const t of tables) hook(this, t);
     }
   }
 
-  #settingsTx = new WeakSet<Tx>();
+  /** Tells the control hook again of each control table `tx` wrote, as the transaction (or a savepoint of it) ends. */
+  #controlTxEnded(tx: Tx): void {
+    const hook = controlWriteHook;
+    if (hook) for (const t of this.#controlTx.get(tx) ?? []) hook(this, t);
+  }
+
+  #controlTx = new WeakMap<Tx, Set<ControlTable>>();
 
   #exclusive = new Map<string, Promise<void>>();
 
@@ -881,7 +902,7 @@ export class Handle implements QueryDb {
     const m = this.#meters.getStore();
     const key = m && textSite(compiled.sql);
     count(m, key, 1, 0);
-    const r = await this.#settingsWrite(compiled.sql, () => this.#forgetting(() => this.#underSite(key, () => this.#onTx(this.k, compiled))));
+    const r = await this.#controlWrite([compiled.sql], () => this.#forgetting(() => this.#underSite(key, () => this.#onTx(this.k, compiled))));
     const changes = Number(r.numAffectedRows ?? 0n);
     return this.dialect === "postgres" ? withoutInsertId(changes) : { changes, lastInsertRowid: Number(r.insertId ?? 0n) };
   }
@@ -894,7 +915,7 @@ export class Handle implements QueryDb {
       const key = m && textSite(text);
       count(m, key, 1, 0);
       const go = () => this.#underSite(key, () => this.#engine.exec(op, text, args, this.#current()));
-      const r = op === "run" ? await this.#settingsWrite(text, () => this.#forgetting(go)) : await go();
+      const r = op === "run" ? await this.#controlWrite([text], () => this.#forgetting(go)) : await go();
       if (op !== "run") count(m, key, 0, Array.isArray(r) ? r.length : r ? 1 : 0);
       return r;
     };
@@ -929,7 +950,7 @@ export class Handle implements QueryDb {
       tx.pipeFailure = failedBefore;
       // What the rolled-back part queued is undone now; the transaction goes on without it.
       if (tx.afterRollback && tx.afterRollback.length > undos) runAfterRollback(tx.afterRollback.splice(undos));
-      if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
+      this.#controlTxEnded(tx);
       throw e;
     }
     tx.attempts--;
@@ -1007,6 +1028,9 @@ export class Handle implements QueryDb {
 
   requireWriter(why: string, keys?: readonly string[]): void {
     const tx = this.#als.getStore();
+    // A round's write (WriteOptions.joinWrites) holds its items' row locks only: what needs more fails it, and its items take
+    // their own steps (src/item/batch.ts).
+    if (tx?.mode === "write" && tx.state === "open" && tx.joinWrites) throw new Error(`db: a write that holds only row locks reached ${why}`);
     if (tx?.mode !== "write" || tx.state !== "open" || !tx.shared || (keys && domainsCover(tx.locks!, keys))) return;
     tx.restart ??= why;
     throw new RestartUnderWriter(`db: a transaction under the domains ${tx.locks!.join(", ")} reached ${why}: it runs again ${tx.noWriter ? "as a serializable write" : "under the writer lock"}`);
@@ -1125,7 +1149,8 @@ export class Handle implements QueryDb {
       // one with domains joins a transaction under the writer lock exclusive (declared or not), or a shared one whose domains
       // cover its own; one without domains joins any but a named or rows one (code that reaches state outside the domains
       // calls requireWriter).
-      if (mode === "write" && !opts.rows && (cur.lock !== opts.lock || cur.rows)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
+      const joins = !!cur.rows && !!cur.joinWrites && !opts.lock && !opts.locks?.length && !opts.global;
+      if (mode === "write" && !opts.rows && !joins && (cur.lock !== opts.lock || cur.rows)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
       // A global write needs every other write to stand still, which only the writer lock held exclusive gives.
       if (mode === "write" && opts.global && (cur.serializable || cur.shared)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
       if (mode === "write" && opts.locks?.length && cur.shared && !domainsCover(cur.locks!, opts.locks)) throw new Error(`db.write under ${lockName(opts)} inside a transaction under ${lockName(cur)}`);
@@ -1138,6 +1163,7 @@ export class Handle implements QueryDb {
     const site = mode === "write" ? siteError() : undefined;
     const tx: Tx = {
       mode, state: "opening", lockTimeoutMs: opts.lockTimeoutMs, lock: opts.lock, rows: opts.rows && !opts.lock,
+      ...(mode === "write" && opts.rows && opts.joinWrites ? { joinWrites: true } : {}),
       ...(mode === "write" && opts.locks?.length ? { locks: opts.locks } : {}), ...(mode === "write" && opts.global ? { global: true } : {}),
       ...(site ? { site } : {}),
       ...(mode === "write" && opts.pipeline && this.#engine.defer ? { pipeline: true } : {}),
@@ -1191,7 +1217,7 @@ export class Handle implements QueryDb {
       throw e;
     } finally {
       tx.state = "closed";
-      if (settingsWriteHook && this.#settingsTx.has(tx)) settingsWriteHook(this);
+      this.#controlTxEnded(tx);
       // Without the engine's timing of BEGIN, the wait also counts the wait for a pooled connection.
       if (site && lockedAt !== undefined) {
         // A pipelined or lone write's BEGIN and its lock waits go out after the callback started (src/db/postgres.ts beginTransaction):
@@ -1233,8 +1259,7 @@ export class Handle implements QueryDb {
     if (keys) for (const key of keys) count(m, key, 1, 0);
     const key = keys?.[0];
     const send = this.#engine.batch?.bind(this.#engine);
-    const settings = compiled.find((c) => SETTINGS_WRITE.test(c.sql))?.sql ?? "";
-    return await this.#forgetting(() => this.#settingsWrite(settings, async () => {
+    return await this.#forgetting(() => this.#controlWrite(compiled.map((c) => c.sql), async () => {
       const cur = this.#current();
       // Inside an open transaction: #transaction checks that the locks fit, as for a nested write, and the statements join it.
       // A transaction that will roll back to run again (requireWriter, a caught conflict, a join of domains it does not hold)

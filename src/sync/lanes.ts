@@ -20,7 +20,7 @@ import type { Db } from "../db/index.ts";
 import { isFenced } from "../db/fence.ts";
 import { metered, noteUnits } from "../db/path-meter.ts";
 import { exclusive } from "../async-seq.ts";
-import { hasSyncRequests, oldestSyncRequestAt } from "../data/mirror/index.ts";
+import { SYNC_REQUESTS_CHANNEL, syncQueue } from "../data/mirror/index.ts";
 import {
   acquireLock, Client, fullLockPath, lockHeld, lockPath, lowPriority, MAIN_CI_CHECK_MS, POLL_BUDGET_MS, pollPass, queueNewItems, reconcileNext,
   seedRate, SYNC_RESERVE, syncChores, type Chore, type Querier, type WaitingQuerier,
@@ -115,21 +115,30 @@ async function loop<T>(name: string, signal: AbortSignal, log: (line: string) =>
 /**
  * Whether the bulk lane gives way now: the re-read lane finished a round within REREAD_ALIVE_MS and did not stop below its
  * reserve, and the oldest request it takes first (first queued within YIELD_WINDOW_MS) is older than REREAD_TARGET_MS. One
- * statement per reading, each reading kept for `cacheMs`.
+ * statement per reading, each reading kept for `cacheMs`. Where queued requests are announced (Postgres, SYNC_REQUESTS_CHANNEL),
+ * a reading that found the queue empty is kept until one is: an empty queue costs no reads. A queue that holds requests is read
+ * again each time, since a request starts to count with time (a CI request after CI_WAIT_CAP_MS) and as its `first_at` moves.
  */
 export function rereadBehind(db: Db, state: () => RereadState | null, o: { signal: AbortSignal; cacheMs?: number; log?: (line: string) => void }): () => Promise<boolean> {
-  let kept: { at: number; behind: boolean } | null = null;
+  let kept: { at: number; behind: boolean; none: boolean } | null = null;
   let paused = false;
+  // Whether a request may have been queued since the last reading: one was announced, or the listener started or stopped
+  // hearing announcements (one sent meanwhile is lost).
+  let heard = true;
+  const sub = db.listen(SYNC_REQUESTS_CHANNEL, () => { heard = true; }, { background: true, onListening: () => { heard = true; } });
+  if (sub) o.signal.addEventListener("abort", () => sub.off(), { once: true });
   return async () => {
     const s = state();
     let behind = false;
     if (!o.signal.aborted && s && Date.now() - s.at <= REREAD_ALIVE_MS && !s.low) {
-      if (kept && Date.now() - kept.at < (o.cacheMs ?? BEHIND_CACHE_MS)) behind = kept.behind;
+      const quiet = kept?.none && !heard && !!sub?.listening();
+      if (kept && (quiet || Date.now() - kept.at < (o.cacheMs ?? BEHIND_CACHE_MS))) behind = kept.behind;
       else {
+        heard = false;
         const now = new Date();
-        const oldest = await oldestSyncRequestAt(db, now, { after: new Date(now.getTime() - YIELD_WINDOW_MS) });
+        const { oldest, queued } = await syncQueue(db, now, { after: new Date(now.getTime() - YIELD_WINDOW_MS) });
         behind = oldest !== null && now.getTime() - Date.parse(oldest) > REREAD_TARGET_MS;
-        kept = { at: Date.now(), behind };
+        kept = { at: Date.now(), behind, none: !queued };
       }
     }
     if (behind !== paused) o.log?.(behind ? "bulk: paused while the re-read lane is behind" : "bulk: the re-read lane caught up; going on");
@@ -148,9 +157,9 @@ export async function rereadRound(db: Db, c: Querier, o: { newItems: boolean; lo
   const { log } = o;
   return await metered(db, lanePath("reread"), async () => {
     const now = new Date();
-    const oldest = await oldestSyncRequestAt(db, now);
+    const { oldest, queued } = await syncQueue(db, now);
     noteUnits(0, { oldest: oldest === null ? 0 : Math.max(0, now.getTime() - Date.parse(oldest)) });
-    let requests = oldest !== null || await hasSyncRequests(db);
+    let requests = queued;
     if (o.newItems) {
       // A failed check never keeps this round's re-reads back; the next one is a minute on.
       const added = await metered(db, "new-items", () => queueNewItems(db, c, new Date(), log)).catch((e: unknown): string[] => {
@@ -288,7 +297,7 @@ export async function runLanes(db: Db, o: LaneOptions): Promise<void> {
     });
     const timer = setInterval(() => void mainCi.skip(), MAIN_CI_CHECK_MS);
     timer.unref();
-    const chores = o.chores ? o.chores(db, c) : syncChores(db, c, c, mainCi);
+    const chores = o.chores ? o.chores(db, c) : syncChores(db, c, c, mainCi, { compact: true });
     // Chores still running after CHORE_MS, by name: not started again until they end.
     const running = new Map<string, Promise<void>>();
     const dir = o.backup === false ? null : backupDir();

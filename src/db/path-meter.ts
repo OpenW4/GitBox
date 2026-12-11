@@ -47,11 +47,16 @@ export const PATHS: Readonly<Record<string, PathDef>> = {
   dashboard: { targetMs: null, budget: 30, units: "requests" },
   mcp: { targetMs: null, budget: 60, units: "requests" },
 };
+/** Round trips one repo's merge pass costs when no car moves: its reads, its place writes and its lane's release (test/budgets/merge-pass.test.ts). */
+export const MERGE_PASS_TRIPS = 10;
 /** Paths named with a suffix: a repo's merge pass, a planner lane. */
 export const PATH_PREFIXES: Readonly<Record<string, PathDef>> = {
-  "merge:": { targetMs: null, budget: null, units: "merge events of the repo's pass" },
+  "merge:": { targetMs: null, budget: MERGE_PASS_TRIPS, units: "passes of the repo's merge lane (age from when the lane came due)" },
   "planner:": { targetMs: null, budget: null, units: "candidates the lane found" },
+  "chore:": { targetMs: null, budget: null, units: "what the chore handled (heads, items, repos; a due chore that ran counts 1)" },
 };
+/** The paths of the sync chores, one per chore (`chore:main-ci`, `chore:activity`; src/mirror.ts syncChores). */
+export const CHORE_PREFIX = "chore:";
 /** The paths of the periodic process's sync lanes (`lane:reread`, `lane:bulk`, `lane:chores`; src/sync/lanes.ts). */
 export const LANE_PREFIX = "lane:";
 /** A process's minute: event-loop use and an idle round trip. */

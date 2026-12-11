@@ -20,7 +20,7 @@ import { queueStatusEffects, writeStatusComment } from "../src/prstatus/write.ts
 import { EFFECTS_AT_ONCE, enqueue, installEffectWriters, runOutbox } from "../src/effects/outbox.ts";
 import { effectsStep, effectsWork, emitPass, MERGE_PASSES_AT_ONCE, mergeStep, mergeWork, statusDue, statusStep } from "../src/runner/core-steps.ts";
 import { loadLastJobPerStep } from "../src/data/jobs/index.ts";
-import { scheduleCore } from "../src/runner/core-schedule.ts";
+import { QUEUE_POLL_MS, scheduleCore } from "../src/runner/core-schedule.ts";
 import { dueEffects } from "../src/data/effects/index.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import type { Effect, EffectRow } from "../src/effects/contract.ts";
@@ -235,16 +235,17 @@ test("a merge job whose time is up starts no merge pass past each worker's first
     await w.db.prepare("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)").run(repo, T0);
     await w.db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, wait_kind, wait_ref, wait_since, merge_head, merge_mode, merge_queued_at, updated_at) VALUES (?, ?, 'pr', 'waiting', 'merge', 'ci', ?, ?, 'h', 'direct', ?, ?)").run(repo, i + 1, `queue:${repo}`, T0, T0, T0);
   }
-  const passOf = (late: boolean) => async (): Promise<string[]> => {
+  const passOf = (late: boolean, at: string) => async (): Promise<string[]> => {
     const passed: string[] = [];
     const merge = { run: async (_db: unknown, repo: string) => { passed.push(repo); await new Promise((r) => setTimeout(r, 1)); return { events: [], batches: [] }; } } as never;
-    await mergeStep(w.db, T1, { querier: null, merge }, { timeUp: async () => late });
+    await mergeStep(w.db, at, { querier: null, merge }, { timeUp: async () => late });
     return passed;
   };
-  const late = await passOf(true)();
+  const late = await passOf(true, T1)();
   assert.ok(late.length <= MERGE_PASSES_AT_ONCE && late.length < repos.length, `${late.length} of ${repos.length} repos passed once time was up`);
   assert.equal(await mergeWork(w.db, T1, { queues: true, ci: false }), true);
-  const all = await passOf(false)();
+  // A repo passed is due again once its queue's poll comes round.
+  const all = await passOf(false, new Date(Date.parse(T1) + QUEUE_POLL_MS + 1000).toISOString())();
   assert.deepEqual([...all].sort(), repos, "with time left every due repo is passed");
 });
 

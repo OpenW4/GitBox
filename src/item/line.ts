@@ -210,14 +210,18 @@ function queueSaid(close: QueueWait | undefined): Draft {
   const head = t("Waiting in the landing queue for the next car");
   if (!close) return said(t("Waiting in the landing queue for the next car; ends when a car takes it."), head);
   if (close.kind === "unreadable") {
-    return said(t("Waiting in the landing queue: cars are built without it because {why}; AutoCraft reads its head again at {until}; a new head ends it.", { why: close.why, until: when(close.until) }), t("Waiting in the landing queue: its head could not be read"));
+    const line = close.until
+      ? t("Waiting in the landing queue: cars are built without it because {why}; AutoCraft reads its head again at {until}; a new head ends it.", { why: close.why, until: when(close.until) })
+      : t("Waiting in the landing queue: cars are built without it because {why}; a new head or a new AutoCraft release ends it.", { why: close.why });
+    return said(line, t("Waiting in the landing queue: its head could not be read"));
   }
   if (close.kind === "resolution") {
     return said(t("Waiting in the landing queue: its changes conflict with #{n}'s, whose conflict resolution comes first; ends when that resolution is in a car or its task ended, and its own is asked.", { n: close.behind }), t("Waiting in the landing queue for #{n}'s conflict resolution", { n: close.behind }));
   }
   const what = close.kind === "quiet" ? t("a quiet time after the last approval") : close.kind === "hold" ? t("the oldest PR's hold limit")
     : close.kind === "pace" ? t("the pace between cars") : close.kind === "value" ? t("enough PRs to be worth a car")
-    : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved") : t("a running car to finish");
+    : close.kind === "repin" ? t("the repin of the car ahead") : close.kind === "red" ? t("the failed car ahead to be resolved")
+    : close.kind === "publish" ? t("cars to publish again: a new AutoCraft release, a move of the default branch or a newly queued PR") : t("a running car to finish");
   return close.until
     ? said(t("Waiting in the landing queue for the next car; it waits for {what}, until {until}; ends when a car takes it.", { what, until: when(close.until) }), head)
     : said(t("Waiting in the landing queue for the next car; it waits for {what}; ends when a car takes it.", { what }), head);
@@ -349,8 +353,10 @@ function waitDraft(wait: Wait): Draft {
           const reviewer = d.reviewer ?? t("A reviewer");
           if (d.takeoverAt && d.proof) {
             const at = `${d.takeoverAt.slice(0, 10)} ${d.takeoverAt.slice(11, 16)} UTC`;
-            return shown(said(t("The check of the changes {reviewer} requested could not run; it runs again at {at}, and AutoCraft dismisses the review once each one is proven. Ends sooner when they approve, the review is dismissed, or they send a command on the item.", { reviewer, at }),
-              t("{reviewer} requested changes; AutoCraft checks for them again at {at}", { reviewer, at })));
+            // Publicly without the time, which moves at every retry.
+            return said(t("The check of the changes {reviewer} requested could not run; it runs again at {at}, and AutoCraft dismisses the review once each one is proven. Ends sooner when they approve, the review is dismissed, or they send a command on the item.", { reviewer, at }),
+              t("{reviewer} requested changes; AutoCraft checks for them again at {at}", { reviewer, at }),
+              t("{reviewer} requested changes", { reviewer }));
           }
           if (d.takeoverAt) {
             const at = `${d.takeoverAt.slice(0, 10)} ${d.takeoverAt.slice(11, 16)} UTC`;

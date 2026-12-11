@@ -17,7 +17,7 @@ import { budgetLine, PACE_MAX_WAIT_MS, pipelineWriteWaits } from "../github/writ
 import { defaultPerDay, lanesInOrder, limitSteps, RETRY_DEADLINE_MIN_MS, zeroOnlySteps } from "../stages/registry.ts";
 import { EVAL_EVERY_MS, evalRepo } from "../eval/schedule.ts";
 import { GROOM_MAX_FAILURES, GROOM_SWEEP_MS } from "../groom/schedule.ts";
-import { loadGroomMarks, loadReposWithDueRefs, loadReposWithNewMerges } from "../data/groom/index.ts";
+import { loadGroomDue } from "../data/groom/index.ts";
 import { checkRequest, JobError, now } from "./jobs.ts";
 import { jobFailureDependency, progressThisRun, RETRY_TRIES_MAX, retryVerdict } from "./retry-on.ts";
 import { codeChangedAt, coreHealthOf, loadCoreHealth } from "./core-health.ts";
@@ -67,6 +67,11 @@ export type Candidate = {
    * that handled nothing is not queued again for this candidate until it changes.
    */
   input?: string;
+  /**
+   * The lane's last say, asked only once the candidate passed every gate, in candidate order: false leaves it out. A lane that shares
+   * an allowance among its candidates spends it here, so a candidate the gates hold back takes none of it.
+   */
+  admit?: () => boolean;
 };
 /** A lane of support work. `detect` lists the jobs that have work, best first. */
 export type Lane = {
@@ -136,9 +141,10 @@ const hhmm = (ms: number): string => `${new Date(ms).toISOString().slice(11, 16)
 const repoOf = (c: { params: Params }): string | null => (typeof c.params.repo === "string" ? c.params.repo : null);
 
 /** The repos whose GitHub write budget has room now; the others push a wake time and a note for `step`. */
-async function withWriteRoom(db: Db, ctx: PlanCtx, step: string, action: string, repos: string[]): Promise<string[]> {
+async function withWriteRoom(db: Db, ctx: PlanCtx, step: string, action: string, repos: string[], read?: Map<string, number>): Promise<string[]> {
   const t = Date.now();
-  const waits = await pipelineWriteWaits(db, action, repos, t);
+  // `read`: the waits of a superset of `repos`, read beside the lane's other reads.
+  const waits = read ?? await pipelineWriteWaits(db, action, repos, t);
   return repos.filter((repo) => {
     const wait = waits.get(repo);
     if (wait === undefined) return false;
@@ -194,33 +200,46 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
       // Only repos with an item due for labels.
       if (!ctx.tracked.length) return [];
       // loadTriage with the pipeline's refusal check, without the ordering triageDue reads items for.
-      const due = new Map<string, { run: string | null; items: [number, string[], string | null][]; person: boolean; auto: number }>();
-      for (const { facts, actions } of await loadTriage(db)) {
+      const due = new Map<string, { run: string | null; items: [number, string[], string | null][]; person: number; auto: number }>();
+      const { labelRoom } = await import("../labels/github.ts");
+      const [triage, waits, { room, next }, { inputs }] = await db.together(() => Promise.all([loadTriage(db), pipelineWriteWaits(db, "labels-apply", ctx.tracked), labelRoom(db), readsOf(db)]));
+      for (const { facts, actions } of triage) {
         for (const a of actions) {
           if (a.kind !== "label" || triageRefusal(facts, a, "pipeline") !== null) continue;
           const add = Array.isArray(a.params?.add) ? (a.params.add as unknown[]).map(String) : [];
-          const d = due.get(facts.repo) ?? due.set(facts.repo, { run: facts.run, items: [], person: false, auto: 0 }).get(facts.repo)!;
+          const d = due.get(facts.repo) ?? due.set(facts.repo, { run: facts.run, items: [], person: 0, auto: 0 }).get(facts.repo)!;
           d.items.push([facts.number, add, facts.updatedAt]);
-          if (facts.person) d.person = true;
+          if (facts.person) d.person++;
           else d.auto++;
         }
       }
-      // Label pacing (registry LABEL_AUTO_PER_HOUR): with the hour's room used up only repos with an item a person started get a
-      // job; the rest wait for the next hour, whose start is part of the input while items wait, so a job runs again then.
-      // Only the items of repos that can get a job count against the room: tracked repos whose write budget has room.
-      const { labelRoom } = await import("../labels/github.ts");
-      const jobRepos = await withWriteRoom(db, ctx, "labels-apply", "labels-apply", ctx.tracked.filter((repo) => due.has(repo)));
+      // Label pacing (registry LABEL_AUTO_PER_HOUR): the hour's room goes to the repos in the order their jobs run (one at a time,
+      // mutex "labels"), after what the queued and running labels jobs will spend of it: each labels its repo's due items, a person's
+      // at once and the rest while room is left, and every label written counts. A repo with only items no person started gets a job
+      // only while room is left for it, so no job starts that finds the room spent; the rest wait for the next hour, whose start is
+      // part of the input while items wait, and the planner wakes then. Only tracked repos whose write budget has room take part.
+      const jobRepos = await withWriteRoom(db, ctx, "labels-apply", "labels-apply", ctx.tracked.filter((repo) => due.has(repo)), waits);
+      let left = room;
+      for (const j of inputs.live) if (j.step === "labels-apply" && j.repo !== null && due.has(j.repo)) left -= due.get(j.repo)!.person + due.get(j.repo)!.auto;
       const auto = jobRepos.reduce((n, repo) => n + due.get(repo)!.auto, 0);
-      const { room, next } = auto ? await labelRoom(db) : { room: Infinity, next: 0 };
       const capped = room < auto;
       if (capped) {
         ctx.wake.push(next);
         ctx.notes["labels-apply"] ??= `Label pacing: ${auto - room} labels on items no person started wait for the hourly cap until ${hhmm(next)}`;
       }
-      return jobRepos.filter((repo) => room > 0 || due.get(repo)!.person).map((repo) => {
+      return jobRepos.map((repo) => {
         const d = due.get(repo)!;
         const input = JSON.stringify({ run: d.run, items: [...d.items].sort((x, y) => x[0] - y[0]), ...(capped ? { hour: next } : {}) });
-        return { step: "labels-apply", params: { repo }, input };
+        const admit = (): boolean => {
+          if (!d.person && left <= 0) {
+            ctx.wake.push(next);
+            ctx.notes["labels-apply"] ??= `Label pacing: the hour's room goes to the labels jobs queued or running; the rest wait until they end or ${hhmm(next)}`;
+            return false;
+          }
+          left -= d.person + d.auto;
+          return true;
+        };
+        return { step: "labels-apply", params: { repo }, input, admit };
       });
     },
   },
@@ -231,8 +250,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     extra: async () => String(Math.floor(Date.now() / 3_600_000)),
     detect: async (db, ctx) => {
       if (!ctx.tracked.length) return [];
-      const marks = await loadGroomMarks(db);
-      const [merged, due] = await Promise.all([loadReposWithNewMerges(db, ctx.tracked, marks), loadReposWithDueRefs(db, GROOM_MAX_FAILURES)]);
+      const [{ marks, merged, due }, waits] = await db.together(() => Promise.all([loadGroomDue(db, ctx.tracked, GROOM_MAX_FAILURES), pipelineWriteWaits(db, "groom-comment", ctx.tracked)]));
       const t = Date.now();
       const sweeps = new Set<string>(), repos: string[] = [];
       for (const repo of ctx.tracked) {
@@ -241,7 +259,7 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
         if (next <= t) sweeps.add(repo); else ctx.wake.push(next);
         if (sweeps.has(repo) || merged.has(repo) || due.has(repo)) repos.push(repo);
       }
-      return (await withWriteRoom(db, ctx, "groom", "groom-comment", repos)).map((repo) => ({ step: "groom", params: { repo, sweep: sweeps.has(repo) ? "yes" : "no" } }));
+      return (await withWriteRoom(db, ctx, "groom", "groom-comment", repos, waits)).map((repo) => ({ step: "groom", params: { repo, sweep: sweeps.has(repo) ? "yes" : "no" } }));
     },
   },
   {
@@ -256,12 +274,12 @@ const LANE_CODE: Omit<Lane, "steps">[] = [
     detect: async (db, ctx) => {
       const repo = await evalRepo(db);
       if (!repo) return [];
-      const held = await loadCrashHold(db, "eval");
+      const [held, lastPerStep] = await db.together(() => Promise.all([loadCrashHold(db, "eval"), loadLastJobPerStep(db, ["eval"])]));
       if (held !== null) {
         ctx.notes.eval = `eval job ${held} hit the runner's crash limit; no eval is queued until an operator acknowledges its warning`;
         return [];
       }
-      const last = (await loadLastJobPerStep(db, ["eval"])).get("eval");
+      const last = lastPerStep.get("eval");
       const due = last ? Date.parse(last.requested_at) + EVAL_EVERY_MS : 0;
       if (due > Date.now()) { ctx.wake.push(due); return []; }
       return [{ step: "eval", params: { repo } }];
@@ -757,7 +775,7 @@ async function detectPass(db: Db, opts: PlanOptions, steps: Map<string, StepDef>
         const repo = repoOf(c);
         if (repo !== null && !scope.has(repo)) { note(c.step, "outside the pipeline scope"); continue; }
         const g = await gate(c.step, c.params, lane, c.poll, false, c.input);
-        if (!g) continue;
+        if (!g || (c.admit && !c.admit())) continue;
         const params: Params = { ...c.params, ...(g.limit === undefined ? {} : { limit: g.limit }) };
         proposals.push({ lane: lane.name, step: c.step, params, fp: await fingerprintOf(db, lane, c.step, c.params, seqs, c.input) });
         if (++taken >= Math.max(PROPOSALS_PER_LANE, Math.min(cap, 16))) break;
