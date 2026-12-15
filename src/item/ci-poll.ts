@@ -3,8 +3,9 @@
 // emits `checks-changed` (src/github/pr-checks.ts saveChecks), so the reducer re-reads the item; its facts make the
 // no-new-failures comparison while main is red. A mergeable state that became known emits `mergeable-changed`.
 import type { Db } from "../db/index.ts";
-import type { Querier } from "../mirror.ts";
-import { CHECKS_PER_QUERY, parseChecks, prChecksFields, refreshChecks, saveChecks, type Overall, type PrChecks } from "../github/pr-checks.ts";
+import { Transient, type Querier } from "../mirror.ts";
+import { isRateLimited } from "../github/unsent.ts";
+import { CHECKS_PER_QUERY, checksPerQuery, checksQueryTimedOut, learnContexts, parseChecks, prChecksFields, refreshChecks, saveChecks, type Overall, type PrChecks } from "../github/pr-checks.ts";
 import { ciReadRows, type CiReadRow } from "../data/item/index.ts";
 import { SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 import { perAlias, type Answer, type Field } from "../github/aliased.ts";
@@ -119,26 +120,30 @@ type Part = { repo: string; numbers: number[]; field: Field };
 const readAt = (r: { fetchedAt?: string | null }): number => (r.fetchedAt == null ? -Infinity : Date.parse(r.fetchedAt));
 
 /**
- * The queries of one CI read: each repo's due PRs in parts of at most CHECKS_PER_QUERY, packed into queries of at most
- * CHECKS_PER_QUERY PRs, so most minutes need one query whatever the number of repos. The repos come in the order of their
+ * The queries of one CI read: each repo's due PRs in parts of at most `perQuery(repo)` (checksPerQuery: fewer for a repo whose
+ * heads carry many checks), packed into queries that each hold at most one query's worth, a part taking its PRs' share of its
+ * repo's size, so most minutes need one query whatever the number of repos. The repos come in the order of their
  * oldest due reading, then by name: a read cut short at time-up (readCi) leaves the repos it did not reach first for the next
  * one, so no repo waits behind the same first query job after job. A repo whose field cannot be built (no known owner) comes
  * back in `failed`.
  */
-export function readPlan(due: ReadonlyMap<string, readonly { number: number; fetchedAt?: string | null }[]>): { queries: Part[][]; failed: Map<string, string> } {
+export function readPlan(due: ReadonlyMap<string, readonly { number: number; fetchedAt?: string | null }[]>, perQuery: (repo: string) => number = () => CHECKS_PER_QUERY): { queries: Part[][]; failed: Map<string, string> } {
   const queries: Part[][] = [];
   const failed = new Map<string, string>();
-  let size = CHECKS_PER_QUERY;
+  // The share of the last query still free; the tolerance keeps parts that fill it exactly from opening another.
+  let free = 0;
   const oldest = new Map([...due].map(([repo, rows]) => [repo, Math.min(...rows.map(readAt))]));
   for (const [repo, rows] of [...due].sort(([a], [b]) => oldest.get(a)! - oldest.get(b)! || a.localeCompare(b))) {
     const numbers = rows.map((r) => r.number);
-    for (let i = 0; i < numbers.length; i += CHECKS_PER_QUERY) {
-      const part = numbers.slice(i, i + CHECKS_PER_QUERY);
+    const size = Math.max(1, perQuery(repo));
+    for (let i = 0; i < numbers.length; i += size) {
+      const part = numbers.slice(i, i + size);
       let field: Field;
       try { field = checksField(repo, part); } catch (e) { failed.set(repo, e instanceof Error ? e.message : String(e)); break; }
-      if (size + part.length > CHECKS_PER_QUERY) { queries.push([]); size = 0; }
+      const share = part.length / size;
+      if (share > free + 1e-9) { queries.push([]); free = 1; }
       queries[queries.length - 1]!.push({ repo, numbers: part, field });
-      size += part.length;
+      free -= share;
     }
   }
   return { queries, failed };
@@ -168,7 +173,7 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
   const due = await ciReadDue(db, now);
   if (!due.size) return [];
   const q = querier();
-  const { queries, failed } = readPlan(due);
+  const { queries, failed } = readPlan(due, (repo) => checksPerQuery(db, repo));
   const read = new Map<string, PrChecks[]>();
   const left = new Set<string>();
   let sent = queries.length;
@@ -192,6 +197,8 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
     try {
       answers = await perAlias(q, parts.map((p) => p.field));
     } catch (e) {
+      // GitHub gave up on the query: its repos' next reads are asked in smaller parts.
+      if (e instanceof Transient && !isRateLimited(e)) for (const repo of new Set(parts.map((p) => p.repo))) checksQueryTimedOut(db, repo);
       for (const p of parts) addError(failed, p.repo, e instanceof Error ? e.message : String(e));
       continue;
     }
@@ -199,6 +206,7 @@ export async function readCi(db: Db, querier: () => Querier, now: string, log: (
       const a = answers[k]!;
       if ("error" in a) { addError(failed, p.repo, a.error); return; }
       const parsed = parseChecks(p.repo, (a.node ?? {}) as Parameters<typeof parseChecks>[1]);
+      learnContexts(db, p.repo, parsed);
       read.set(p.repo, [...(read.get(p.repo) ?? []), ...parsed]);
       // A PR GitHub gave no node for (null, or the repository itself null) has no reading: its repo's pass says so.
       const got = new Set(parsed.map((c) => c.number));

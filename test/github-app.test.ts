@@ -3,6 +3,7 @@
 // nowhere else, the state nonce works once, only operators reach the page's
 // API, and app sign-in keeps the user's token sealed in user_tokens.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
@@ -11,13 +12,15 @@ import { join } from "node:path";
 import { after, afterEach, before, describe, test } from "node:test";
 import { addLogin } from "../src/access.ts";
 import { loadConfig } from "../src/dash/server/config.ts";
-import { sha256hex, TokenBox } from "../src/dash/server/crypto.ts";
+import { pkceChallenge, sha256hex, TokenBox } from "../src/dash/server/crypto.ts";
 import { AppKeys } from "../src/github/app-keys.ts";
 import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import type { Route } from "../src/dash/types.ts";
+import { dbEnv } from "../src/db/open.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { testDatabase } from "./test-db.ts";
 import * as kx from "../src/db/kx.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -483,4 +486,82 @@ describe("github app registration", () => {
     assert.ok(!JSON.stringify(await db.all(db.k.selectFrom("audit").select(kx.cols("audit")))).includes(CLIENT_SECRET));
     assert.equal((await boss.json("/api/admin/github-app/remove", {})).status, 409);
   });
+});
+
+test("an installation with only a GitHub App signs in and restarts using its stored keys", async (t) => {
+  const database = await testDatabase();
+  t.after(database.close);
+  const local = await database.open({ app: true });
+  await addLogin(local, "cli", "app-operator", "operator", null, 285);
+  const file = join(dir, "app-only-secrets.json");
+  const session_key = "a".repeat(43);
+  writeFileSync(file, JSON.stringify({
+    session_key, github_app_id: "4242", github_app_slug: "autocraft-test", github_app_private_key: PEM,
+    github_app_client_id: "Iv1.test", github_app_client_secret: CLIENT_SECRET,
+  }), { mode: 0o600 });
+  const env = dbEnv(database.target, {
+    HOME: process.env.HOME,
+    AUTOCRAFT_SECRETS_FILE: file, AUTOCRAFT_LISTEN: "127.0.0.1:0", AUTOCRAFT_BASE_URL: "https://dash.example",
+  });
+  const start = () => startServer({ config: loadConfig(env), db: local, githubApi: `http://127.0.0.1:${(github.address() as AddressInfo).port}` });
+  await assert.rejects(start, /autocraft-server identity app/);
+  const identity = (value: "box" | "app"): string => execFileSync(process.execPath, ["src/cli.ts", "identity", value], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  assert.match(identity("box"), /already box/);
+  assert.match(identity("app"), /identity app/);
+  assert.throws(() => identity("box"), /OAuth App/);
+
+  const fetchReal = globalThis.fetch;
+  let pkce = "";
+  t.mock.method(globalThis, "fetch", async (url: string | URL, init?: RequestInit) => {
+    const target = new URL(url);
+    if (target.hostname === "127.0.0.1") return await fetchReal(url, init);
+    if (target.href === "https://github.com/login/oauth/access_token") {
+      const body = init?.body;
+      assert.ok(body instanceof URLSearchParams);
+      assert.equal(body.get("client_id"), "Iv1.test");
+      assert.equal(body.get("client_secret"), CLIENT_SECRET);
+      assert.equal(body.get("code"), "fixture-code");
+      assert.equal(pkceChallenge(body.get("code_verifier")!), pkce);
+      return Response.json({ access_token: "fixture-access" });
+    }
+    assert.equal(target.href, "https://api.github.com/user");
+    assert.equal(new Headers(init?.headers).get("authorization"), "Bearer fixture-access");
+    return Response.json({ login: "app-operator", id: 285 });
+  });
+
+  const first = await start();
+  const signed = new Client(first.url);
+  try {
+    const authorize = await signed.req("/auth/signin?return_to=/admin/github-app");
+    assert.equal(authorize.status, 303);
+    const dest = new URL(authorize.headers.get("location")!);
+    assert.equal(dest.searchParams.get("client_id"), "Iv1.test");
+    assert.equal(dest.searchParams.get("redirect_uri"), "https://dash.example/auth/callback");
+    assert.equal(dest.searchParams.has("scope"), false);
+    pkce = dest.searchParams.get("code_challenge")!;
+    const callback = await signed.req(`/auth/callback?${new URLSearchParams({ code: "fixture-code", state: dest.searchParams.get("state")! })}`);
+    assert.equal(callback.headers.get("location"), "/admin/github-app");
+    assert.equal(await (await signed.req("/api/me")).json().then((r) => r.login), "app-operator");
+    assert.equal((await signed.json("/api/admin/github-app/identity", { identity: "box" })).status, 409);
+    assert.equal((await signed.json("/api/admin/github-app/links", { org: "glasswing" })).status, 409);
+    assert.equal((await signed.req("/auth/setup")).status, 503);
+    assert.equal((await signed.req("/auth/github-app/setup?installation_id=7")).headers.get("location"), "/admin/github-app");
+  } finally {
+    await first.close();
+  }
+
+  writeFileSync(file, JSON.stringify({ session_key }));
+  const restarted = await start();
+  try {
+    signed.origin = restarted.url;
+    const me = await signed.req("/api/me");
+    assert.equal((await me.json()).login, "app-operator");
+    const authorize = await new Client(restarted.url).req("/auth/signin");
+    assert.equal(new URL(authorize.headers.get("location")!).searchParams.get("client_id"), "Iv1.test");
+  } finally {
+    await restarted.close();
+  }
+
+  writeFileSync(file, JSON.stringify({ session_key: "b".repeat(43) }));
+  await assert.rejects(start, /GitHub App keys/);
 });

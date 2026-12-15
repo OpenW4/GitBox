@@ -1,12 +1,12 @@
-// The three limits, from the settings snapshot of the unit of work (a read of the settings table when there is none).
+// The two daily budgets, from the settings snapshot of the unit of work (a read of the settings table when there is none).
 import type { Db } from "../../db/index.ts";
 import { readConfig, type Config } from "../control/index.ts";
 import type { OutsideLimits } from "./types.ts";
 
-export const LIMIT_KEYS = ["outside_prs_per_day", "outside_issues_per_day", "outside_surge_per_hour"] as const;
-export const KEY_OF = { prsPerDay: LIMIT_KEYS[0], issuesPerDay: LIMIT_KEYS[1], surgePerHour: LIMIT_KEYS[2] } as const;
+export const LIMIT_KEYS = ["outside_prs_per_day", "outside_issues_per_day"] as const;
+export const KEY_OF = { prsPerDay: LIMIT_KEYS[0], issuesPerDay: LIMIT_KEYS[1] } as const;
 
-const of = (c: Config): OutsideLimits => ({ prsPerDay: c.outsidePrsPerDay, issuesPerDay: c.outsideIssuesPerDay, surgePerHour: c.outsideSurgePerHour });
+const of = (c: Config): OutsideLimits => ({ prsPerDay: c.outsidePrsPerDay, issuesPerDay: c.outsideIssuesPerDay });
 
 /** Inside `withConfig` no statement; outside it one read that joins the caller's `together` wave. */
 export async function limitsOf(db: Db): Promise<OutsideLimits> {

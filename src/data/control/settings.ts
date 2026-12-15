@@ -213,7 +213,6 @@ export const SETTINGS = {
   whitelistMinMergeRate: reg("whitelist_min_merge_rate", "float", 0.6, { owner: "intake" }, (r) => Number(r ?? 0.6)),
   outsidePrsPerDay: reg("outside_prs_per_day", "int", 5, { owner: "intake" }, (r) => intIn(r, 0, Infinity, 5)),
   outsideIssuesPerDay: reg("outside_issues_per_day", "int", 5, { owner: "intake" }, (r) => intIn(r, 0, Infinity, 5)),
-  outsideSurgePerHour: reg("outside_surge_per_hour", "int", 30, { owner: "intake" }, (r) => intIn(r, 0, Infinity, 30)),
   warmMinIntervalMinutes: reg("warm_min_interval_minutes", "int", 15, { owner: "build" }, (r) => intIn(r, 0, 24 * 60, 15)),
   warmRepos: reg<string[]>("warm_repos", "json", [], { owner: "build" }, (r) => strings(jsonOf(r ?? "[]")).sort()),
   warmReposExcluded: reg<string[]>("warm_repos_excluded", "json", [], { owner: "build" }, (r) => strings(jsonOf(r ?? "[]")).sort()),

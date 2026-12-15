@@ -310,7 +310,7 @@ function interimState(i: Intent): State {
   return i.row.goal === null ? "idle" : "working";
 }
 
-/** The stage_trips stages of the old core's push steps and its merge; only the outside-surge breaker has a writer in the new core. */
+/** The stage_trips stages of the old core's push steps and its merge. */
 const OLD_STAGES = ["fixup", "cifix", "implement", "fixissue", "merge"];
 
 /** Whether a stage_trips key (`<stage>` or `<stage>:<repo>`) is a breaker of the old core's push stages or merge. */

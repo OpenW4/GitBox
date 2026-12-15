@@ -50,8 +50,9 @@ export async function addToken(db: Db, row: NewToken): Promise<McpTokenRow | nul
   const values = {
     login: row.login, token_hash: row.hash, label: row.label, kind: row.kind, can_answer: row.scopes.canAnswer ? 1 : 0,
     can_agent: runner && row.scopes.canAgent ? 1 : 0, can_run: runner ? 1 : 0, created_at: now, expires_at: row.expiresAt, parent_id: row.parentId ?? null,
+    task_runner: runner && row.taskRunner ? 1 : 0,
   };
-  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text", parent_id: "bigint" } as const;
+  const types = { login: "citext", token_hash: "text", label: "text", kind: "text", can_answer: "bigint", can_agent: "bigint", can_run: "bigint", created_at: "text", expires_at: "text", parent_id: "bigint", task_runner: "bigint" } as const;
   const names = Object.keys(types);
   const inserted = await q.get(k.insertInto("mcp_tokens").columns(names)
     .expression((eb: any) => eb.selectFrom(kx.valuesTable(db, [values], types, "v")).select(names.map((n) => `v.${n}`))
@@ -143,8 +144,9 @@ export async function endAnswerTokens(db: Db, login: Login): Promise<number> {
 export async function loadCaller(db: Db, hash: string): Promise<McpCaller | null> {
   const q = queryDb(db);
   const nowMs = Date.now();
-  const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login")
-    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "a.role", "a.workspaces", "a.workspaces_off"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
+  // The status row's report time (runners.remote_helpers) tells a Task Runner from a CLI login (taskRunnerOf).
+  const row = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("access as a", "a.login", "t.login").leftJoin("remote_helpers as h", "h.token_id", "t.id")
+    .select([...TOKEN_COLS.map((c) => `t.${c}` as const), "t.task_runner", "h.reported_at", "a.role", "a.workspaces", "a.workspaces_off"]).where("t.token_hash", "=", hash).where("t.expires_at", ">", iso(nowMs)).where("t.restricted", "=", 0));
   if (!row) return null;
   if (!row.last_used_at || nowMs - Date.parse(row.last_used_at) > TOUCH_EVERY) {
     await q.run(q.k.updateTable("mcp_tokens")
@@ -219,7 +221,7 @@ export async function approveRunnerLoginRestricted(db: Db, login: Login, discord
     if (had) await q.run(q.k.deleteFrom("mcp_tokens").where("id", "=", had.id));
     const token = await q.get(q.k.insertInto("mcp_tokens").values({
       login, token_hash: r.secret_hash, label: r.label, kind: "runner", can_answer: 0, can_agent: 0, can_run: 1, created_at: iso(nowMs),
-      expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, discord_user: discordUser, discord_guild: held.guild, discord_roles: heldRoles(held.roles), discord_user_sealed: held.userSealed,
+      expires_at: iso(nowMs + RUNNER_TOKEN_TTL), parent_id: null, restricted: 1, task_runner: 1, discord_user: discordUser, discord_guild: held.guild, discord_roles: heldRoles(held.roles), discord_user_sealed: held.userSealed,
     // A conflict target repeats a partial index's predicate as written there: a bound value does not match it.
     }).onConflict((oc) => oc.column("login").where("restricted", "=", kx.literal(1)).where("kind", "=", kx.literal("runner")).doNothing()).returning(TOKEN_COLS));
     if (!token) return "taken";
@@ -361,7 +363,7 @@ export async function approveRunnerLogin(db: Db, approver: string, code: string,
     const r = await loadPendingLogin(db, code, o.nowMs);
     if (!r) return null;
     o.checkAddress(r);
-    const token = await addToken(db, { login: approver, hash: r.secret_hash, label: o.label ?? r.label, kind: "runner", scopes: o.scopes, expiresAt: iso(o.nowMs + RUNNER_TOKEN_TTL) });
+    const token = await addToken(db, { login: approver, hash: r.secret_hash, label: o.label ?? r.label, kind: "runner", scopes: o.scopes, taskRunner: Number(r.want_runner) === 1, expiresAt: iso(o.nowMs + RUNNER_TOKEN_TTL) });
     if (!token) throw new TokenLimitError("runner");
     await q.run(q.k.updateTable("runner_logins").set({ state: "approved", login: approver, token_id: token.id }).where("id", "=", r.id));
     return { token, machine: r.machine, ip: r.ip };

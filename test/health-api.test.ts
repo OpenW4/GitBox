@@ -19,7 +19,7 @@ test("health lists a failing sync, a tripped breaker and failed jobs, and hides 
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "secretcraft" }]).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.updateTable("tracked_repos").set({ pipeline: 1 }));
   for (const m of [30, 20, 10]) await db.run(db.k.insertInto("sync_runs").values({ started_at: at(m), ended_at: at(m - 1), mode: "full", items: 0, error: "HTTP 502 from GitHub" }));
-  await db.run(db.k.insertInto("stage_trips").values({ stage: "outside-surge", reason: "40 new items from outside authors in an hour, most in secretcraft", tripped_at: at(5), active: 1, evidence: "[\"secretcraft#3\"]" }));
+  await db.run(db.k.insertInto("stage_trips").values({ stage: "merge:photocraft", reason: "the post-merge review found a defect shared with secretcraft", tripped_at: at(5), active: 1, evidence: "[\"secretcraft#3\"]" }));
   for (const repo of ["photocraft", "secretcraft"]) await db.run(db.k.insertInto("jobs").values({ step: "opus-review", params: "{}", requested_by: "pipeline", requested_at: at(4), state: "failed", started_at: at(4), ended_at: at(2), error: "exit 1", repo }));
 
   const op = await health(db, req("operator"));

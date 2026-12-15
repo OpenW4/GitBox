@@ -4,7 +4,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { Ref } from "../keys.ts";
 import { loadOverrides, loadOwnLogins } from "../access/index.ts";
-import { addAudit, loadTrip, saveSettings, tripStage } from "../control/index.ts";
+import { addAudit, saveSettings } from "../control/index.ts";
 import { loadAuthorHistory, loadAuthorIds } from "../mirror/index.ts";
 import { reviewBots } from "../../github/bots.ts";
 import { loadCandidates } from "./candidates.ts";
@@ -12,27 +12,25 @@ import { DAY_MS } from "./constants.ts";
 import { KEY_OF, limitsOf, ruleOf } from "./limits.ts";
 import { authorKey } from "./constants.ts";
 import { computeHolds, holdAuthors, parseOutsideLimits } from "./pure.ts";
-import { OUTSIDE_SURGE, OutsideError, type Hold, type HoldInput, type OutsideLimits, type WhitelistPolicy } from "./types.ts";
+import { OutsideError, type Hold, type HoldInput, type OutsideLimits, type WhitelistPolicy } from "./types.ts";
 
 /**
- * Recomputes the holds from the items created in the last 24 hours (and, while the surge breaker is tripped, from an hour before
- * its trip), evaluates the surge breaker and writes `outside_holds` as a difference. Reads: 1 wave (the candidates, the current
- * holds, the breaker) plus 1 more when an author's whitelist standing is needed; write: one transaction (trip, admissions, holds).
+ * Recomputes the holds from the items created in the last 24 hours and writes `outside_holds` as a difference. Reads: 1 wave (the
+ * candidates, the current holds) plus 1 more when an author's whitelist standing is needed; write: one transaction (admissions, holds).
  * `whitelist` is the pure policy of `src/whitelist.ts`. Never calls GitHub or a model.
  */
-export async function recomputeHolds(db: Db, opts: { now?: number; whitelist: WhitelistPolicy; /** Our logins, when the caller read them. */ own?: ReadonlySet<string> }): Promise<{ holds: Hold[]; tripped: boolean; wakeAt: number | null }> {
+export async function recomputeHolds(db: Db, opts: { now?: number; whitelist: WhitelistPolicy; /** Our logins, when the caller read them. */ own?: ReadonlySet<string> }): Promise<{ holds: Hold[]; wakeAt: number | null }> {
   const now = opts.now ?? Date.now();
   const nowIso = new Date(now).toISOString();
   const q = queryDb(db);
   const limits = await limitsOf(db);
-  const on = limits.prsPerDay > 0 || limits.issuesPerDay > 0 || limits.surgePerHour > 0;
+  const on = limits.prsPerDay > 0 || limits.issuesPerDay > 0;
   const own = on ? [...opts.own ?? await loadOwnLogins(db)].map((l) => l.toLowerCase()) : [];
-  const [rows, have, trip] = await db.together(() => Promise.all([
-    on ? loadCandidates(db, { dayAgo: new Date(now - DAY_MS).toISOString(), surge: limits.surgePerHour > 0, own, bots: reviewBots() }) : Promise.resolve([]),
+  const [rows, have] = await db.together(() => Promise.all([
+    on ? loadCandidates(db, { dayAgo: new Date(now - DAY_MS).toISOString(), own, bots: reviewBots() }) : Promise.resolve([]),
     q.all(q.k.selectFrom("main.outside_holds").select(["repo", "number", "author", "kind", "reason"]).$narrowType<{ kind: Hold["kind"]; reason: Hold["reason"] }>()),
-    loadTrip(db, OUTSIDE_SURGE),
   ]));
-  const input: HoldInput = { rows, limits, nowMs: now, trip: trip ? { active: trip.active, trippedAt: trip.trippedAt, clearedAt: trip.clearedAt } : null, whitelisted: new Set() };
+  const input: HoldInput = { rows, limits, nowMs: now, whitelisted: new Set() };
   const authors = holdAuthors(input);
   if (authors.length) {
     const logins = [...new Set(authors.map((a) => a.login))];
@@ -46,9 +44,8 @@ export async function recomputeHolds(db: Db, opts: { now?: number; whitelist: Wh
   const wanted = new Map(res.holds.map((h) => [key(h), h]));
   const gone = have.filter((h) => !wanted.has(key(h))).map((h): [string, number] => [h.repo, h.number]);
   const changed = res.holds.filter((h) => { const o = had.get(key(h)); return !o || o.author !== h.author || o.kind !== h.kind || o.reason !== h.reason; });
-  if (res.tripSurge || res.admissions.length || gone.length || changed.length) {
+  if (res.admissions.length || gone.length || changed.length) {
     await db.write(async () => {
-      if (res.tripSurge) await tripStage(db, [{ key: OUTSIDE_SURGE, reason: res.tripSurge.reason, evidence: res.tripSurge.evidence, at: nowIso }]);
       for (const part of kx.batches(res.admissions.map((a) => ({ ...a, at: nowIso }))))
         await q.run(q.k.insertInto("main.outside_admitted").values(part).onConflict((oc) => oc.doNothing()));
       for (const part of kx.chunks(gone)) await q.run(q.k.deleteFrom("main.outside_holds").where(kx.refIn(db, "outside_holds", part)));
@@ -56,7 +53,7 @@ export async function recomputeHolds(db: Db, opts: { now?: number; whitelist: Wh
         await q.run(q.k.insertInto("main.outside_holds").values(part).onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet(kx.excluded(["author", "kind", "reason"]))));
     });
   }
-  return { holds: res.holds, tripped: !!res.tripSurge || !!trip?.active, wakeAt: res.wakeAt };
+  return { holds: res.holds, wakeAt: res.wakeAt };
 }
 
 /** Moves the held refs to `outside_released` and audits one row per item; throws 409 when `refs` is non-empty and none was held. Returns how many. */
@@ -90,7 +87,7 @@ async function settle(db: Db, by: string, rows: { repo: string; number: number }
   await addAudit(db, audit);
 }
 
-/** Stores the three numbers (0 turns a protection off) and audits the change with the `abuse-limits` action; nothing is written when none changed. */
+/** Stores the two numbers (0 turns a budget off) and audits the change with the `abuse-limits` action; nothing is written when none changed. */
 export async function saveOutsideLimits(db: Db, by: string, input: unknown): Promise<OutsideLimits> {
   const was = await limitsOf(db);
   const next = parseOutsideLimits(input, was);

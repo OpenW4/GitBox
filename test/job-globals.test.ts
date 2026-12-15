@@ -149,6 +149,7 @@ const ALLOWED: Record<string, string> = {
   "github/identity.ts:slugMemo": CACHE,
   "github/install-token.ts:shared": SETUP,
   "github/pipeline-account.ts:cached": CACHE,
+  "github/pr-checks.ts:contextsPerHead": KEYED,
   "github/read.ts:shared": SETUP,
   "github/read.ts:watching": SETUP,
   "github/slugs.ts:remembered": CACHE,

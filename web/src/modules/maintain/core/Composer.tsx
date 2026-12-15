@@ -67,7 +67,7 @@ export function Composer({ repo, draft, onDraft, question, talk, onSend }: {
           {talk.state === "none" ? (
             <>
               <span>{t("No Task Runner can read messages")}</span>
-              <Link to="/runner" className="font-medium text-accent-ink underline max-md:inline-flex max-md:min-h-11 max-md:items-center">{t("Set up a Task Runner")}</Link>
+              <Link to="/connect" className="font-medium text-accent-ink underline max-md:inline-flex max-md:min-h-11 max-md:items-center">{t("Set up a Task Runner")}</Link>
             </>
           ) : (
             <span>{talk.ahead ? t("Task Runners are busy: {n} calls ahead of yours", { n: talk.ahead }) : t("Task Runners are busy")}</span>

@@ -8,7 +8,6 @@ import { maintainMergeTrainModule } from "../modules/maintain/merge-train";
 import { maintainItemsModule } from "../modules/maintain/items";
 import { maintainItemModule } from "../modules/maintain/item";
 import { helpModule } from "../modules/help";
-import { runnerModule } from "../modules/runner";
 import { referenceModule } from "../modules/reference";
 import { adminHubModule } from "../modules/admin/hub";
 import { auditModule, contributorsModule } from "../modules/admin";
@@ -28,7 +27,6 @@ export const modules: FeatureModule[] = [
   maintainQueueModule,
   maintainMergeTrainModule,
   helpModule,
-  runnerModule,
   maintainItemsModule,
   maintainItemModule,
   referenceModule,

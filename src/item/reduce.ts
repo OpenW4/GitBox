@@ -16,7 +16,7 @@ import { droppedPushes, headAccepted, loadFacts, preloadFacts, preloadFactsMany,
 import { applyPlan, planOn, type FactsPlan } from "./apply-plan.ts";
 import { readWaitState, waitHolds, waitReads } from "./wait-check.ts";
 import { afterUpdateDropped, afterUpdateHeld, causeHolds, failedTwiceAsk, keptBeside, next } from "./next.ts";
-import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withInstructions } from "../commands/apply.ts";
+import { answersQuestion, applyCommands, holdsOf, implementationPrOf, linkedOf, recommendedImplement, reviewedOf, withAnswers, withInstructions } from "../commands/apply.ts";
 import { answer, ask, goneWhy, sameQuestion, withdraw } from "./questions.ts";
 import { resetTries, retryRule } from "../task/retry.ts";
 import { enqueue } from "../effects/outbox.ts";
@@ -539,6 +539,8 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       if (row.carry && row.carry.head !== event.head) row.carry = null;
       if (!event.own) {
         if (row.authorAsk && event.pusher !== null && event.pusher === author && event.at > row.authorAsk.at) row.authorAsk = null;
+        // Answers given about the code before it carry no further: the new commits are not what they answered.
+        if (row.answers?.length) row.answers = null;
         // Someone else's push: a pushing task works from a head that is gone, and a review of the old head says nothing of the new.
         // A running review whose head the new one holds goes on, though: a delta review covers the commits after it once it ends.
         const goesOn: Task[] = [];
@@ -649,7 +651,7 @@ export function applyIntent(row0: ItemRow, event: ItemEvent, ctx: ApplyCtx): Int
       row.triesSince = event.at;
       break;
     case "reopened":
-      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergePaused: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at });
+      Object.assign(row, { goal: null, fullReview: false, afterReview: null, started: null, approved: null, authorAsk: null, requests: [], carry: null, mergeQueued: null, mergePaused: null, mergeStarted: null, mergeRefused: null, parked: null, updateFirst: null, triesSince: event.at, answers: null });
       it.cancel = "all";
       break;
     case "auto-eligible": {
@@ -958,6 +960,7 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
   const row = it.row;
   const done = (outcome: Task["outcome"], result: TaskResult | null, pushedHead: string | null = null, extra: { tries?: number } = {}) =>
     it.moves.push({ id: task.id, from: LIVE, patch: { state: "done", at, outcome, result, pushedHead, ...extra } });
+  if (end.end === "outcome") personDrops(row, task, end.result, at);
   if (end.end === "infra" || end.end === "stopped" || end.end === "fault" || end.end === "unread" || end.end === "source-size" || end.end === "clone-incomplete" || end.end === "packages-missing" || end.outcome === "failed") {
     if (end.end === "outcome" && end.cannot) {
       // A block with no detail says the run's why or summary instead, else that the task gave no reason: a question always has text.
@@ -1037,18 +1040,11 @@ function onRunEnd(it: Intent, task: Task, end: Exclude<RunEnd, CancelledEnd>, tr
       // A car base that takes no resolution (gone from GitHub, or its source refused): the refusal onto it ends, so the same
       // conflict does not start again, and the PR goes back to the merge queue, which asks again onto its current base.
       if (task.kind === "conflict" && result.carBase && row.mergeRefused?.conflict?.main === result.carBase.base) row.mergeRefused = null;
-      // A fix that found its parts already made at this head marks them fixed there, as a push would.
-      // A part the check of an earlier fix-up found not made is not marked on that claim: no push means no second check, so the
-      // claim counts as one more failed check and the part stays planned (twice: the fix stops).
-      const claimed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
-      const rejected = new Set(row.parts.filter((p) => claimed.has(p.n) && p.state === "planned" && p.checkFailed).map((p) => p.n));
-      const fixed = new Set([...claimed].filter((n) => !rejected.has(n)));
+      // A fix that found its parts already made at this head marks them fixed there, as a push would. A part the check of an
+      // earlier fix-up found not made (checkFailed) is fixed on that claim too, and owes a fix-check of the claim at the head
+      // (src/item/facts.ts fixCheckOf): the check reads the tree and settles which of the two readings holds (fixCheckEnds).
+      const fixed = result.fixedParts?.length ? fixedBy(task, result) : new Set<number>();
       if (fixed.size) row.parts = row.parts.map((p) => (fixed.has(p.n) && p.state !== "dropped" ? { ...p, state: "fixed", fixedAt: task.headAtStart ?? undefined } : p));
-      if (rejected.size) {
-        row.parts = row.parts.map((p) => (rejected.has(p.n) ? { ...p, checkFailed: (p.checkFailed ?? 0) + 1 } : p));
-        const twice = row.parts.filter((p) => rejected.has(p.n) && (p.checkFailed ?? 0) >= 2).map((p) => p.n);
-        checkStops(it, task, twice, task.id, `it found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} already made, which its check had found not made`);
-      }
       describeEnds(it, task, result, ownPr);
       // A person's do or ask that changed nothing still answers them: its reply, or else its summary. A review takeover answers
       // nobody: its dismissal or its question says what it found.
@@ -1541,6 +1537,22 @@ function retry(it: Intent, task: Task, end: FailedEnd | InfraEnd | StoppedEnd | 
  * The parts a push marks fixed. A fix task's push passed the push check against its trigger's parts, so those count; the
  * report's `fixedParts` only narrows them (its claims about the diff count for nothing, design 3.1). Other kinds: the report's.
  */
+/**
+ * The parts a person's instructions left out of the PR, as the session that carried them out read them (TaskResult.droppedParts):
+ * each is dropped as that person's `drop <n>` would drop it, so no later fix-up makes it and no fix-check asks for it, on this
+ * run and every later one. Only a fix or push `do` a person asked for drops, only a part its instructions (or the option the
+ * person chose) name by number, and never a fixed part.
+ */
+function personDrops(row: ItemRow, task: Task, result: TaskResult | undefined, at: string): void {
+  const asked = result?.droppedParts;
+  const by = task.requestedBy;
+  if (!asked?.length || !by || task.trigger.preset !== undefined || !(task.kind === "fix" || (task.kind === "do" && task.scope === "push"))) return;
+  const words = `${task.instruction ?? ""}\n${task.trigger.chose ?? ""}`;
+  const named = new Set(asked.filter((n) => new RegExp(`\\b${n}\\b`).test(words)));
+  if (!named.size) return;
+  row.parts = row.parts.map((p) => (named.has(p.n) && (p.state === "planned" || p.state === "listed") ? { ...p, state: "dropped", droppedBy: by.login, droppedAt: at } : p));
+}
+
 function fixedBy(task: Task, result: TaskResult): Set<number> {
   if (result.reportLost) return new Set();
   const claimed = result.fixedParts ?? [];
@@ -1609,7 +1621,8 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   const targeted = new Set(task.trigger.parts ?? []);
   const partKey = (x: { title: string; file?: string | null; line?: number | null }) => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
   // A finding that restates a targeted part in its own words (same title, file and line) names that part: addFindings would skip it.
-  const restated = new Map(row.parts.filter((p) => targeted.has(p.n) && p.state !== "dropped").map((p) => [partKey(p), p.n] as const));
+  // One that restates a part a person dropped names it too, and a dropped part is never planned again (below).
+  const restated = new Map(row.parts.filter((p) => targeted.has(p.n)).map((p) => [partKey(p), p.n] as const));
   const findings = (result.findings ?? []).map((f) => { const n = f.part === undefined ? restated.get(partKey(f)) : undefined; return n === undefined ? f : { ...f, part: n }; });
   const twice: number[] = [];
   const loose = findings.filter((f) => f.part === undefined);
@@ -1648,7 +1661,7 @@ function fixCheckEnds(it: Intent, task: Task, result: TaskResult): void {
   checkStops(it, task, twice, task.trigger.fixTask ?? task.id, `its check found part${twice.length > 1 ? "s" : ""} ${twice.join(", ")} still not made`);
 }
 
-/** The fix whose parts failed twice a check of its fix-up (or its claim of a part a check found not made) stops like one that failed twice. */
+/** The fix whose parts failed twice a check of its fix-up (or of its claim that such a part was made already) stops like one that failed twice. */
 function checkStops(it: Intent, task: Pick<Task, "headAtStart">, twice: number[], taskId: number, why: string): void {
   if (!twice.length) return;
   const fix = { kind: "fix" as const, scope: null, instruction: null, trigger: { parts: twice }, headAtStart: task.headAtStart };
@@ -2227,7 +2240,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         it = { ...it, line: null, refused: `${event.by.login} could not withdraw the message: task ${claimed.join(", ")} already runs on a Task Runner` };
       } else if (claimed.length) notes.push(`task ${claimed.join(", ")} was taken by a Task Runner first and runs on`);
     }
-    for (const spec of it.tasks) { plan.inserted.push(await d.insertTask(db, spec, at)); wrote = true; }
+    for (const spec of it.tasks) { plan.inserted.push(await d.insertTask(db, withAnswers(spec, it.row), at)); wrote = true; }
     if (it.release) {
       const r = it.release, key = { ...item, head: r.head };
       await d.releaseEjection(db, r.by, key, r.batch, r.why, at);
@@ -2332,7 +2345,7 @@ async function stepNow(db: Db, item: ItemKey, at: string, events: readonly ItemE
         let id = spec.taskId ?? same?.id;
         let tries = same?.tries ?? 0;
         if (id === undefined) {
-          const inserted = await d.insertTask(db, spec, at);
+          const inserted = await d.insertTask(db, withAnswers(spec, row2), at);
           id = inserted.id;
           tries = inserted.tries;
           if (spec.requestedBy) {
@@ -2580,16 +2593,16 @@ function withMergeEvent(f: Facts, event: ItemEvent | null): Facts {
 }
 
 /**
- * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the surge, the merge breaker, the daily
- * merge limit) or for its head's pins not read yet. The daily limit and unread pins lift by themselves; a switch, the surge and the
- * merge breaker wait for a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
+ * Whether next() holds the PR out of the merge queue only for a merge pause (a switch, the merge breaker, the daily merge limit)
+ * or for its head's pins not read yet. The daily limit and unread pins lift by themselves; a switch and the merge breaker wait for
+ * a person. If the head has not moved when it lifts, the PR goes back in the queue at that head.
  */
 function mergePauseOf(n: Next): boolean {
   if (n.type !== "wait") return false;
   const w = n.wait;
   if (w.kind === "paused") {
     const d = w.detail;
-    return (d.by === "switch" || d.by === "surge" || d.by === "breaker" || d.by === "limit") && d.step === "merge";
+    return (d.by === "switch" || d.by === "breaker" || d.by === "limit") && d.step === "merge";
   }
   return w.kind === "github" && w.detail.what === "deps";
 }

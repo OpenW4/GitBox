@@ -5,7 +5,7 @@ import type { Job, JobDetail, PipelineOverview, PipelineState, PipelineStep, Sta
 import { NOW, REPOS } from "./fixtures";
 import { pausedBreakers } from "./maintainMock";
 import { mayFlipMock } from "./repoSwitchMock";
-import { heldAuthors, outside, releaseAuthor, resumeSurge } from "./outsideMock";
+import { heldAuthors, outside, releaseAuthor } from "./outsideMock";
 
 const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const iso = (minAgo: number) => new Date(NOW - minAgo * 60_000).toISOString();
@@ -215,10 +215,7 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
           changed();
           return wait(state(), 30);
         }
-        requireOperator();
-        if (stage === "outside-surge") resumeSurge();
-        changed();
-        return wait(state(), 30);
+        throw new Error(`no such breaker: ${stage}; the breakers are merge:<repo>`);
       },
       async setLimit(step, input) {
         requireOperator();

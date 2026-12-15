@@ -7,15 +7,14 @@ import * as intake from "./data/intake/index.ts";
 import type { HiddenRepos, Hold, OutsideLimits, OutsideState } from "./data/intake/index.ts";
 
 export { OutsideError } from "./data/intake/index.ts";
-export const OUTSIDE_SURGE = "outside-surge";
 export type { Hold, OutsideLimits, OutsideState } from "./data/intake/index.ts";
-export type OutsideRefresh = { holds: Hold[]; tripped: boolean; wakeAt: number | null };
+export type OutsideRefresh = { holds: Hold[]; wakeAt: number | null };
 
 export async function refreshOutsideHolds(db: Db, now: number = Date.now(), own?: ReadonlySet<string>): Promise<OutsideRefresh> {
   return await intake.recomputeHolds(db, { now, whitelist: whitelistVerdict, ...(own ? { own } : {}) });
 }
 
-/** Stores the three numbers (0 turns a protection off) and audits the change. */
+/** Stores the two daily budgets (0 turns one off) and audits the change. */
 export async function setOutsideLimits(db: Db, by: string, input: unknown): Promise<OutsideLimits> {
   return await intake.saveOutsideLimits(db, by, input);
 }

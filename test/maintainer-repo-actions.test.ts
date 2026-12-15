@@ -37,14 +37,13 @@ test("a maintainer with write runs their repo's switch and jobs; others are refu
   await assert.rejects(cancel(db, as("view", "viewer", {}, { id: String(own) })), { status: 403 });
 });
 
-test("a maintainer resumes the merge breaker of a repo they write to, not another repo's or the instance-wide one", async () => {
+test("a maintainer resumes the merge breaker of a repo they write to, not another repo's", async () => {
   const db = await connectDb(":memory:");
   for (const name of ["alpha", "beta"]) await db.run(db.k.insertInto("tracked_repos").values({ name }));
   const at = "2026-11-05T00:00:00Z";
-  await tripStage(db, ["alpha", "beta"].map((r) => ({ key: `merge:${r}`, reason: "r", evidence: [], at })).concat([{ key: "outside-surge", reason: "r", evidence: [], at }]));
+  await tripStage(db, ["alpha", "beta"].map((r) => ({ key: `merge:${r}`, reason: "r", evidence: [], at })));
   const resume = (stage: string) => resumeTrip(db, as("maint", "maintainer", {}, { stage }));
   await assert.rejects(resume("merge:beta"), { status: 403 });
-  await assert.rejects(resume("outside-surge"), { status: 403 });
   await resume("merge:alpha");
   await assert.rejects(resume("merge:alpha"), { status: 400 });
 });

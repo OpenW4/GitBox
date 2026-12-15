@@ -226,6 +226,11 @@ ENV HOME=/data/home \
     AUTOCRAFT_FIXUP_DIR=/data/cache/autocraft/fixups \
     AUTOCRAFT_BACKUP_DIR=/data/backups
 
+ARG SOURCE_COMMIT=
+ARG BUILD_PROFILE=
+LABEL org.opencontainers.image.revision=$SOURCE_COMMIT \
+      io.storytold.autocraft.profile=$BUILD_PROFILE
+
 USER 10001:10001
 EXPOSE 3005 8981
 VOLUME ["/data", "/config"]

@@ -138,6 +138,11 @@ export function unreadQuestionEnd(r: SessionReport, result: TaskResult): FailedE
  * The report's follow-ups: each with a title, its body, and where given its file (cut to 300 characters, without a leading
  * /work/src/), its line (a positive integer, only with a file) and its severity (high, medium or low, case aside).
  */
+/** The report's "dropped": the part numbers the person's instructions leave out (TaskResult.droppedParts), each once; none when unreadable. */
+export function droppedOf(r: SessionReport): { droppedParts: number[] } | Record<string, never> {
+  return ints(r.dropped) && r.dropped.length ? { droppedParts: [...new Set(r.dropped)] } : {};
+}
+
 export function followUpsOf(r: SessionReport): FollowUp[] | undefined {
   const list = (Array.isArray(r.followUps) ? r.followUps : []).filter((f) => f && str(f.title)).map((f): FollowUp => {
     const o = f as unknown as Record<string, unknown>;
@@ -161,7 +166,7 @@ export function protectedCannot(r: SessionReport): CannotBlock | undefined {
 /** A failed try; `cannot` only for a protected file the change needs (protectedCannot). */
 export function failedOf(r: SessionReport): FailedEnd {
   const cannot = protectedCannot(r);
-  return { end: "outcome", outcome: "failed", why: r.summary.trim(), result: { summary: r.summary }, ...(cannot && { cannot }) };
+  return { end: "outcome", outcome: "failed", why: r.summary.trim(), result: { summary: r.summary, ...droppedOf(r) }, ...(cannot && { cannot }) };
 }
 
 const MENTION = /(?<![\w`])@(?=[A-Za-z0-9])[\w-]*/g;
@@ -216,7 +221,7 @@ export function descriptionOf(r: SessionReport, parts: readonly number[] | undef
 /** The end of a pushing kind's report: `pushed`, `nothing-to-do`, a checked decision, or a failed try. */
 export function pushingEnd(r: SessionReport, repo: string, pushed: Omit<TaskResult, "summary">, quiet: Omit<TaskResult, "summary"> = {}): OutcomeEnd | FailedEnd {
   const followUps = followUpsOf(r);
-  const base = { summary: r.summary, ...(followUps && { followUps }) };
+  const base = { summary: r.summary, ...(followUps && { followUps }), ...droppedOf(r) };
   switch (r.outcome) {
     case "pushed": return { end: "outcome", outcome: "pushed", result: { ...base, ...pushed } };
     // A pushing kind that answered in words did not do its work: the reducer counts it as a try while the trigger holds,

@@ -136,6 +136,12 @@ export type TaskTrigger = {
    * them as the person's.
    */
   chose?: string;
+  /**
+   * The answers people gave in their own words on the item before this task was made and since the last push by anyone but
+   * AutoCraft (ItemRow.answers), without the one the instruction already holds. The session sees them beside the instruction,
+   * and the gate reads them as a person's words (src/task/gate.ts mechanical).
+   */
+  answers?: { login: string; words: string }[];
   /** `ci-fix` in a repo with no CI: the build task of AutoCraft's build and test whose log is the failure (CiFacts.build). */
   buildTask?: number;
   /** `ci-fix` on the repo's red-main PR: the failure is its task, so it never ends "not the PR's". */
@@ -374,6 +380,11 @@ export type TaskResult = {
   accepted?: boolean;
   /** `pushed`: the parts the push fixed. */
   fixedParts?: number[];
+  /**
+   * `fix`, `do` a person asked for with instructions: the parts of the item those instructions leave out of the pull request, as
+   * the session read them (SessionReport.dropped). The reducer drops each one the instructions name by number (personDrops).
+   */
+  droppedParts?: number[];
   /** `pushed`: the session's report was lost after its push landed, so the push fixed no part for certain and its parts run again. */
   reportLost?: true;
   /** `implement`: the PR it opened. */
@@ -1035,4 +1046,4 @@ export type ReviewSteer = { from: string; to: string; at: number; calls: { id: n
 /** A car triage session's verdict (TaskResult.carTriage). */
 export type CarTriage = { verdict: "fix" | "flake" | "culprits" | "unclear"; culprits: number[]; why: string; ran: string | null };
 
-export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown };
+export type SessionReport = { outcome: Outcome; summary: string; reply?: string; findings?: Finding[]; followUps?: FollowUp[]; question?: TaskResult["question"]; recommendation?: TaskResult["recommendation"]; accepted?: boolean; notThePrs?: boolean; cannot?: CannotBlock; car?: unknown; description?: unknown; dropped?: unknown };

@@ -612,13 +612,6 @@ async function authorIdsCheck({ f }: CheckCtx): Promise<Check[]> {
     brief: "Some contributors' whitelist history cannot be read" }];
 }
 
-/** The outside-author surge breaker (src/outside.ts) while it is tripped; an operator resumes it on the Pipeline page. */
-async function outsideSurgeCheck({ f }: CheckCtx): Promise<Check[]> {
-  const t = f.surge.trip;
-  if (!t?.active) return [ok("outside-surge", "/pipeline")];
-  return [{ id: "outside-surge", state: "warn", text: `New items from outside authors are held: ${t.reason}`, brief: "New items from outside authors are held", since: t.trippedAt, count: f.surge.held, to: "/pipeline" }];
-}
-
 /** Model calls have waited for a helper and none has claimed anything in that time. */
 async function remoteCallsCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   const r = f.runner;
@@ -1005,7 +998,7 @@ async function newItemLatencyCheck({ f }: CheckCtx): Promise<Check[]> {
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, outsideSurgeCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, pathTripsChecks, webhookFailuresCheck, newItemLatencyCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, pathTripsChecks, webhookFailuresCheck, newItemLatencyCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

@@ -87,11 +87,13 @@ node src/cli.ts                             # lists every command
 
 ### GitHub access
 
-`gh` needs an account with read access to the tracked repos for Sync. The same account writes (labels, comments, closes, pushes, merges) in the repos an operator approves, so it needs write access there.
+`gh` uses the GitHub App's installation credentials under App identity. Under box account identity, the server user's `gh` account needs read access to tracked repos and write access where an operator approves writes.
 
-### Dashboard sign-in (GitHub OAuth App)
+### Dashboard sign-in
 
-Create an OAuth App on GitHub:
+For a new installation using GitHub App identity, follow [Set up sign-in with a GitHub App](docs/operations.md#set-up-sign-in-with-a-github-app). This uses one GitHub App for dashboard sign-in and repository access.
+
+For box account sign-in or for organization setup links, create a separate OAuth App on GitHub:
 
 - Homepage URL: your dashboard origin, for example `https://autocraft.example.com`.
 - Authorization callback URL: `https://autocraft.example.com/auth/callback`. It must equal `<AUTOCRAFT_BASE_URL>/auth/callback` exactly.

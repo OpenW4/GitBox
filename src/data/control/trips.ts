@@ -1,13 +1,10 @@
-// Circuit breakers: the outside-author surge breaker (src/data/intake/writers.ts) trips and an operator resumes it.
+// Circuit breakers: a repo's merge breaker (`merge:<repo>`) and its resume.
 import { breakersChanged } from "./core-events.ts";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import type { TripRow } from "./types.ts";
-
-/** The key of the outside-author surge breaker. */
-export const OUTSIDE_SURGE_KEY = "outside-surge";
 
 /** A refused resume; `status` is the HTTP status the dashboard answers with. */
 export class TripError extends Error {
@@ -141,9 +138,6 @@ export const mergeBreakerRepo = (key: string): string | null => (key.startsWith(
 
 /** Clears one breaker; throws `TripError` for a key that names no breaker, or for one that is not paused. */
 export async function resumeStage(db: Db, key: string, by: string): Promise<void> {
-  if (key !== OUTSIDE_SURGE_KEY && mergeBreakerRepo(key) === null) throw new TripError(`no such breaker: ${key}; the breakers are ${OUTSIDE_SURGE_KEY} and merge:<repo>`);
+  if (mergeBreakerRepo(key) === null) throw new TripError(`no such breaker: ${key}; the breakers are merge:<repo>`);
   if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`${key} is not paused by the circuit breaker`);
 }
-
-/** Who may resume the outside-author surge breaker: an operator. A repo's merge breaker is per repo (src/dash/repo-access.ts mayRunRepo). */
-export const mayResumeTrip = (user: { role?: string }): boolean => user.role === "operator";

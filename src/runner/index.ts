@@ -448,7 +448,7 @@ const PIPELINE_USAGE = `usage: autocraft-server pipeline on [--if-draining] | of
        autocraft-server pipeline limit reset <step>|--all
        autocraft-server pipeline parallel [<N|none>]
        autocraft-server pipeline pick-minutes [<minutes>]
-       autocraft-server pipeline resume <stage>[:<repo>] | outside-surge`;
+       autocraft-server pipeline resume merge:<repo>`;
 
 // Recorded as `cli`: only someone with a shell on the host can run this.
 async function pipeline(args: string[]): Promise<void> {

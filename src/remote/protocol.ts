@@ -233,6 +233,12 @@ export type RunnerInfo = HelperInfo & {
   answer: boolean;
   /** Max calls at once: the most calls this runner runs together (1 to 64; 4 until set). POST /api/runners/settings sets it. */
   maxCalls: number;
+  /**
+   * A Task Runner: logged in for one (`autocraft setup`, `login --runner`), restricted, or it has reported a status. False: a CLI
+   * login (`autocraft login`), which only uses the server's commands and runs no model calls; the Connect page lists it under
+   * Agent and CLI access.
+   */
+  taskRunner: boolean;
 };
 /** `answering`: whether the signed-in user may let a runner send commands. */
 export type RunnersReply = { runners: RunnerInfo[]; answering: boolean };
@@ -250,6 +256,8 @@ export type PendingRunnerLogin = {
   expiresAt: string;
   /** The scopes the runner asked for (LoginStart.scopes); the approver sets the final ones. */
   scopes: LoginScopes;
+  /** The login is for a Task Runner (LoginStart.runner); false: a CLI login. */
+  runner: boolean;
 };
 
 /**
@@ -410,8 +418,11 @@ export type Machine = { hostname: string; platform: string; arch: string };
  */
 /** `agent`: the credential may also use /mcp; `answer`: it may send commands there. */
 export type LoginScopes = { agent: boolean; answer: boolean };
-/** `scopes`: what the runner asks for; `agent` counts as true and `answer` as false when left out. */
-export type LoginStart = { credentialHash: string; /** The name the runner is listed under; the approving user may change it. */ label: string; machine: Machine; helperVersion: string; scopes?: Partial<LoginScopes> };
+/**
+ * `scopes`: what the runner asks for; `agent` counts as true and `answer` as false when left out. `runner`: the credential is for a
+ * Task Runner (`autocraft setup`, `login --runner`); left out, a CLI login, which becomes a Task Runner when it first reports a status.
+ */
+export type LoginStart = { credentialHash: string; /** The name the runner is listed under; the approving user may change it. */ label: string; machine: Machine; helperVersion: string; scopes?: Partial<LoginScopes>; runner?: boolean };
 export type LoginStartReply = {
   /** 8 characters from BCDFGHJKLMNPQRSTVWXZ as "BCDF-GHJK"; compared without case or hyphen. */
   userCode: string;

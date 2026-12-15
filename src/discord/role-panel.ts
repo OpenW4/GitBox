@@ -349,7 +349,7 @@ export function installRolePanel(ix: Interactions, deps: RolePanelDeps): void {
       if (deps.baseUrl) return void (await call.edit({ content: t("Verify on the web: {url}\nSign in with Discord and GitHub there; with a merged pull request you get the role.", { url: `${deps.baseUrl}/verify` }) }));
       return void (await call.edit({ content: [
         t("Link your GitHub account first, so AutoCraft knows which pull requests are yours:"),
-        `1. ${t("Sign in to the AutoCraft dashboard and open the Runner page.")}`,
+        `1. ${t("Sign in to the AutoCraft dashboard and open the Connect page.")}`,
         `2. ${t("Under Link Discord, get a code.")}`,
         `3. ${t("Type /autocraft account action:link code:<code> with that code in this server.")}`,
         `4. ${t("Press Verify again.")}`,

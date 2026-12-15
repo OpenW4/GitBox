@@ -2,7 +2,8 @@
 // hash (POST ROUTES.loginStart, no credential); it shows the user code and link, and polls with the credential as its
 // bearer (ROUTES.loginPoll). A signed-in maintainer or operator approves the code on the Connect page (src/dash/api/runners.ts),
 // which turns the stored hash into a `runner` mcp_tokens row, so the credential then works on the runner routes as it is. The
-// runner asks for scopes (agent access, answering); the approver's ticks decide what the row gets.
+// runner asks for scopes (agent access, answering); the approver's ticks decide what the row gets. `autocraft login` makes a CLI
+// login; `autocraft setup` (`login --runner`) asks for a Task Runner, which the row keeps (`task_runner`).
 // A login is single use and lasts LOGIN_TTL_MS; its row stays an hour past that for the runner to read the outcome (pruneTokens).
 import { randomInt } from "node:crypto";
 import { cleanLabel, type McpTokenRow, type Scopes } from "../dash/mcp/tokens.ts";
@@ -57,9 +58,10 @@ export function parseLoginStart(raw: unknown): LoginStart {
   if (sc !== undefined && (!sc || typeof sc !== "object" || Array.isArray(sc) || (sc.agent !== undefined && typeof sc.agent !== "boolean") || (sc.answer !== undefined && typeof sc.answer !== "boolean"))) {
     throw new HttpError(400, "scopes must be { agent?: boolean, answer?: boolean }");
   }
+  if (b.runner !== undefined && typeof b.runner !== "boolean") throw new HttpError(400, "runner must be true or false");
   return {
     credentialHash: b.credentialHash, label: b.label, machine: { hostname: m.hostname, platform: m.platform, arch: m.arch }, helperVersion: b.helperVersion,
-    scopes: { agent: sc?.agent !== false, answer: sc?.answer === true },
+    scopes: { agent: sc?.agent !== false, answer: sc?.answer === true }, runner: b.runner === true,
   };
 }
 
@@ -92,6 +94,7 @@ export async function startLogin(db: Db, start: LoginStart, ip: string, baseUrl:
     if (await addRunnerLogin(db, {
       user_code: code, secret_hash: start.credentialHash, label, machine: JSON.stringify(start.machine), ip, helper_version: start.helperVersion, created_at: nowMs,
       expires_at: nowMs + LOGIN_TTL_MS, want_agent: start.scopes?.agent === false ? 0 : 1, want_answer: start.scopes?.answer === true ? 1 : 0,
+      want_runner: start.runner === true ? 1 : 0,
     }) === "added") {
       const discord = await runnerConnectConfigured(db);
       return {
@@ -109,7 +112,7 @@ export async function pollLogin(db: Db, credential: string, nowMs: number = Date
   return r ? { state: r.state as LoginState } : null;
 }
 
-type Row = { id: number; secret_hash: string; label: string | null; machine: string | null; ip: string | null; helper_version: string | null; created_at: number; expires_at: number; want_agent: number; want_answer: number };
+type Row = { id: number; secret_hash: string; label: string | null; machine: string | null; ip: string | null; helper_version: string | null; created_at: number; expires_at: number; want_agent: number; want_answer: number; want_runner: number };
 
 async function pendingRow(db: Db, code: string, nowMs: number): Promise<Row | null> {
   return (await loadPendingLogin(db, code, nowMs)) as Row | null;
@@ -124,7 +127,7 @@ export async function pendingLogin(db: Db, code: string, yourIp: string, nowMs: 
   return {
     label: r.label ?? "", machine: machineOf(r) ?? { hostname: "", platform: "", arch: "" }, ip: r.ip ?? "", yourIp,
     startedAt: new Date(Number(r.created_at)).toISOString(), helperVersion: r.helper_version ?? "", expiresAt: new Date(Number(r.expires_at)).toISOString(),
-    scopes: { agent: r.want_agent === 1, answer: r.want_answer === 1 },
+    scopes: { agent: r.want_agent === 1, answer: r.want_answer === 1 }, runner: Number(r.want_runner) === 1,
   };
 }
 

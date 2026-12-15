@@ -53,7 +53,6 @@ const waits: Wait[] = [
   { kind: "paused", ref: "switch:r", since, detail: { by: "switch" } },
   { kind: "paused", ref: "breaker:merge:r", since, detail: { by: "breaker" } },
   { kind: "paused", ref: "breaker:fix", since, detail: { by: "breaker" } },
-  { kind: "paused", ref: "surge", since, detail: { by: "surge" } },
   { kind: "backoff", ref: "task:1", since, until, detail: { taskId: 1, infraFailures: 1 } },
   { kind: "backoff", ref: "task:1", since, until, detail: { taskId: 1, infraFailures: 1, layer: "runner" } },
   { kind: "backoff", ref: "merge:r#2", since, until, detail: { merge: "GitHub said try later" } },

@@ -109,8 +109,7 @@ const reposFor = (db: Db, ctx: PlanCtx, what: ScopeFor): Promise<string[]> => {
 
 export async function planCtx(db: Db): Promise<PlanCtx> {
   const ctx: PlanCtx = { tracked: [], scopes: new Map(), wake: [], notes: {} };
-  // The outside-author holds first: the lanes' scope condition reads them (src/data/control/started.ts), and their refresh trips
-  // the outside-surge breaker the item core reads as a pause.
+  // The outside-author holds first: the lanes' scope condition reads them (src/data/control/started.ts).
   try {
     const outside = await refreshOutsideHolds(db, Date.now());
     if (outside.wakeAt !== null) ctx.wake.push(outside.wakeAt);

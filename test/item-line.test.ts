@@ -14,7 +14,7 @@ const waits: Wait[] = [
   { kind: "item", ref: "r#2", since, detail: { item: { repo: "r", number: 2 }, why: "blocker" } },
   { kind: "access", ref: "login:bo", since, detail: { login: "bo", write: "merge" } },
   { kind: "paused", ref: "limit:merge", since, until: "2026-11-24T00:00:00.000Z", detail: { by: "limit" } },
-  { kind: "paused", ref: "surge", since, detail: { by: "surge" } },
+  { kind: "paused", ref: "switch:r", since, detail: { by: "switch" } },
   { kind: "backoff", ref: "task:1", since, until: "2026-11-23T14:05:00.000Z", detail: { taskId: 1, infraFailures: 1 } },
   { kind: "infra", ref: "github", since, detail: { layer: "github" } },
   { kind: "infra", ref: "cluster", since, detail: { layer: "cluster", error: "4 infra failures at this head", ends: "check", until: "2026-11-23T14:17:00.000Z" } },

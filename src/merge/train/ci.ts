@@ -20,8 +20,8 @@ import { ownPrSelect } from "../../github/adopt.ts";
 import { branchOf, forkOf } from "../../github/fork.ts";
 import { guardRepo, liveOf, type GuardedRepo } from "../../github/guard.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
-import { refreshChecks } from "../../github/pr-checks.ts";
-import { rateLimited, refusedWrite } from "../../github/unsent.ts";
+import { readHeads, type PrHead } from "../../github/pr-checks.ts";
+import { isRateLimited, rateLimited, refusedWrite } from "../../github/unsent.ts";
 import { ghCancelOwnRuns, ghClosePr, ghOpenPr, ghRerunMainFailed, pushOwnBranch, type Writer } from "../../github/write.ts";
 import { ciReportBoundMs, MERGE_CHECK_NAME, type FailingTest } from "../../item/contract.ts";
 import { headFailures, readHead, UNREAD_BOUND_MS, type HeadRead } from "../../mainci/no-new.ts";
@@ -100,7 +100,7 @@ export type TipRules = { optional: (name: string) => boolean; required: Readonly
 export type TipJudgement = { state: CarCiState; first: FirstFailure | null; why: string | null; ended: boolean; unreported?: string[] };
 
 /** Results of an ended check, job or run that pass: skipped and neutral pass too, also for a required check (a path-filtered job). */
-const PASSED = new Set(["success", "skipped", "neutral"]);
+export const PASSED: ReadonlySet<string> = new Set(["success", "skipped", "neutral"]);
 /** Results of an ended check that failed (a cancelled one did not fail: it was stopped). */
 const FAILED_RESULTS = new Set(["failure", "timed_out", "startup_failure"]);
 const APPROVAL = "action_required";
@@ -480,8 +480,17 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         return { ok: false, error: oneLine(String((e as Error).message ?? e)) };
       }
       // Time passes between building and pushing: the members must still be open at their car heads.
-      const checks = await refreshChecks(db, deps.querier, repo, car.members.map((m) => m.number));
-      const live = car.members.filter((m) => checks.some((c) => c.number === m.number && c.state === "OPEN" && !c.is_draft && c.head_oid === m.head));
+      // A read GitHub fails is a start that did not go through: it counts a try (startPending), so a car whose members cannot be read
+      // ends after its last try instead of failing the pass again each time. A rate limit counts none: the callers wait it out.
+      // Only their state, draft flag and head are read: the members' checks are a heavy query on a repo with many checks per head.
+      let heads: PrHead[];
+      try {
+        heads = await readHeads(deps.querier, repo, car.members.map((m) => m.number));
+      } catch (e) {
+        if (isRateLimited(e)) throw e;
+        return { ok: false, error: `the members could not be read: ${oneLine(String((e as Error).message ?? e))}` };
+      }
+      const live = car.members.filter((m) => heads.some((c) => c.number === m.number && c.state === "OPEN" && !c.is_draft && c.head_oid === m.head));
       if (live.length < car.members.length) return { ok: false, error: MEMBER_LEFT };
       const g = await carGrant(car);
       if (!g) return { ok: false, error: NOT_GRANTED };

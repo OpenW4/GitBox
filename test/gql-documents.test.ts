@@ -7,7 +7,7 @@ import { join, relative } from "node:path";
 import test from "node:test";
 import { assertValidGql } from "./gql.ts";
 import { COMMENTS, COMMON, itemsQuery, PR_EXTRA, PR_FULL } from "../src/mirror.ts";
-import { checksQuery } from "../src/github/pr-checks.ts";
+import { checksQuery, headsQuery } from "../src/github/pr-checks.ts";
 import { headField, mainCiQuery } from "../src/mainci/index.ts";
 import { nodeIdsQuery, repoLabelsQuery } from "../src/labels/github.ts";
 import { addLabelsMutation } from "../src/github/write.ts";
@@ -90,7 +90,7 @@ const KNOWN: Record<string, string> = { ORG: "storytold", COMMON, COMMENTS, PR_E
 // Documents with computed parts, called with plausible arguments. Keyed by source file.
 const BUILT: Record<string, string[]> = {
   "mirror.ts": (["issue", "pr"] as const).flatMap((k) => (["full", "light"] as const).map((d) => itemsQuery(k, d))),
-  "github/pr-checks.ts": [checksQuery([1, 2, 3])],
+  "github/pr-checks.ts": [checksQuery([1, 2, 3]), headsQuery([1, 2, 3])],
   "mainci/index.ts": [mainCiQuery(["a", "b"])],
   "labels/github.ts": [repoLabelsQuery(), nodeIdsQuery([1, 2])],
   "github/write.ts": [addLabelsMutation(3)],

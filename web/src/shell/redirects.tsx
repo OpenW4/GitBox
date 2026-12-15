@@ -37,10 +37,10 @@ function ProjectRedirect() {
   return <RedirectTo to="/" search={repo && repo !== ALL ? `?repo=${encodeURIComponent(repo)}` : ""} />;
 }
 
-/** Operators' settings are in Admin, a maintainer's own on Runner; a viewer has none. */
+/** Operators' settings are in Admin, a maintainer's own on Connect; a viewer has none. */
 function SettingsRedirect({ operator }: { operator: string }) {
   const { role } = useUser();
-  return <RedirectTo to={role === "operator" ? operator : role === "maintainer" ? "/runner" : "/"} search="" />;
+  return <RedirectTo to={role === "operator" ? operator : role === "maintainer" ? "/connect" : "/"} search="" />;
 }
 
 const REDIRECTS: [path: string, element: ReactElement][] = [
@@ -70,6 +70,8 @@ const REDIRECTS: [path: string, element: ReactElement][] = [
   ["access", <RedirectTo to="/admin/users" search="" />],
   ["admin/audit", <RedirectTo to="/audit" />],
   ["settings", <SettingsRedirect operator="/admin" />],
+  // `/runner` opens Connect; a login link (`?runner=CODE`) keeps its query.
+  ["runner", <RedirectTo to="/connect" />],
   ["accounts", <SettingsRedirect operator="/admin/inference" />],
 ];
 

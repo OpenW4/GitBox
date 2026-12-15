@@ -1,6 +1,8 @@
 // Tracked repos: the admin-chosen subset of the org that sync, the pipeline and
 // the dashboard work on. `repos` holds every org repo; `tracked_repos` selects.
 import { execFile } from "node:child_process";
+import { readSecrets } from "./dash/server/config.ts";
+import { envVar } from "./env.ts";
 import { HOME_OWNER_KEY, homeOwner, NoHomeOwnerError, OWNER, reloadOwners, splitSlug, watchOwners, type OwnerTable } from "./owners.ts";
 import { appCoverage, githubIdentity, setGithubIdentityChecked } from "./github/identity.ts";
 import { listRepoOwner, ownerAllowed } from "./github/allowed-owners.ts";
@@ -65,21 +67,38 @@ export const ghRepoExists: RepoExists = async (owner, name) => {
   return new Promise((resolve) => execFile("gh", ["api", `repos/${owner}/${name}`, "--jq", ".full_name"], { timeout: 30_000, ...(env ? { env } : {}) }, (err) => resolve(!err)));
 };
 
+/** Total time the GitHub checks of one track request may take. */
+const GITHUB_CHECKS_DEADLINE_MS = 20_000;
+
+/** `p`, or a RepoError once `until` (epoch ms) has passed; the timer is cleared when `p` settles. */
+function withinDeadline<T>(p: Promise<T>, until: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new RepoError("GitHub did not answer in time. Try again.")), Math.max(0, until - Date.now()));
+  });
+  // A late answer after the deadline is dropped, so its rejection must not surface as unhandled.
+  void p.catch(() => {});
+  return Promise.race([p, late]).finally(() => clearTimeout(timer));
+}
+
 /**
  * trackRepo for an operator's input: a repo of another owner than the home owner is tracked only when GitHub confirms it
  * and the home owner has no repo of that name (names are unique across owners).
  */
-export async function trackRepoChecked(db: Db, by: string, input: string, exists: RepoExists = ghRepoExists, mint?: (owner: string, repo: string) => Promise<string>): Promise<boolean> {
+export async function trackRepoChecked(db: Db, by: string, input: string, exists: RepoExists = ghRepoExists, mint?: (owner: string, repo: string) => Promise<string>, githubDeadlineMs = GITHUB_CHECKS_DEADLINE_MS): Promise<boolean> {
   const { owner: repoOwner, name, known } = await ownerAndName(db, input);
   const home = homeOwner();
+  // The GitHub calls before the write share one deadline, so the request answers before a proxy in front gives up.
+  const until = Date.now() + githubDeadlineMs;
+  const github = <T>(p: Promise<T>): Promise<T> => withinDeadline(p, until);
   if (!known && repoOwner.toLowerCase() !== home?.toLowerCase()) {
-    if (home && await exists(home, name)) throw new RepoError(`${home}/${name} exists; repo names are unique across owners.`);
-    if (!(await exists(repoOwner, name))) throw new RepoError(`${repoOwner}/${name} was not found or is not readable.`);
+    if (home && await github(exists(home, name))) throw new RepoError(`${home}/${name} exists; repo names are unique across owners.`);
+    if (!(await github(exists(repoOwner, name)))) throw new RepoError(`${repoOwner}/${name} was not found or is not readable.`);
   }
   if (!await ownerAllowed(db, repoOwner)) throw new RepoError(`${repoOwner} is not an allowed owner of the GitHub App.`);
   // Under the GitHub App identity a repo the installation does not cover could not be written to.
   if (await githubIdentity(db) === "app") {
-    const c = await appCoverage(repoOwner, name, mint);
+    const c = await github(appCoverage(repoOwner, name, mint));
     if (c.kind === "uncovered") throw new RepoError(`The GitHub App does not cover ${name}: ${c.why}`);
     if (c.kind === "unconfirmed") throw new RepoError(`GitHub could not confirm the GitHub App's installation for ${name}. Try again.`);
   }
@@ -217,9 +236,13 @@ export const commands = {
       const db = await openDb();
       if (args[0] === undefined) { console.log(await githubIdentity(db)); return; }
       try {
-        let registered = false;
-        registered = readAppSecrets() !== null;
-        const changed = await setGithubIdentityChecked(db, "cli", args[0], { registered: () => registered });
+        const file = envVar("SECRETS_FILE");
+        // Dev auth signs in to the dashboard without an OAuth App; otherwise box sign-in needs the secrets file's OAuth pair.
+        const devAuth = envVar("DEV_AUTH") === "1";
+        const changed = await setGithubIdentityChecked(db, "cli", args[0], {
+          registered: () => readAppSecrets() !== null,
+          boxConfigured: () => devAuth || (!!file && readSecrets(file).oauth !== null),
+        });
         console.log(changed ? `identity ${args[0]} (dashboard sessions end; everyone signs in again)` : `identity was already ${args[0]}`);
       } catch (e) {
         console.error((e as Error).message);

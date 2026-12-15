@@ -2569,13 +2569,13 @@ CREATE TABLE IF NOT EXISTS own_pushes (
 ) WITHOUT ROWID;
 
 -- Circuit breaker: a stage that stopped itself. One row per push stage and repo (stage `<stage>:<repo>`, stage one of fixup,
--- cifix, fixissue, merge), one per push stage for its trip on every repo (`<stage>`), and `outside-surge` for the outside-author
--- protections; active = 1 while tripped, until an operator, or for a repo's row a maintainer with write access to it, clears it
--- (autocraft-server pipeline resume <key>, or the Resume button). Pushes and merges from before cleared_at do not count towards
+-- cifix, fixissue, merge), and one per push stage for its trip on every repo (`<stage>`); active = 1 while tripped, until an
+-- operator, or for a repo's row a maintainer with write access to it, clears it (autocraft-server pipeline resume <key>, or the
+-- Resume button). Pushes and merges from before cleared_at do not count towards
 -- the next trip of that row.
 -- evidence: JSON of refs (repo#number and commits).
 CREATE TABLE IF NOT EXISTS stage_trips (
-  stage TEXT PRIMARY KEY,             -- <stage>:<repo> | <stage> | outside-surge
+  stage TEXT PRIMARY KEY,             -- <stage>:<repo> | <stage>
   active INTEGER NOT NULL DEFAULT 1,
   reason TEXT NOT NULL,
   evidence TEXT NOT NULL,
@@ -3230,14 +3230,14 @@ END;
 CREATE INDEX IF NOT EXISTS items_merged_at ON items(merged_at);
 CREATE INDEX IF NOT EXISTS review_posts_posted ON review_posts(posted_at);
 
--- Outside-author protections (src/outside.ts). outside_holds is rewritten on every planner pass: the open items of authors
--- outside the team that wait for model work, either over their daily budget ('limit') or created during a surge ('surge').
--- outside_released lists the items an operator released; they are exempt from both holds.
+-- Outside-author daily budgets (src/outside.ts). outside_holds is rewritten on every planner pass: the open items of authors
+-- outside the team that wait for model work over their daily budget ('limit').
+-- outside_released lists the items an operator released; they are exempt from the hold.
 CREATE TABLE IF NOT EXISTS outside_holds (
   repo TEXT NOT NULL, number INTEGER NOT NULL,
   author TEXT NOT NULL,
   kind TEXT NOT NULL,                 -- pr | issue
-  reason TEXT NOT NULL,               -- limit | surge
+  reason TEXT NOT NULL,               -- limit
   PRIMARY KEY (repo, number)
 );
 CREATE INDEX IF NOT EXISTS outside_holds_author ON outside_holds(author);

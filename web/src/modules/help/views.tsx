@@ -111,9 +111,9 @@ function Start() {
       <p>{t("AutoCraft reviews, fixes, implements and merges issues and pull requests. It classifies everything new on its own. It does more only when a maintainer sends a command, except small and medium bug fixes, which it handles itself.")}</p>
       <Part title={t("Connect a Task Runner")}>
         <p>
-          {t("Model work runs on Task Runners: maintainers' own machines, on their own subscription. Run")} <Code>autocraft login</Code> {t("on yours, then pick what it takes on the")}{" "}
-          <Link to="/runner" className="rounded text-accent-ink underline underline-offset-2">
-            {t("Runner page")}
+          {t("Model work runs on Task Runners: maintainers' own machines, on their own subscription. Run")} <Code>autocraft setup</Code> {t("on yours, then pick what it takes under My settings on the")}{" "}
+          <Link to="/connect" className="rounded text-accent-ink underline underline-offset-2">
+            {t("Connect page")}
           </Link>
           .
         </p>
@@ -122,7 +122,7 @@ function Start() {
       </Part>
       <Part title={t("Link Discord")}>
         <p>
-          {t("Link your Discord account on the Runner page, so")} <Code>@AutoCraft</Code> {t("and")} <Code>/autocraft do</Code> {t("act as you.")}
+          {t("Link your Discord account on the Connect page, so")} <Code>@AutoCraft</Code> {t("and")} <Code>/autocraft do</Code> {t("act as you.")}
         </p>
         <p>{t("Once linked, the Verify button in the server's contributor role channel gives you the contributor role when you have a merged pull request.")}</p>
       </Part>

@@ -17,7 +17,7 @@ import { queryDb } from "../src/db/query-db.ts";
 import { CORE_TIMERS } from "../src/stages/registry.ts";
 import { CI_READ_MS } from "../src/runner/core-schedule.ts";
 import { CI_READ_PER_REPO, ciReadDue, ciReadIsDue, readCi, readPlan } from "../src/item/ci-poll.ts";
-import { CHECKS_PER_QUERY } from "../src/github/pr-checks.ts";
+import { CHECKS_PER_QUERY, checksPerQuery } from "../src/github/pr-checks.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { createEnv } from "../src/build/envs.ts";
 
@@ -155,8 +155,9 @@ test("with more PRs due than the per-repo cap, heads never read come before re-r
 test("a repo read in two parts keeps the part that read when the other fails: it is stored, and the repo's pass reports both", async () => {
   const w = await world();
   const db = w.db as unknown as Db;
-  await dueItems(w, Array.from({ length: CHECKS_PER_QUERY + 1 }, (_, i) => ({ n: i + 1, unread: true })));
-  const last = CHECKS_PER_QUERY + 1;
+  const size = checksPerQuery(db, "app");
+  await dueItems(w, Array.from({ length: size + 1 }, (_, i) => ({ n: i + 1, unread: true })));
+  const last = size + 1;
   const node = (n: number) => ({
     number: n, state: "OPEN", isDraft: false, headRefOid: `sha${n}`, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false,
     commits: { nodes: [{ commit: { oid: `sha${n}`, checkSuites: { nodes: [] }, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: null }] } } } }] },
@@ -175,10 +176,10 @@ test("a repo read in two parts keeps the part that read when the other fails: it
   const passes = await readCi(db, () => q as never, new Date().toISOString(), () => {}, null);
   assert.equal(passes.length, 1, "one pass entry for the repo");
   assert.equal(passes[0]!.repo, "app");
-  assert.equal(passes[0]!.read, CHECKS_PER_QUERY, "the part that read is counted");
+  assert.equal(passes[0]!.read, size, "the part that read is counted");
   assert.match(passes[0]!.error ?? "", /second part/, "the failed part's error stays in the pass");
   const stored = (await w.rows("SELECT number FROM pr_checks WHERE repo = 'app'")).map((r) => Number(r.number));
-  assert.equal(stored.length, CHECKS_PER_QUERY, "the part that read is stored");
+  assert.equal(stored.length, size, "the part that read is stored");
   assert.ok(!stored.includes(last), "the failed part's PR has no reading");
   w.close();
 });
@@ -213,8 +214,9 @@ test("a due PR that GitHub answers as null is an error of its repo's pass, besid
 test("a part of a repo that fails after an earlier part had a null PR keeps the null PR in the repo's error", async () => {
   const w = await world();
   const db = w.db as unknown as Db;
-  await dueItems(w, Array.from({ length: CHECKS_PER_QUERY + 1 }, (_, i) => ({ n: i + 1, unread: true })));
-  const last = CHECKS_PER_QUERY + 1;
+  const size = checksPerQuery(db, "app");
+  await dueItems(w, Array.from({ length: size + 1 }, (_, i) => ({ n: i + 1, unread: true })));
+  const last = size + 1;
   const node = (n: number) => ({
     number: n, state: "OPEN", isDraft: false, headRefOid: `sha${n}`, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false,
     commits: { nodes: [{ commit: { oid: `sha${n}`, checkSuites: { nodes: [] }, statusCheckRollup: { contexts: { nodes: [{ __typename: "CheckRun", name: "build", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: null }] } } } }] },
@@ -251,11 +253,47 @@ test("one CI read packs several repos' due PRs into queries of at most the per-q
   w.close();
 });
 
+test("a repo whose heads carry many checks is read in smaller parts than one with few, and smaller again after GitHub gives up on a query", async () => {
+  const w = await world();
+  const db = w.db as unknown as Db;
+  await dueItems(w, Array.from({ length: 2 * CHECKS_PER_QUERY }, (_, i) => ({ n: i + 1, unread: true })));
+  await putRepos(w.db, { name: "lib", visibility: "public", default_branch: "main" });
+  for (const table of ["items", "item_state", "classifications"]) await w.db.prepare(`UPDATE ${table} SET repo = 'lib' WHERE repo = 'app' AND number > ?`).run(CHECKS_PER_QUERY);
+  const contexts = (pr: number) => Array.from({ length: pr > CHECKS_PER_QUERY ? 2 : 60 }, (_, i) => ({ __typename: "CheckRun", name: `job ${i}`, status: "COMPLETED", conclusion: "SUCCESS", checkSuite: null }));
+  let timeout = false;
+  const q = {
+    spent: 0, remaining: 5000,
+    async query(text: string) {
+      if (timeout) throw new Transient("gh: HTTP 504");
+      const answer: Record<string, unknown> = { rateLimit: { cost: 1, remaining: 5000, resetAt: new Date(Date.now() + 3_600_000).toISOString() } };
+      for (const field of text.split(/(?=\ba\d+: repository)/).slice(1)) {
+        const numbers = [...field.matchAll(/pr(\d+): pullRequest/g)].map((m) => Number(m[1]));
+        answer[/^a\d+/.exec(field)![0]] = Object.fromEntries(numbers.map((pr) => [`pr${pr}`, {
+          number: pr, state: "OPEN", isDraft: false, headRefOid: `sha${pr}`, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", maintainerCanModify: true, isCrossRepository: false,
+          commits: { nodes: [{ commit: { oid: `sha${pr}`, checkSuites: { nodes: [] }, statusCheckRollup: { contexts: { nodes: contexts(pr) } } } }] },
+        }]));
+      }
+      return answer;
+    },
+  };
+  await readCi(db, () => q as never, new Date().toISOString(), () => {}, null);
+  const heavy = checksPerQuery(db, "app");
+  assert.ok(heavy < checksPerQuery(db, "lib"), "the repo with many checks per head gets fewer PRs per query");
+  const due = new Map([["app", Array.from({ length: 50 }, (_, i) => ({ number: i + 1 }))], ["lib", Array.from({ length: 50 }, (_, i) => ({ number: 101 + i }))]]);
+  const plan = readPlan(due, (repo) => checksPerQuery(db, repo)).queries.flat();
+  assert.ok(Math.max(...plan.filter((p) => p.repo === "app").map((p) => p.numbers.length)) < Math.max(...plan.filter((p) => p.repo === "lib").map((p) => p.numbers.length)), "the read plan follows it");
+  timeout = true;
+  await w.db.prepare("DELETE FROM pr_checks WHERE repo = 'app' AND number = 1").run();
+  await readCi(db, () => q as never, new Date(Date.now() + 2 * CI_READ_MS).toISOString(), () => {}, null);
+  assert.ok(checksPerQuery(db, "app") < heavy, "a query GitHub gave up on makes the next ones smaller");
+  w.close();
+});
+
 test("a CI read cut short at time-up stores what it read, keeps the faults of the repos it left, and starts there next time", async () => {
   const w = await world();
   const db = w.db as unknown as Db;
   // A query's worth of never-read PRs in each of "app" (1..n) and "lib" (n+1..2n): one query each, "app" first by name.
-  const n = CHECKS_PER_QUERY;
+  const n = checksPerQuery(db, "app");
   await dueItems(w, Array.from({ length: 2 * n }, (_, i) => ({ n: i + 1, unread: true })));
   await putRepos(w.db, { name: "lib", visibility: "public", default_branch: "main" });
   for (const table of ["items", "item_state", "classifications"]) await w.db.prepare(`UPDATE ${table} SET repo = 'lib' WHERE repo = 'app' AND number > ?`).run(n);

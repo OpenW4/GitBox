@@ -6,7 +6,6 @@ import { leaderStatus } from "../../db/leader.ts";
 import { LEADER_ROLES } from "../../db/fence.ts";
 import * as build from "../build/index.ts";
 import * as control from "../control/index.ts";
-import * as intake from "../intake/index.ts";
 import * as jobs from "../jobs/index.ts";
 import * as mirror from "../mirror/index.ts";
 import * as runners from "../runners/index.ts";
@@ -17,7 +16,7 @@ import type { EndpointStatus } from "../build/types.ts";
 import type { DeadlineStop, PathStatRow, StepRun } from "../jobs/types.ts";
 import { minuteOf, pathDef, WEBHOOK_FAILED_PREFIX } from "../../db/path-meter.ts";
 import type { RepoErrorRow, SyncRunRow, SyncState } from "../mirror/types.ts";
-import type { TrackedRepo, TripRow } from "../control/types.ts";
+import type { TrackedRepo } from "../control/types.ts";
 
 export type HealthEnv = { id: string; label: string; kind: string; last_seen_at: string | null; created_at: string; health: string | null; health_at: string | null };
 export type LeaderFacts = { role: string; status: { leader: { at: string; since: string } | null; standbys: number; unwatched: boolean } | null };
@@ -56,7 +55,6 @@ export type HealthFacts = {
   userTokens: { login: string; updated_at: string }[];
   removals: { ack: string | null; rows: RemovalRow[] };
   unboundLogins: number;
-  surge: { trip: TripRow | undefined; held: number };
   runner: RunnerHealth | null;
   takers: TakerRow[] | null;
   /**
@@ -160,7 +158,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   const cutoff = new Date(nowMs - o.taskQueuedMs).toISOString();
   const from = new Date(nowMs - o.foreignWarnMs).toISOString();
   const [lanes, endpoint, envs, queuedAll, queuedPublic, confidentialReadyAt, privateQueued, envWaits, syncRuns, firstSyncRunAt, syncState, tracked, repoErrors, deadlines, stepRuns,
-    userTokens, ack, removalRows, trip, held, runner, takers, leaders, coreCfg, coreWaits, startDeadlines, jobWorkers, recentPaths, failed, opened] = await db.together(() => Promise.all([
+    userTokens, ack, removalRows, runner, takers, leaders, coreCfg, coreWaits, startDeadlines, jobWorkers, recentPaths, failed, opened] = await db.together(() => Promise.all([
     jobs.loadLaneState(db, ["mark"]),
     build.loadEndpointStatus(db),
     q.all(q.k.selectFrom("build_envs").select(["id", "label", "kind", "last_seen_at", "created_at", "health", "health_at"]).where("enabled", "=", 1).orderBy("id")),
@@ -181,8 +179,6 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
       .where("access.role", "in", ["operator", "maintainer"]).orderBy("user_tokens.updated_at")),
     q.get(q.k.selectFrom("audit").select((eb) => eb.fn.max<string | null>("at").as("at")).where("action", "=", "app-foreign-install-ack")),
     q.all(q.k.selectFrom("audit").select(["at", "target", "details"]).where("action", "=", "app-install-removed").where("at", ">=", from).orderBy("at", "desc")),
-    control.loadTrip(db, "outside-surge"),
-    intake.countHolds(db, { reason: "surge" }),
     runners.loadRunnerHealth(db, nowMs, o.thresholds),
     o.discord ? loadTakerRows(db, nowMs) : Promise.resolve(null),
     Promise.all(LEADER_ROLES.map(async (role): Promise<LeaderFacts> => ({ role, status: await leaderStatus(db, role, o.leaderStaleMs, nowMs) }))),
@@ -208,7 +204,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
     syncRuns, firstSyncRunAt, syncState, tracked, repoErrors, deadlines, stepRuns,
     core: { on: coreCfg.coreV2, sweep: jobs.sweepMarkOf(lanes.get(`mark|${jobs.CORE_SWEEP_MARK}|`)?.value), waits: coreWaits.map((w) => ({ ...w, number: Number(w.number) }) as CoreWait) },
-    userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, surge: { trip, held: held.surge }, runner, takers, startDeadlines,
+    userTokens, removals: { ack: ackAt, rows: removalRows }, unboundLogins: unbound, runner, takers, startDeadlines,
     jobWorkers: { ...jobWorkers, host: coreCfg.jobHost },
     paths,
     webhookFailed: failedByStatus(failed),

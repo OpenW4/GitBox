@@ -1,4 +1,4 @@
-// The outside-author protections over JSON (src/outside.ts): the three numbers, and the operator's releases.
+// The outside-author daily budgets over JSON (src/outside.ts): the two numbers, and the operator's releases.
 import { listHeldAuthors } from "../../data/intake/index.ts";
 import type { HeldAuthor } from "../../../web/src/api/types.ts";
 import { OutsideError, releaseAuthor, setOutsideLimits } from "../../outside.ts";
@@ -20,7 +20,7 @@ const wrap = async <T>(f: () => Promise<T>): Promise<T> => {
   }
 };
 
-/** Operator: sets the daily budgets and the surge threshold; 0 turns a protection off. */
+/** Operator: sets the daily budgets; 0 turns one off. */
 export async function putLimits(db: Db, req: Req) {
   operator(req, "change the outside-author limits");
   return await wrap(async () => await setOutsideLimits(db, req.user.login, req.json));
@@ -37,5 +37,5 @@ export async function releaseAll(db: Db, req: Req) {
 /** Operator: the authors with held items, most items first. */
 export async function held(db: Db, req: Req): Promise<HeldAuthor[]> {
   operator(req, "see the held authors");
-  return (await listHeldAuthors(db, { hidden: await hiddenRepos(db, req) })).map((r) => ({ author: r.author, prs: r.prs, issues: r.count - r.prs, oldest: r.oldest, surge: r.surge }));
+  return (await listHeldAuthors(db, { hidden: await hiddenRepos(db, req) })).map((r) => ({ author: r.author, prs: r.prs, issues: r.count - r.prs, oldest: r.oldest }));
 }

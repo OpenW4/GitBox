@@ -1,37 +1,24 @@
-// Outside-author protections on fake data: the three numbers, the tripped surge breaker and the items held for two authors.
+// Outside-author daily budgets on fake data: the two numbers and the items held for one author.
 import type { HeldAuthor, OutsideState } from "../types";
 import { NOW } from "./fixtures";
 
 const at = (min: number) => new Date(NOW - min * 60_000).toISOString();
 
-/** The held items: 7 over an author's daily limit, 2 in the surge. */
-let held: { reason: "limit" | "surge"; author: string }[] = [
-  ...Array.from({ length: 7 }, () => ({ reason: "limit" as const, author: "wren-lat" })),
-  ...Array.from({ length: 2 }, () => ({ reason: "surge" as const, author: "kestrel-dev" })),
-];
+/** The held items: 7 over an author's daily limit. */
+let held: { author: string }[] = Array.from({ length: 7 }, () => ({ author: "wren-lat" }));
 
-export const outside: OutsideState = {
-  prsPerDay: 5, issuesPerDay: 5, surgePerHour: 30, heldByLimit: 7, heldBySurge: 2, authors: 2,
-  tripped: { reason: "41 new items from outside authors in the last hour (more than 30)", since: at(18) },
-};
+export const outside: OutsideState = { prsPerDay: 5, issuesPerDay: 5, heldByLimit: 7, authors: 1 };
 
 const recount = (): void => {
-  outside.heldByLimit = held.filter((r) => r.reason === "limit").length;
-  outside.heldBySurge = held.filter((r) => r.reason === "surge").length;
+  outside.heldByLimit = held.length;
   outside.authors = new Set(held.map((r) => r.author)).size;
 };
-
-export function resumeSurge(): void {
-  outside.tripped = null;
-  held = held.filter((r) => r.reason !== "surge");
-  recount();
-}
 
 export const heldAuthors = (): HeldAuthor[] =>
   [...new Set(held.map((r) => r.author))].map((author) => {
     const rows = held.filter((r) => r.author === author);
     const issues = Math.floor(rows.length / 3);
-    return { author, prs: rows.length - issues, issues, oldest: at(rows.length * 130), surge: rows.some((r) => r.reason === "surge") };
+    return { author, prs: rows.length - issues, issues, oldest: at(rows.length * 130) };
   });
 
 export function releaseAuthor(author: string): number {

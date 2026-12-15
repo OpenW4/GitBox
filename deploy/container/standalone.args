@@ -1,0 +1,6 @@
+# Shared by the local standalone build and the release workflow.
+NODE_DEV_IMAGE=docker.io/library/node:26.6.0-trixie
+NODE_RUNTIME_IMAGE=docker.io/library/node:26.6.0-trixie-slim
+BRANDING=neutral
+CLAUDE_CODE_VERSION=
+BUILD_PROFILE=standalone

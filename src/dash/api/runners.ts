@@ -1,5 +1,6 @@
-// The signed-in user's Task Runners (session routes): their list, approving or denying a runner's device login
-// (src/remote/device-login.ts), setting a runner's scopes and its Max calls at once, renaming and removing one. Maintainers and
+// The signed-in user's runner credentials (session routes): Task Runners and CLI logins (`taskRunner`), their list, approving or
+// denying a device login (src/remote/device-login.ts), setting a credential's scopes and a runner's Max calls at once, renaming
+// and removing one. Maintainers and
 // operators approve and deny; anyone lists, sets the scopes and Max calls at once of, renames and removes their own, and operators
 // rename anyone's. Sending commands is granted on the rule of command connector tokens
 // (mcp.ts): by an operator or a maintainer.
@@ -53,7 +54,7 @@ async function scopesOf(db: Db, req: Req, b: Record<string, unknown>, hadAnswer 
   if (typeof b.agent !== "boolean" || typeof b.answer !== "boolean") throw new HttpError(400, "agent and answer must be true or false");
   if (b.agent && req.user.role === "viewer") throw new HttpError(403, "viewers cannot give a Task Runner agent access");
   if (b.answer && !hadAnswer && !mayGrantAnswer(req)) {
-    throw new HttpError(403, "only operators and maintainers let a Task Runner send commands");
+    throw new HttpError(403, "only operators and maintainers let a Task Runner or CLI login send commands");
   }
   return { agent: b.agent, answer: b.answer };
 }

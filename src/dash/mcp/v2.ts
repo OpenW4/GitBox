@@ -1,7 +1,7 @@
 // The agent's side of the core v2 request path (design 7.3): `command` sends the same request() as GitHub, Discord and the
 // dashboard, and `get_item` and `my_items` return the same view() as data. Used only while core_v2 is on; imports nothing from
 // src/workflow.
-import { previewRequest, request, type RequestOptions } from "../../commands/request.ts";
+import { previewRequest, request, type PreviewItem, type RequestOptions } from "../../commands/request.ts";
 import type { Command, Request, RequestResult } from "../../commands/contract.ts";
 import { entryOfCommand, skillCommands, skillsFor, stepsText, type SkillArgs } from "../../commands/skill.ts";
 import { loadFacts } from "../../item/facts.ts";
@@ -161,6 +161,18 @@ const approvesMerge = (commands: Command[]): boolean =>
   commands.some((c) => c.word === "merge" || ((c.word === "implement" || c.word === "plan") && c.thenMerge === true));
 
 /**
+ * What `answer: <words>` runs, as a real send decides it per item (taskAgain): the task that asked the open question runs again
+ * with the words, or, when no such task asked, a new task does the work in the words.
+ */
+function answerText(items: PreviewItem[]): string {
+  const again = items.filter((x) => x.ok && x.again === true).length;
+  const fresh = items.filter((x) => x.ok && x.again !== true).length;
+  const same = t("runs the task that asked the open question again, with your words as its instructions in place of the recommendation");
+  const other = t("runs a new task with your words as its instructions, as no task of a kind that runs again asked the open question");
+  return again > 0 && fresh > 0 ? t("{same} on the items a task asked; {other} on the others", { same, other }) : again > 0 ? same : other;
+}
+
+/**
  * A dry run as text: that nothing was sent, the commands in order with who read them and each one's tasks, then each item's
  * line as a real send gives it (no view line: nothing changed). An unclear reading gives the reply a real send gives.
  */
@@ -182,7 +194,8 @@ async function agentPreview(db: Db, user: User, req: Request, ro: RequestOptions
       : t("A real send is refused, so nothing runs. It reads as, in this order: {commands} (read by: {reader}).", { commands: commandsText(commands), reader }),
     ...commands.map((c, i) => {
       const e = entryOfCommand(c);
-      return `${i + 1}. ${commandText(c)}: ${e ? stepsText(e, merging) : t("runs the open question's recommendation, as get_item shows it")}`;
+      const said = e ? stepsText(e, merging) : c.word === "answer" ? answerText(p.items) : t("runs the open question's recommendation, as get_item shows it");
+      return `${i + 1}. ${commandText(c)}: ${said}`;
     }),
     ...(merging ? [t("The merge is approved: the work comes back only at a blocker.")] : []),
     ...p.items.map((x) => `${refOf(x.item)}: ${x.ok ? x.line : t("refused: {line}", { line: x.line })}`),

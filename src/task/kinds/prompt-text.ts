@@ -64,6 +64,12 @@ export const turnText = (id: TaskPromptId, item: ItemKey, task: string): string 
 const partJson = (p: Part) => ({ n: p.n, title: p.title, ...(p.detail && { detail: p.detail }), blocking: p.blocking, ...(p.file && { file: p.file }), ...(p.line && { line: p.line }), state: p.state, ...(p.notMade && { checkFoundNotMade: p.notMade }) });
 
 /** The note on the repository's downstream consumers and the consumer_uses tool (SessionInput.consumers); empty when it has none. */
+/**
+ * The report field a session fills when a person's instructions leave parts of the item out (TaskResult.droppedParts): a session
+ * reads those instructions, and the drop keeps every later fix-up and check from asking for the part again.
+ */
+export const DROPPED_LINE = 'When these instructions leave a part of this item out of the pull request (it is not to be made or checked for), give its number in "dropped": [n, ...] in your report, whatever the outcome. AutoCraft then drops that part, so no later fix-up makes it and no check asks for it. Name only parts the instructions leave out.';
+
 export function consumersLines(i: SessionInput): string[] {
   return i.consumers?.length ? [CONSUMERS_TOOLS_NOTE, `Consumers of ${i.task.item.repo}: ${i.consumers.join(", ")}.`] : [];
 }
@@ -100,6 +106,8 @@ export function fixText(i: SessionInput): string {
     ...(others.length ? ["", `Other parts of the item, not to make now: ${others.map((p) => `${p.n} (${p.state})`).join(", ")}.`] : []),
     ...(i.consumers?.length ? ["", ...consumersLines(i)] : []),
     ...contextLines(i),
+    // Only a person's instructions drop parts (src/item/reduce.ts personDrops).
+    ...(i.task.requestedBy && i.instruction.trim() ? ["", DROPPED_LINE] : []),
   ].join("\n"));
 }
 

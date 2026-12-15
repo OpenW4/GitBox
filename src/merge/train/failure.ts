@@ -48,10 +48,10 @@ import { flakeConfig, knownFlakesIn, learnFlakes, passedSince } from "../flakes.
 import { queueAuthors } from "./authors.ts";
 import { buildCar, fixesOf, REPIN_BELOW } from "./build.ts";
 import { repinEnvFor, repinHook } from "./repin.ts";
-import { CAR_FIX_NOTE, failingOf as storedFailing, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
+import { CAR_FIX_NOTE, failingOf as storedFailing, PASSED, PAUSED_NOTE, RERUN_REFUSED_MAX_MS, UNREPORTED_NOTE } from "./ci.ts";
 import { MAX_SUSPECTS } from "../batch-blame.ts";
 import { culpritAsk, culpritsOf, modelCulpritCalls, traceCulprits, type CulpritCalls } from "./culprit.ts";
-import { movedFrom, movedOnTop, pausedMembers, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
+import { movedFrom, movedOnTop, pausedMembers, pausedOnStart, rebuildFrom, stackOf, type RebuildOptions } from "./outside.ts";
 import { carBaseline, handleRedMain, mainRerunWaits, newFailures, outsideFailures, passedOnRoot } from "./redmain.ts";
 import { carFixLookup, resolutionAsks, resolutionLookup } from "./resolve.ts";
 import type { Car, CarCiReading, CarMember, Culprit, Ejection, FailureFacts, FailureVerdict, NewCar, Params, PassCtx, Train } from "./types.ts";
@@ -102,8 +102,11 @@ export const OUTSIDE_NOTE = "its new failures point outside the car";
 
 // ---- the decision (pure) ------------------------------------------------------------
 
-/** The runs a rerun covers: every run of the tip that did not succeed, running ones included (they are cancelled first). */
-const rerunIds = (reading: CarCiReading): number[] => reading.runs.filter((r) => r.conclusion !== "success").map((r) => r.runId);
+/**
+ * The runs a rerun covers: every run of the tip that did not pass, running ones included (they are cancelled first). A run that
+ * passed has no failed job to rerun, and GitHub refuses a rerun of a skipped one (a workflow whose jobs all were skipped).
+ */
+const rerunIds = (reading: CarCiReading): number[] => reading.runs.filter((r) => r.conclusion === null || !PASSED.has(r.conclusion)).map((r) => r.runId);
 
 /**
  * Whether AutoCraft's own CI run at the tip may still replace its failed check there. Each state has its bound, so a run that gets
@@ -427,7 +430,7 @@ export async function startLayers(ctx: PassCtx, input: StartInput): Promise<Car[
     // Held for its repin: the pass's start step starts it once the repin commit is written.
     const r = held.has(i) ? null : await ctx.ci.start(car);
     if (r?.ok) await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { state: "open", pr: r.pr, fork: r.fork, prAt: r.at }, onlyIf: ACTIVE_BATCH }]);
-    else if (r) {
+    else if (r && !await pausedOnStart(ctx, car, r.error)) {
       await updateCars(ctx.db, ctx.repo, [{ id: car.id, at, set: { summary: `${input.why}; its CI did not start: ${r.error.replace(/\s+/g, " ").slice(0, 200)}` }, onlyIf: ACTIVE_BATCH }]);
       ctx.log(`  ${car.branch}: its CI did not start: ${r.error.slice(0, 200)}`);
     }

@@ -370,7 +370,7 @@ function mockOverview(staff: boolean): OverviewResponse {
   return {
     now: new Date(now).toISOString(),
     capacity: {
-      runners: staff ? c(5, "/runner") : null,
+      runners: staff ? c(5, "/connect") : null,
       slots: staff ? slots(40, 17, 14.2, 9.8) : null,
       families: staff ? [{ harness: "claude", runners: 4, ...slots(32, 15, 12.6, 8.9) }, { harness: "codex", runners: 1, ...slots(8, 2, 1.6, 0.9) }] : null,
       waiting: { ...c(3, "/agents"), oldest: ago(7) },

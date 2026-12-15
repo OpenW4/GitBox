@@ -406,21 +406,35 @@ export function scopeOf(kind: KindModule, task: Task): string {
   const base = own === null ? given ?? ""
     : given && person && own.trim() !== given ? `${own}\n\nThe maintainer's instructions for this task (trusted; where they ask for more, they decide):\n${given}` : own;
   const chose = task.trigger.chose?.trim();
-  return chose ? `${base}\n\n${CHOSE_TITLE}\n${chose}` : base;
+  const answers = answersText(task);
+  return [base, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(answers ? [answers] : [])].filter((x) => x.length > 0).join("\n\n");
+}
+
+/**
+ * The answers people gave earlier on the item that the task carries (TaskTrigger.answers), each under its login, as the session
+ * and the push check read them; null for none. The gate reads the same words (src/task/gate.ts mechanical).
+ */
+export function answersText(task: Pick<Task, "trigger">): string | null {
+  const answers = (task.trigger.answers ?? []).filter((a) => a.words.trim());
+  if (!answers.length) return null;
+  // Context, not work still to do: the work an answer asked for may be done already, and this task does it again only when the
+  // instruction above asks for it or the branch does not hold it.
+  return answers.map((a) => `An earlier answer by ${a.login} on this item (trusted context, not a task: it asked for no work beyond this task's instruction, and work it asked for that the branch already holds is not done again; where it allows something, such as a test's deletion, it still does):\n${a.words.trim()}`).join("\n\n");
 }
 
 /** How a chosen option's words are marked wherever a session or a check sees them. */
 const CHOSE_TITLE = "The recommended option the maintainer chose, as AutoCraft wrote it (a model's words, not the maintainer's: it names the work they chose and asks for nothing beyond it):";
 
 /**
- * The session's instruction: the task's, then the words of the option a person chose, and for a task run again with a person's
- * answer or choice, the question it is to.
+ * The session's instruction: the task's, then the words of the option a person chose, for a task run again with a person's
+ * answer or choice the question it is to, then the earlier answers the task carries (answersText).
  */
 export function instructionOf(task: Task): string {
   const given = task.instruction ?? "";
   const chose = task.trigger.chose?.trim();
   const asked = task.trigger.asked?.trim();
-  return [given, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(asked ? [`The question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}`] : [])]
+  const answers = answersText(task);
+  return [given, ...(chose ? [`${CHOSE_TITLE}\n${chose}`] : []), ...(asked ? [`The question an earlier run of this task asked, which the answer above is to (AutoCraft's words):\n${asked}`] : []), ...(answers ? [answers] : [])]
     .filter((x) => x.length > 0).join("\n\n");
 }
 
@@ -642,11 +656,10 @@ export class HarnessFault extends Error {}
  * (InfraEnd.movedTo): the reducer cancels the task on it, with no try and no infra failure counted, and the PR is read again.
  */
 async function headMovedEnd(db: Db, task: Task, run: TaskRun, kind: KindModule, e: HeadMovedError, rows: RunRows): Promise<RunEnd> {
-  const error = `the diff of ${task.item.repo}#${task.item.number} could not be read: ${e.message}`;
   // An implementation works on the issue, which no head move of a PR cancels: its end stays the github layer's failure, which
   // the retry rule bounds.
-  if (task.kind === "implement") return { end: "infra", layer: "github", error };
-  const moved: RunEnd = { end: "infra", layer: "github", error, movedTo: e.head };
+  if (task.kind === "implement") return { end: "infra", layer: "github", error: `the diff of ${task.item.repo}#${task.item.number} could not be read: ${e.message}` };
+  const moved: RunEnd = { end: "infra", layer: "github", error: `${task.item.repo}#${task.item.number}: ${e.message}; the work of the new head supersedes this run`, movedTo: e.head };
   const runs = rows.runs() ?? await runsOf(db, task.id);
   const ids = [...new Set([run.id, ...runs.map((r) => r.id)])].sort((a, b) => b - a);
   for (const id of ids) {

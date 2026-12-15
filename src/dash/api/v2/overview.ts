@@ -48,7 +48,7 @@ export function capacity(f: OverviewFacts, staff: boolean): OverviewResponse["ca
   if (!staff) return { runners: null, slots: null, families: null, waiting };
   const harnesses = [...new Set([...f.runners.map((r) => r.harness), ...f.runs.map((r) => r.harness)].filter((h): h is string => !!h))].sort();
   return {
-    runners: count(f.runners.length, "/runner"),
+    runners: count(f.runners.length, "/connect"),
     slots: slotsOf(f.runners, f.runs, f.nowMs),
     families: harnesses.map((h) => {
       const runners = f.runners.filter((r) => r.harness === h);

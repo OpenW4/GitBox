@@ -11,7 +11,7 @@ import { loadLaneState } from "../../data/jobs/index.ts";
 import { loadSteps, type StepDef } from "../../runner/steps.ts";
 import { audit } from "../audit.ts";
 import { outsideState } from "../../outside.ts";
-import { mayResumeTrip, mergeBreakerRepo, resumeStage, TripError } from "../../data/control/index.ts";
+import { mergeBreakerRepo, resumeStage, TripError } from "../../data/control/index.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { blankIfHidden, hiddenRepos, visibleRepos } from "./visible.ts";
@@ -217,10 +217,10 @@ export async function putLimit(db: Db, req: Req) {
   return (await pipelineState(db, req)).limits.find((l) => l.step === req.params.step)!;
 }
 
-/** An operator clears a breaker; a maintainer with write permission also their repo's merge breaker. */
+/** An operator, or a maintainer with write permission on its repo, clears a repo's merge breaker. */
 export async function resumeTrip(db: Db, req: Req) {
   const repo = mergeBreakerRepo(req.params.stage);
-  if (!(repo === null ? mayResumeTrip(req.user) : await mayRunRepo(req.user, repo))) throw new HttpError(403, "only an operator, or a maintainer of its repo for a merge breaker, resumes the breaker");
+  if (repo !== null && !(await mayRunRepo(req.user, repo))) throw new HttpError(403, "only an operator, or a maintainer of its repo, resumes a merge breaker");
   try {
     await resumeStage(db, req.params.stage, req.user.login);
   } catch (e) {

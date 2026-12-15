@@ -17,6 +17,7 @@ import type { Effect } from "../effects/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID } from "../autoci/report.ts";
 import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import { takeoverText } from "../task/takeover-text.ts";
+import { namedFailure } from "../merge/flakes.ts";
 
 /** The next step for any item: start a task, merge, one named wait, one question, or done (invariant I6). */
 export function next(facts: Facts): Next {
@@ -69,7 +70,7 @@ function common(f: Facts): Next | null {
   // has landed; one that closed without landing, or a cycle of them, asks.
   const held = f.row.goal !== null || f.row.requests.length ? holdNext(f) : null;
   if (held) return held;
-  const request = f.row.requests.find((r) => afterUpdateOf(f, r)?.state !== "dropped");
+  const request = firstRequest(f, () => true);
   if (request) return requestNext(f, request);
   const first = updateFirstHold(f);
   if (first) return first;
@@ -96,6 +97,17 @@ function common(f: Facts): Next | null {
 
 /** Our push the mirror has not seen yet, or a head a run found past the mirror's (common): no new work starts. */
 const mirrorLags = (f: Facts): boolean => f.kind === "pr" && (aheadOfMirror(f) || (f.review.headLeft ?? null) !== null);
+
+/**
+ * The request next() takes among those `ok` passes: the first whose update can still reach the head, or the update that one waits
+ * for when that update is itself a queued request. An answer to the question an update's conflict asked queues the update again
+ * after the work that waits on it (apply.ts againTrigger), and that work must not hold its own update back.
+ */
+function firstRequest(f: Facts, ok: (r: TaskSpec) => boolean): TaskSpec | undefined {
+  const request = f.row.requests.find((r) => ok(r) && afterUpdateOf(f, r)?.state !== "dropped");
+  const key = request?.trigger.afterUpdate;
+  return (key !== undefined && f.row.requests.find((r) => ok(r) && r.trigger.update === key)) || request;
+}
 
 /**
  * 5. The request waited behind a pushing task, which usually pushed: it starts from the current head, not the one it was asked
@@ -125,7 +137,7 @@ function besideQuestion(f: Facts, q: Question): Next | "live" {
   // Only a pushing request starts beside the question (a read-only one leaves it to be withdrawn, keptBeside), and only when
   // no claimed or queued read-only task, or merge call, of the item is live: without a question liveDecision runs first.
   if (!pushing && !mirrorLags(f) && !liveDecision(f)) {
-    const request = f.row.requests.find((r) => r.pushes && askedByPerson(r) && afterUpdateOf(f, r)?.state !== "dropped");
+    const request = firstRequest(f, (r) => r.pushes && askedByPerson(r));
     const n = request ? holdNext(f) ?? requestNext(f, request) : null;
     if (n?.type === "start-task") return { ...n, why: `${n.why}, beside question ${q.id}` };
   }
@@ -638,7 +650,8 @@ function ownCi(f: PrFacts, ownSide: boolean): Next | null {
       const notOurs = afterNotOurs(f, ownSide);
       if (notOurs) return notOurs;
       return start(f, "ci-fix", null, {
-        failingChecks: ci.failingChecks.filter((c) => c !== unrunCheck), failingTests: ci.failing.filter((t) => t.check === undefined || t.check !== unrunCheck).map((t) => t.id),
+        failingChecks: ci.failingChecks.filter((c) => c !== unrunCheck),
+        failingTests: (ci.tests ?? ci.failing).filter((t) => t.check === undefined || t.check !== unrunCheck).map((t) => t.id),
         ...(f.redMain ? { redMain: true as const } : {}),
         ...(ci.build?.state === "failed" && ci.build.taskId !== null ? { buildTask: ci.build.taskId } : {}),
       }, `CI is red: ${ci.failingChecks.join(", ") || "failing checks"}`);
@@ -735,13 +748,14 @@ function notOursAsk(f: PrFacts): Ask | null {
   if (!last || !before || f.ci.state !== "red") return null;
   const batchTests = f.landing.to === "own-side" || !!f.merge.batch;
   const updated = batchTests || (f.tries.update?.updatedFor ?? []).length > 0;
-  const same = sameSet(last.tests, before.tests);
+  const hasNamed = last.tests.some((id) => namedFailure({ id }));
+  const same = hasNamed && sameSet(last.tests, before.tests);
   if (!updated || (!same && ends.length < NOT_OURS_MAX)) return null;
   const tests = (last.tests.length ? last.tests : f.ci.failingChecks).map((t) => t.replace(/^check:/, ""));
   const shown = tests.slice(0, 5).join(", ") + (tests.length > 5 ? `, and ${tests.length - 5} more` : "");
   const head = short(f.github.head);
   const holds = batchTests ? `A merge batch tests the PR on ${f.github.defaultBranch}` : `The branch took ${f.github.defaultBranch}`;
-  const what = shown ? `the failing tests (${shown})` : "the failing checks";
+  const what = shown ? `the failing ${hasNamed ? "tests" : "checks"} (${shown})` : "the failing checks";
   return {
     kind: "failed-twice",
     text: `The CI fix found ${ends.length} times that ${what} at ${head} are not the PR's to fix. ${holds}, and the failed jobs ran again and failed. Try the CI fix again, or answer with instructions?`,
@@ -886,10 +900,10 @@ export function queuedHold(task: Task | TaskSpec, facts: Facts): Wait | "harness
   const id = "id" in task ? task.id : task.taskId;
   const key = triesKey({ kind: task.kind, id, trigger: task.trigger });
   const tries: Tries | undefined = key ? f.tries[key] : undefined;
-  // paused: the switches and the surge breaker pause only automatic work, never a task a person asked for (owner, 11-28).
+  // paused: the switches pause only automatic work, never a task a person asked for (owner, 11-28).
   const pause = f.paused[task.kind];
   const asked = !!task.requestedBy && task.requestedBy.login !== AUTO_RULE;
-  if (pause && !(asked && (pause.by === "switch" || pause.by === "surge"))) return pausedWait(f, pause);
+  if (pause && !(asked && pause.by === "switch")) return pausedWait(f, pause);
   // source size: the last run found the source over the repo's limit, and neither the head nor the limit moved past it since; an
   // incomplete clone: the last run found AutoCraft's clone lacks objects of the commit after a repair, and the head has not moved;
   // missing packages: the last run's toolchain image lacks packages the CI gate installs, and that image has not changed.

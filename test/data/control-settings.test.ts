@@ -29,7 +29,7 @@ const files = (dir: string): string[] => readdirSync(dir, { withFileTypes: true 
 const base = (k: string): string => k.split(":")[0]!;
 
 /** Keys of `user_settings` (per person, owned by the runners module) and values of other lookups that look like setting keys. */
-const NOT_SETTINGS = new Set(["interactive_slots", "task_items", "repos", "reserve_five_hour", "reserve_weekly", "manual_only", "skip_tasks", "runner_private", "fix_red_main", "fix_red_main_repos", "ui_v2", "cwk", "cwp", "allowlist", "placement", "status", "outside-surge"]);
+const NOT_SETTINGS = new Set(["interactive_slots", "task_items", "repos", "reserve_five_hour", "reserve_weekly", "manual_only", "skip_tasks", "runner_private", "fix_red_main", "fix_red_main_repos", "ui_v2", "cwk", "cwp", "allowlist", "placement", "status"]);
 
 test("every settings key the code reads or writes is in the registry, or listed as retired or as state", () => {
   const declared = new Set([...REGISTRY.map((d) => base(d.name)), ...RETIRED_SETTINGS, ...STATE_SETTINGS.map(base)]);

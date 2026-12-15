@@ -273,10 +273,7 @@ export class OrgSetup {
     const { db, config } = this.#d;
     const state = url.searchParams.get("state") ?? "", id = Number(url.searchParams.get("installation_id"));
     const row = state ? await access.loadAppState(db, state) : undefined;
-    if (!row || !row.session_hash.startsWith("install:")) {
-      // An install started from the admin page or on GitHub: the setup URL is in every manifest.
-      return { r: operatorSession ? { redirect: "/admin/github-app" } : page(nonce, "AutoCraft", `<p class="done-text">Installed</p>`) };
-    }
+    if (!row || !row.session_hash.startsWith("install:")) return installedElsewhere(nonce, operatorSession);
     await access.takeAppState(db, state);
     const link = Date.now() - Date.parse(row.created_at) > FLOW_TTL_MS ? null : await openLink(db, "id", row.session_hash.slice("install:".length));
     if (!link) return { r: gone(nonce) };
@@ -296,6 +293,14 @@ export class OrgSetup {
     for (const f of [...this.#flows.values()]) if (f.linkId === link.id) this.#drop(f);
     return { r: page(nonce, link.org, `<p class="done-text">Done</p>`) };
   }
+}
+
+/**
+ * GitHub's return to the app's setup URL after an install that no setup link started (from the admin page or on GitHub): the
+ * setup URL is in every manifest, so it is answered with or without an OAuth App for setup links.
+ */
+export function installedElsewhere(nonce: string, operatorSession: boolean): Reply {
+  return { r: operatorSession ? { redirect: "/admin/github-app" } : page(nonce, "AutoCraft", `<p class="done-text">Installed</p>`) };
 }
 
 // ---- Pages ------------------------------------------------------------------

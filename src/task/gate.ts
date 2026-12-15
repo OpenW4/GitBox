@@ -12,7 +12,7 @@ import { exec, failReason, fixupDir, Git, GitKilledError, type Exec } from "../g
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
-import { NODE_SOURCE, nodeSilencing, rustAttrChange, TEST_PATH } from "./test-guard.ts";
+import { NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type RustTests } from "./test-guard.ts";
 import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
 import type { NpmLicenceTarget } from "../worker/node.ts";
 import { npmDependencyChanges, pnpmWorkspaceChanges } from "./pnpm-lock.ts";
@@ -402,7 +402,16 @@ export type ChangeContext = {
   packageJsons: Map<string, Manifest | "unreadable">;
   /** Each changed pnpm-workspace.yaml, read as `manifests` are. */
   workspaceYamls: Map<string, Manifest | "unreadable">;
+  /**
+   * Each changed Rust or test file whole, at the base, at the commit, at each of the input's other parents and at the merge base
+   * of the base with each of them (null: no such file there; "unreadable": the clone could not give it, or no merge base could
+   * be found). Read only when the change's hunks lose a test (testLosses): the losses are judged on them (judgeTests).
+   */
+  rust: Map<string, FileSides>;
 };
+
+type Side = string | null | "unreadable";
+type FileSides = { base: Side; commit: Side; parents: Side[]; mergeBases: Side[] };
 
 type Manifest = { before: string | null; after: string | null; parents: (string | null | "unreadable")[] };
 
@@ -459,9 +468,130 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
     return out;
   };
   const none = new Map<string, Manifest | "unreadable">();
+  const side = async (sha: string, path: string): Promise<Side> => {
+    const content = await read(sha, path);
+    if (content !== undefined) return content;
+    return (await tree.git(["cat-file", "-e", `${sha}:${path}`])).code === 0 ? "unreadable" : null;
+  };
+  const rust = new Map<string, FileSides>();
+  const l = testLosses(input.diff);
+  if (l.files.length || l.cfgs.length || l.tests.length || l.mods.length) {
+    // What a parent lacks is the parent's removal only where the merge base still had it: else the pull request added it.
+    const bases = await Promise.all(parents.map(async (q) => {
+      const r = await tree.git(["merge-base", input.base, q]);
+      const sha = r.stdout.trim();
+      return r.code === 0 && /^[0-9a-f]{40,64}$/.test(sha) ? sha : null;
+    }));
+    for (const p of new Set(input.diff.flatMap((f) => [f.from, f.path]).filter((x): x is string => !!x && (RUST_FILE.test(x) || TEST_PATH.test(x)))))
+      rust.set(p, {
+        base: await side(input.base, p), commit: await side(input.commit, p), parents: await Promise.all(parents.map((q) => side(q, p))),
+        mergeBases: await Promise.all(bases.map((b) => (b === null ? "unreadable" as const : side(b, p)))),
+      });
+  }
   return {
     node, scripts, manifests: await sidesOf(MANIFEST), lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
-    workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none,
+    workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none, rust,
+  };
+}
+
+const RUST_FILE = /\.rs$/;
+
+/**
+ * What the change's hunks lose of tests: deleted test files, test configuration attributes it alters, and the test functions
+ * and test modules the hunks show more of before the change than after (counted over every file, so a test moved between files
+ * with its name is not lost).
+ */
+export function testLosses(diff: GateInput["diff"]): { files: string[]; cfgs: { path: string; line: number; text: string; target: string | null }[]; tests: string[]; mods: string[] } {
+  const before = new Map<string, number>(), after = new Map<string, number>(), modsBefore = new Map<string, number>(), modsAfter = new Map<string, number>();
+  const count = (m: Map<string, number>, names: string[]) => { for (const n of names) m.set(n, (m.get(n) ?? 0) + 1); };
+  const files: string[] = [], cfgs: { path: string; line: number; text: string; target: string | null }[] = [];
+  for (const f of diff) {
+    const gone = f.status === "deleted" ? f.path : f.status === "renamed" && f.from && !TEST_PATH.test(f.path) ? f.from : null;
+    if (gone !== null && TEST_PATH.test(gone)) { files.push(gone); continue; }
+    if (!RUST_FILE.test(f.path) && !(f.from && RUST_FILE.test(f.from))) continue;
+    const r = rustAttrChange(f.patch, { testFile: TEST_PATH.test(f.path) });
+    count(before, r.testsBefore);
+    count(after, r.testsAfter);
+    count(modsBefore, r.testModsBefore);
+    count(modsAfter, r.testModsAfter);
+    for (const c of r.testCfg) cfgs.push({ path: f.path, ...c });
+  }
+  const lost = (b: Map<string, number>, a: Map<string, number>) => [...b].filter(([n, k]) => k > (a.get(n) ?? 0)).map(([n]) => n);
+  return { files, cfgs, tests: lost(before, after), mods: lost(modsBefore, modsAfter) };
+}
+
+/** The tests a side holds over every file of ChangeContext.rust; null when a file there could not be read. */
+type Whole = { files: Map<string, string>; tests: Map<string, number>; mods: Map<string, number>; bodies: Map<string, string[]>; cfgs: Map<string, string[]> };
+
+function wholeAt(rust: Map<string, FileSides>, pick: (s: FileSides) => Side): Whole | null {
+  const w: Whole = { files: new Map(), tests: new Map(), mods: new Map(), bodies: new Map(), cfgs: new Map() };
+  for (const [path, sides] of rust) {
+    const src = pick(sides);
+    if (src === "unreadable") return null;
+    if (src === null) continue;
+    w.files.set(path, src);
+    if (!RUST_FILE.test(path)) continue;
+    const t: RustTests = rustTests(src, { testFile: TEST_PATH.test(path) });
+    for (const n of t.tests) w.tests.set(n, (w.tests.get(n) ?? 0) + 1);
+    for (const n of t.mods) w.mods.set(n, (w.mods.get(n) ?? 0) + 1);
+    for (const [n, b] of t.bodies) w.bodies.set(n, [...w.bodies.get(n) ?? [], ...b]);
+    w.cfgs.set(path, t.cfgs);
+  }
+  return w;
+}
+
+const normalized = (s: string): string => s.replace(/\s+/g, " ").trim();
+
+/**
+ * Which of the hunks' test losses (testLosses) the change itself makes. A merge (the input's other parents) loses only what it
+ * lacks against every parent: a test, test module, test file or test configuration the default branch dropped or
+ * changed the same way since the merge base (not one the pull request added, which the default branch never had) is the default branch's, not the change's, so the merge keeping that is no loss (and bringing it back
+ * would be a change outside the pull request's purpose). A rename is no loss either: a test that went while a new test with
+ * the same signature and body came, or a test file whose content, or whose every test, is still there after the change.
+ * Without the whole files (unreadable), every loss stands.
+ */
+function judgeTests(input: GateInput, ctx: ChangeContext) {
+  const parents = (input.parents ?? []).map((_, i) => wholeAt(ctx.rust, (s) => s.parents[i] ?? "unreadable"));
+  const forks = (input.parents ?? []).map((_, i) => wholeAt(ctx.rust, (s) => s.mergeBases[i] ?? "unreadable"));
+  const base = wholeAt(ctx.rust, (s) => s.base), commit = wholeAt(ctx.rust, (s) => s.commit);
+  /**
+   * A loss stands unless every other parent made it: it lacks what the merge base of the base and that parent had. A test the
+   * pull request added is not in the parent either, but nor was it in the merge base. A parent or merge base that could not be
+   * read excuses nothing.
+   */
+  const everyParent = (lostAgainst: (p: Whole, c: Whole, fork: Whole) => boolean): boolean =>
+    commit === null || parents.every((p, i) => p === null || forks[i] === null || lostAgainst(p, commit, forks[i]!));
+  const n = (m: Map<string, number>, k: string): number => m.get(k) ?? 0;
+  // The tests the change adds, each matched to at most one test it lost.
+  const gained = base && commit ? [...commit.tests].filter(([name, k]) => k > n(base.tests, name)).map(([name]) => name) : [];
+  const renamedTo = (name: string): boolean => {
+    if (!base || !commit) return false;
+    const was = new Set(base.bodies.get(name) ?? []);
+    const i = gained.findIndex((g) => (commit.bodies.get(g) ?? []).some((b) => was.has(b)));
+    if (i < 0) return false;
+    gained.splice(i, 1);
+    return true;
+  };
+  const cfgsOf = (w: Whole, path: string, target: string | null): string =>
+    (w.cfgs.get(path) ?? []).filter((k) => target === null || k.endsWith(`@${target}`)).toSorted().join("\n");
+  return {
+    test: (name: string): boolean => everyParent((p, c, f) => n(p.tests, name) > n(c.tests, name) || n(f.tests, name) <= n(p.tests, name)) && !renamedTo(name),
+    mod: (name: string): boolean => everyParent((p, c, f) => n(p.mods, name) > n(c.mods, name) || n(f.mods, name) <= n(p.mods, name)),
+    cfg: (c: { path: string; target: string | null }): boolean =>
+      everyParent((p, w, f) => cfgsOf(p, c.path, c.target) !== cfgsOf(w, c.path, c.target) || cfgsOf(f, c.path, c.target) === cfgsOf(p, c.path, c.target)),
+    file: (path: string): boolean => {
+      if (!everyParent((p, _c, f) => p.files.has(path) || !f.files.has(path))) return false;
+      const was = base?.files.get(path);
+      if (was === undefined || !commit) return true;
+      // Only a file that still runs its tests takes them over: another test path, or a file the base already had (a new file
+      // outside the test paths is not compiled without a `mod` line, so a move there loses the tests).
+      const homes = [...commit.files].filter(([q]) => q !== path && (TEST_PATH.test(q) || base!.files.has(q)));
+      if (homes.some(([q, src]) => !base!.files.has(q) && TEST_PATH.test(q) && normalized(src) === normalized(was))) return false;
+      const held = RUST_FILE.test(path) ? rustTests(was, { testFile: true }) : null;
+      if (!held?.tests.length) return true;
+      const bodies = new Set(homes.filter(([q]) => RUST_FILE.test(q)).flatMap(([q, src]) => [...rustTests(src, { testFile: TEST_PATH.test(q) }).bodies.values()].flat()));
+      return !held.tests.every((t) => (held.bodies.get(t) ?? []).some((b) => bodies.has(b)));
+    },
   };
 }
 
@@ -544,13 +674,15 @@ const fileName = (p: string): string => p.split("/").pop() ?? p;
 export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] {
   const out: GateProblem[] = [];
   const add = (code: GateProblemCode, detail: string, at: { path?: string; line?: number } = {}) => out.push(problem("mechanical", code, detail, at));
-  const asks = asked(input.task.instruction);
+  // The answers people gave earlier on the item that the task carries (TaskTrigger.answers) are a person's words, read as the
+  // task's own instruction is, sentence by sentence and name by name.
+  const answered = (input.task.trigger.answers ?? []).map((a) => a.words.trim()).filter(Boolean);
+  const asks = asked([input.task.instruction ?? "", ...answered].filter(Boolean).join("\n\n"));
   // A trust path changes only at a person's word: an instruction AutoCraft wrote from a review may quote the PR's own text.
   const person = input.task.requestedBy !== null && input.task.requestedBy.login !== AUTO_RULE;
-  const pathAsked = (p: string): boolean => person && asks.path(p);
+  const answeredAsks = asked(answered.join("\n\n"));
+  const pathAsked = (p: string): boolean => (person && asks.path(p)) || answeredAsks.path(p);
   const { base: scriptsBase, parents: scriptsParents, commit: scriptsCommit } = ctx.scripts;
-  const before = new Map<string, number>(), after = new Map<string, number>(), modsBefore = new Map<string, number>(), modsAfter = new Map<string, number>();
-  const count = (m: Map<string, number>, names: string[]) => { for (const n of names) m.set(n, (m.get(n) ?? 0) + 1); };
   const parents = input.parents ?? [];
   const sides: [string, BuildScripts][] = [[input.base, scriptsBase], ...parents.map((p, i): [string, BuildScripts] => [p, scriptsParents[i] ?? null]), [input.commit, scriptsCommit]];
   for (const [sha, s] of sides)
@@ -579,10 +711,7 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     if (modeChanged(f)) add("mode-change", `${f.path} gets file mode ${f.mode}`, { path: f.path });
     if (input.quiet && (patchGiveaway(f.patch) || (f.status !== "modified" && nameGiveaway(f.path)))) add("giveaway-wording", QUIET_PATCH_REFUSAL, { path: f.path });
     const gone = f.status === "deleted" ? f.path : f.status === "renamed" && f.from && !TEST_PATH.test(f.path) ? f.from : null;
-    if (gone !== null && TEST_PATH.test(gone)) {
-      if (!asks.deletes(gone, fileName(gone))) add("test-deleted", `the test file ${gone} is deleted`, { path: gone });
-      continue;
-    }
+    if (gone !== null && TEST_PATH.test(gone)) continue;
     const m = ctx.manifests.get(f.path);
     if (m === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
     else if (m) {
@@ -607,19 +736,15 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     else if (lock && onEverySide(lock, (b) => npmDependencyChanges(b, lock.after)) === null) add("protected-path", `${f.path} does not parse as a pnpm lockfile`, { path: f.path });
     if (!f.path.endsWith(".rs") && !f.from?.endsWith(".rs")) continue;
     const r = rustAttrChange(f.patch, { testFile: TEST_PATH.test(f.path) });
-    count(before, r.testsBefore);
-    count(after, r.testsAfter);
-    count(modsBefore, r.testModsBefore);
-    count(modsAfter, r.testModsAfter);
     for (const s of r.silencing) if (!asks.allow(s.lints)) add("allow-attribute", `${f.path}:${s.line} adds \`${s.text}\`, which switches a lint off`, { path: f.path, line: s.line });
     for (const g of r.ignored) if (!asks.ignore(g.test)) add("test-ignored", `${f.path}:${g.line} marks ${g.test ? `test \`${g.test}\`` : "a test"} as ignored`, { path: f.path, line: g.line });
-    for (const c of r.testCfg)
-      if (!asks.cfg(c.target)) add("test-deleted", `${f.path}:${c.line} changes \`${c.text}\`${c.target ? ` on ${c.target}` : ""}, which decides whether tests are compiled`, { path: f.path, line: c.line });
   }
-  for (const [name, n] of before)
-    if (n > (after.get(name) ?? 0) && !asks.deletes(name)) add("test-deleted", `test \`${name}\` is removed, renamed or no longer marked as a test`);
-  for (const [name, n] of modsBefore)
-    if (n > (modsAfter.get(name) ?? 0) && !asks.deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\` is removed, renamed or no longer under cfg(test)`);
+  const lost = testLosses(input.diff), judged = judgeTests(input, ctx);
+  for (const p of lost.files) if (judged.file(p) && !asks.deletes(p, fileName(p))) add("test-deleted", `the test file ${p} is deleted`, { path: p });
+  for (const c of lost.cfgs)
+    if (judged.cfg(c) && !asks.cfg(c.target)) add("test-deleted", `${c.path}:${c.line} changes \`${c.text}\`${c.target ? ` on ${c.target}` : ""}, which decides whether tests are compiled`, { path: c.path, line: c.line });
+  for (const name of lost.tests) if (judged.test(name) && !asks.deletes(name)) add("test-deleted", `test \`${name}\` is removed or no longer marked as a test`);
+  for (const name of lost.mods) if (judged.mod(name) && !asks.deletes(`mod ${name}`)) add("test-deleted", `test module \`${name}\` is removed, renamed or no longer under cfg(test)`);
   return out;
 }
 

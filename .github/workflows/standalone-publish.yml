@@ -1,0 +1,161 @@
+name: Standalone publish
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: standalone-publish
+  cancel-in-progress: false
+
+env:
+  DOCKERHUB_REPO: docker.io/storytold/autocraft
+  GHCR_REPO: ghcr.io/storytold/autocraft
+
+jobs:
+  settings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.args.outputs.tag }}
+      build_args: ${{ steps.args.outputs.build_args }}
+    steps:
+      - name: Refuse a dispatch outside the upstream default branch
+        env:
+          REPOSITORY: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$REPOSITORY" != storytold/autocraft ]]; then
+            echo "::error::Standalone publish runs only in storytold/autocraft, not in $REPOSITORY"
+            exit 1
+          fi
+          if [[ "$REF_TYPE" != branch || "$REF_NAME" != "$DEFAULT_BRANCH" ]]; then
+            echo "::error::Standalone publish runs only on the default branch ($DEFAULT_BRANCH), not on $REF_TYPE $REF_NAME"
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read the standalone build arguments
+        id: args
+        run: |
+          set -euo pipefail
+          args=$(bash deploy/container/standalone-build-args.sh)
+          if digest=$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$DOCKERHUB_REPO:standalone" 2>"$RUNNER_TEMP/previous.err"); then
+            if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo "::error::$DOCKERHUB_REPO:standalone has a malformed index digest: $digest"
+              exit 1
+            fi
+            previous="$DOCKERHUB_REPO@$digest"
+          elif grep -Eqi 'manifest unknown|: not found$' "$RUNNER_TEMP/previous.err"; then
+            previous=no-previous-image
+          else
+            cat "$RUNNER_TEMP/previous.err" >&2
+            exit 1
+          fi
+          {
+            printf 'tag=standalone-%s\n' "${GITHUB_SHA:0:12}"
+            printf 'build_args<<STANDALONE_ARGS\n%s\nSOURCE_COMMIT=%s\nPREVIOUS_IMAGE=%s\nSTANDALONE_ARGS\n' "$args" "$GITHUB_SHA" "$previous"
+          } >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: settings
+    permissions:
+      contents: read
+      packages: write
+    uses: storytold/craft-common-actions/.github/workflows/docker-build.yml@0bef64f155fcea81edbd9542381777358bfbdcf4
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    with:
+      images: |
+        docker.io/storytold/autocraft
+        ghcr.io/storytold/autocraft
+      dockerfile: deploy/container/Dockerfile
+      tags: type=raw,value=${{ needs.settings.outputs.tag }}
+      build-args: ${{ needs.settings.outputs.build_args }}
+      cache-from: type=gha,scope=standalone
+      cache-to: type=gha,scope=standalone,mode=max
+      timeout-minutes: 60
+
+  verify-and-promote:
+    needs: [settings, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Log in to the registries
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login docker.io --username "$DOCKERHUB_USERNAME" --password-stdin
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Verify both registries before moving the standalone tag
+        env:
+          TAG: ${{ needs.settings.outputs.tag }}
+        run: |
+          set -euo pipefail
+          digest=
+          for repo in "$DOCKERHUB_REPO" "$GHCR_REPO"; do
+            ref="$repo:$TAG"
+            index=$(docker buildx imagetools inspect --format '{{json .Manifest}}' "$ref")
+            if ! candidate=$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$"))' <<< "$index"); then
+              echo "::error::$ref has a missing or malformed index digest"
+              exit 1
+            fi
+            if [[ -n "$digest" && "$candidate" != "$digest" ]]; then
+              echo "::error::$ref has a different index digest"
+              exit 1
+            fi
+            digest=$candidate
+            if ! manifests=$(jq -er '[.manifests[]
+              | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest")]
+              | sort_by(.platform.architecture)
+              | select(map(.platform.os + "/" + .platform.architecture) == ["linux/amd64","linux/arm64"])
+              | select(all(.[]; .digest | test("^sha256:[a-f0-9]{64}$")))
+              | .[].digest' <<< "$index"); then
+              echo "::error::$ref must hold exactly the linux/amd64 and linux/arm64 images, each with a sha256 digest"
+              exit 1
+            fi
+            while IFS= read -r platform_digest; do
+              config=$(docker buildx imagetools inspect --format '{{json .Image}}' "$repo@$platform_digest")
+              if ! jq -e --arg sha "$GITHUB_SHA" '
+                .config.Labels["org.opencontainers.image.revision"] == $sha and
+                .config.Labels["io.storytold.autocraft.profile"] == "standalone"
+                ' <<< "$config" >/dev/null; then
+                echo "::error::$repo@$platform_digest has incorrect revision or profile labels"
+                exit 1
+              fi
+            done <<< "$manifests"
+          done
+          moved=
+          promotion_failed() {
+            local unconfirmed=${2:-none}
+            echo "::error::$1. The standalone tag is confirmed at $digest in: ${moved:-no registry}. Updated but unconfirmed: $unconfirmed. Later registries were not changed. Run this job again to promote the rest."
+            printf 'Standalone promotion of `%s` stopped: %s. The standalone tag is confirmed in: %s. Updated but unconfirmed: %s. Later registries were not changed.\n' "$digest" "$1" "${moved:-no registry}" "$unconfirmed" >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          for repo in "$DOCKERHUB_REPO" "$GHCR_REPO"; do
+            if ! docker buildx imagetools create --tag "$repo:standalone" "$repo@$digest"; then
+              promotion_failed "Moving $repo:standalone failed"
+            fi
+            if ! promoted=$(docker buildx imagetools inspect --format '{{printf "%s" .Manifest.Digest}}' "$repo:standalone"); then
+              promotion_failed "$repo:standalone was updated but its digest could not be read back" "$repo"
+            fi
+            if [[ "$promoted" != "$digest" ]]; then
+              promotion_failed "$repo:standalone was updated but reads back as $promoted, not $digest" "$repo"
+            fi
+            moved="${moved:+$moved, }$repo"
+          done
+          printf 'Standalone revision `%s` (Linux AMD64 and ARM64)\n\n- `%s@%s`\n- `%s@%s`\n' \
+            "$GITHUB_SHA" "$DOCKERHUB_REPO" "$digest" "$GHCR_REPO" "$digest" >> "$GITHUB_STEP_SUMMARY"

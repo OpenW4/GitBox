@@ -39,7 +39,8 @@ export function workspacesPermission(r: { role: Role | null; workspaces: number 
 /**
  * `canAnswer`: the credential may send commands, while `role` may act at the time of the call. `canAgent`: the credential may use /mcp (always for a connector).
  */
-export type McpCaller = { tokenId: number; login: string; role: Role; canAnswer: boolean; canAgent: boolean; mayUseWorkspaces: boolean; kind: TokenKind; expiresAt: string };
+/** `taskRunner`: a runner credential that is a Task Runner (taskRunnerOf), not a CLI login; false for a connector. */
+export type McpCaller = { tokenId: number; login: string; role: Role; canAnswer: boolean; canAgent: boolean; mayUseWorkspaces: boolean; kind: TokenKind; taskRunner: boolean; expiresAt: string };
 
 /**
  * A restricted Task Runner's credential (src/remote/restricted.ts): its own caller type, with no role and no scope. Only the Task
@@ -75,7 +76,7 @@ async function insert(db: Db, login: string, hash: string, label: string | null,
   // A token made by another token never outlives it.
   const ends = Math.min(Date.now() + ttl, parent ? Date.parse(parent.expiresAt) : Infinity);
   const row = await db.write(async () => {
-    const added = await access.addToken(db, { login, hash, label, kind, scopes: { canAnswer: scopes.answer, canAgent: scopes.agent }, expiresAt: new Date(ends).toISOString(), parentId: parent?.id ?? null });
+    const added = await access.addToken(db, { login, hash, label, kind, scopes: { canAnswer: scopes.answer, canAgent: scopes.agent }, expiresAt: new Date(ends).toISOString(), parentId: parent?.id ?? null, taskRunner: kind === "runner" });
     // The helper row carries the machine the device login reported, so it is known before the first status report.
     if (added && machine) await runners.addHelper(db, { tokenId: Number(added.id), login, machine: JSON.parse(machine) as runners.Machine, helperVersion });
     return added;
@@ -159,7 +160,7 @@ export async function loadToken(db: Db, token: string | undefined): Promise<McpC
   if (!row || !row.role) return null;
   // Runner credentials from before the split carry the connector prefix.
   if (prefix === "runner" && row.kind !== "runner") return null;
-  return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: ["granted", "default"].includes(workspacesPermission(row) ?? ""), kind: row.kind as TokenKind, expiresAt: row.expires_at };
+  return { tokenId: Number(row.id), login: row.login, role: row.role, canAnswer: Number(row.can_answer) === 1, canAgent: row.kind === "connector" || Number(row.can_agent) === 1, mayUseWorkspaces: ["granted", "default"].includes(workspacesPermission(row) ?? ""), kind: row.kind as TokenKind, taskRunner: row.kind === "runner" && runners.taskRunnerOf(row), expiresAt: row.expires_at };
 }
 
 /**

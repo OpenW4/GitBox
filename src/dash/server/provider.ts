@@ -256,10 +256,10 @@ export class FakeProvider implements Provider {
 }
 
 /** The OAuth App's provider whatever the dashboard sign-in mode: the org setup link needs scopes, which a GitHub App's authorization ignores. */
-export function oauthProviderFor(config: Config): Provider {
+export function oauthProviderFor(config: Config): Provider | null {
   if (config.devAuth) return new FakeProvider(config.devPermsFile, config.devTokenTtlMs ?? undefined);
-  const { githubClientId, githubClientSecret } = config.secrets;
-  return new GitHubProvider(githubClientId, githubClientSecret);
+  const oauth = config.secrets.oauth;
+  return oauth ? new GitHubProvider(oauth.clientId, oauth.clientSecret) : null;
 }
 
 /**
@@ -268,9 +268,12 @@ export function oauthProviderFor(config: Config): Provider {
  */
 export function providerFor(config: Config, identity: () => Promise<"box" | "app">): Provider {
   if (config.devAuth) return new FakeProvider(config.devPermsFile, config.devTokenTtlMs ?? undefined);
+  const oauth = oauthProviderFor(config);
   const now = async (): Promise<Provider> => {
-    const { githubClientId, githubClientSecret, app } = config.secrets;
-    return await identity() === "app" && app ? new GitHubProvider(app.clientId, app.clientSecret) : new GitHubProvider(githubClientId, githubClientSecret);
+    const app = config.secrets.app;
+    if (await identity() === "app" && app) return new GitHubProvider(app.clientId, app.clientSecret);
+    if (!oauth) throw new Error("no GitHub sign-in credentials are available for the current identity");
+    return oauth;
   };
   // Sign-in under the app identity never falls back to the OAuth App: without app keys it fails.
   const noFallback = async (): Promise<Provider> => {

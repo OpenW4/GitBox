@@ -95,8 +95,8 @@ describe("over HTTP", async () => {
   const claimBody = () => ({ requestId: `req-${randomToken(8)}`, protocol: PROTOCOL_VERSION, helperVersion: "1.3.0", harness: "claude", harnessVersion: "2.1", tiers: { top: "opus" } });
   const claim = (bearer: string) => post(ROUTES.claim, claimBody(), bearer);
   const poll = async (credential: string) => (await post(ROUTES.loginPoll, {}, credential)).body.state;
-  const start = async (credential: string, scopes?: { agent?: boolean; answer?: boolean }) => {
-    const r = await post(ROUTES.loginStart, { credentialHash: sha256hex(credential), label: "laptop", machine: { hostname: "box1", platform: "linux", arch: "x64" }, helperVersion: "1.3.0", ...(scopes && { scopes }) });
+  const start = async (credential: string, scopes?: { agent?: boolean; answer?: boolean }, runner?: boolean) => {
+    const r = await post(ROUTES.loginStart, { credentialHash: sha256hex(credential), label: "laptop", machine: { hostname: "box1", platform: "linux", arch: "x64" }, helperVersion: "1.3.0", ...(scopes && { scopes }), ...(runner && { runner }) });
     assert.equal(r.status, 200, JSON.stringify(r.body));
     return r.body as unknown as LoginStartReply;
   };
@@ -144,7 +144,7 @@ describe("over HTTP", async () => {
     assert.equal((await mcp(connector)).status, 200);
     const noAgent = await mcp(runner);
     assert.equal(noAgent.status, 403);
-    assert.match(String((noAgent.body.error as { message: string }).message), /tick Agent access/);
+    assert.match(String((noAgent.body.error as { message: string }).message), /turn on Agent access in its row under Task Runners/);
   });
 
   test("with the workspaces permission, which a maintainer has by default, a tool call of a credential that sends commands may carry a patch at the workspace limit that JSON escaping doubles, past the dashboard's usual body cap", async () => {
@@ -192,6 +192,21 @@ describe("over HTTP", async () => {
     const list = await maint<RunnersReply>("POST", "/api/runners/approve", { code: userCode, agent: true, answer: true });
     assert.ok(list.runners.some((r) => r.label === "laptop" && r.agent && r.answer));
     assert.ok((await toolNames(credential)).includes("command"));
+  });
+
+  test("a CLI login is listed apart from Task Runners and gets its commands switch; a Task Runner's login is listed as one", async () => {
+    const cli = `acrun_${randomToken(32)}`, runner = `acrun_${randomToken(32)}`;
+    const a = await start(cli), b = await start(runner, undefined, true);
+    const maint = await signedIn("maint");
+    assert.equal((await maint<PendingRunnerLogin>("GET", `/api/runners/pending?code=${a.userCode}`)).runner, false);
+    assert.equal((await maint<PendingRunnerLogin>("GET", `/api/runners/pending?code=${b.userCode}`)).runner, true);
+    await maint("POST", "/api/runners/approve", { code: a.userCode, label: "kind-cli", agent: true, answer: false });
+    const list = await maint<RunnersReply>("POST", "/api/runners/approve", { code: b.userCode, label: "kind-runner", agent: true, answer: false });
+    const row = (label: string) => list.runners.find((r) => r.label === label)!;
+    assert.deepEqual([row("kind-cli").taskRunner, row("kind-runner").taskRunner], [false, true]);
+    assert.ok(!(await toolNames(cli)).includes("command"));
+    await maint("POST", "/api/runners/scopes", { id: row("kind-cli").tokenId, agent: true, answer: true });
+    assert.ok((await toolNames(cli)).includes("command"));
   });
 
   test("device login: the runner starts, a maintainer looks up the code and approves, the runner polls and claims", async () => {

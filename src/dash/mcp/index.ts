@@ -51,7 +51,7 @@ import { availableEntries as listed } from "../../skills/registry.ts";
 import { runnableSkillNames } from "../../commands/skill.ts";
 import { loadQuiet } from "../../data/security/index.ts";
 import { onRepos } from "../../data/control/index.ts";
-import { loadTrips, OUTSIDE_SURGE_KEY, readConfig, setting, SETTINGS } from "../../data/control/index.ts";
+import { loadTrips, readConfig, setting, SETTINGS } from "../../data/control/index.ts";
 import { getItemV2, myItemsV2, runSkillV2, sendCommandV2, skillsV2 } from "./v2.ts";
 import { loadUserRuns } from "../../data/inference/index.ts";
 import * as promptApi from "../api/prompts.ts";
@@ -91,6 +91,8 @@ export type McpEnv = {
   baseUrl: string | null;
   /** The kind of credential calling: an MCP Connector token, or a Task Runner credential with agent access. */
   credential: "connector" | "runner";
+  /** A runner credential that is a Task Runner (taskRunnerOf), not a CLI login. */
+  taskRunner?: boolean;
   /** The credential was made to send commands and its login is an operator or maintainer: the command tool is offered and allowed. */
   canAnswer: boolean;
   /** The login has the workspaces permission (operators and maintainers by default, unless an operator turned it off): with `canAnswer`, the workspace tools are offered and allowed. */
@@ -524,8 +526,8 @@ export const REPO_CONTROL_TOOLS = [
   },
   {
     name: "resume_breaker",
-    description: `Resumes a tripped circuit breaker, as the Pipeline page does. merge:<repo> is a repository's merge breaker, which pauses its merges while it is open (nothing trips it now): operators, and maintainers with write access to the repository. ${OUTSIDE_SURGE_KEY} is the instance-wide outside-author surge breaker: operators only. list_repos shows a paused merge breaker.`,
-    inputSchema: { type: "object", additionalProperties: false, required: ["breaker"], properties: { breaker: { type: "string", description: `merge:<repo>, e.g. merge:photocraft, or ${OUTSIDE_SURGE_KEY}.` } } },
+    description: `Resumes a tripped circuit breaker, as the Pipeline page does. merge:<repo> is a repository's merge breaker, which pauses its merges while it is open (nothing trips it now): operators, and maintainers with write access to the repository. list_repos shows a paused merge breaker.`,
+    inputSchema: { type: "object", additionalProperties: false, required: ["breaker"], properties: { breaker: { type: "string", description: "merge:<repo>, e.g. merge:photocraft." } } },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   },
   {
@@ -604,7 +606,7 @@ export const WORK_READ_TOOLS = [
 export const RUNNER_TOOLS = [
   {
     name: "list_runners",
-    description: "Your user's own Task Runners as on the Connect page: id, name, machine, readiness, last seen, harness, version, Max calls at once, agent access, whether it sends commands, made and expiry. Work you start runs on other people's shared runners first, so none of your own is needed while one of them takes it and has a free slot: monitor's Task Runner line says which can take your work now.",
+    description: "Your user's own Task Runners and CLI logins as on the Connect page: id, kind (task runner, or cli login: an `autocraft login` credential that runs no model calls), name, machine, readiness, last seen, harness, version, Max calls at once, agent access, whether it sends commands, made and expiry. Work you start runs on other people's shared runners first, so none of your own is needed while one of them takes it and has a free slot: monitor's Task Runner line says which can take your work now.",
     inputSchema: { type: "object", additionalProperties: false, properties: {} },
     annotations: { readOnlyHint: true },
   },
@@ -989,14 +991,20 @@ async function listRepos(env: McpEnv): Promise<ToolResult> {
   return show(`${rows.length} repositories with their settings (merge: the landing queue's settings, dry run and merge check). mayManage: your user may change them (set_repo_switch, set_fix_red_main, set_optional_check, set_build_feature, set_merge_settings, set_merge_dry_run, set_merge_check, resume_breaker).`, "repositories", rows);
 }
 
-const NO_ANSWER = "this credential cannot send commands: on the dashboard's Connect page, make a token that sends commands, or allow commands for this Task Runner";
+/** The refusal of the command tool, naming where the calling credential's switch is on the Connect page. */
+const noAnswer = (env: McpEnv): string =>
+  env.credential === "connector"
+    ? "this agent token cannot send commands: on the dashboard's Connect page, under Agent and CLI access, make a new agent token with Can send commands on"
+    : env.taskRunner
+      ? "this Task Runner cannot send commands: on the dashboard's Connect page, under Task Runners, turn on Can send commands in its row"
+      : "this CLI login cannot send commands: on the dashboard's Connect page, under Agent and CLI access, turn on Can send commands in its row";
 const PERMISSION_HINT = " (your GitHub permission is read with your newest dashboard session, or through the GitHub App when you have none; sign in to the dashboard if neither can read it)";
 /** A write refusal in a command's reply, request()'s line for no write access or for a permission it could not read: it gets the hint. */
 const WRITE_REFUSAL = /has no write access to|could not read \S+'s write access to/;
 
 /** The one place that refuses the command tool to a credential made without it. */
 function requireCommands(env: McpEnv): void {
-  if (!env.canAnswer) throw new HttpError(403, NO_ANSWER);
+  if (!env.canAnswer) throw new HttpError(403, noAnswer(env));
 }
 
 const NO_WORKSPACES = "your user does not have the workspaces permission, which the workspace tools need: operators and maintainers have it unless an operator turned it off for the login, and an operator turns it back on (autocraft-server access workspaces <login> on)";
@@ -2131,11 +2139,14 @@ async function cancelTaskTool(env: McpEnv, raw: unknown): Promise<ToolResult> {
   return failed.length ? { text: `${head}\nCould not cancel: ${failed.join("; ")}.`, isError: true } : { text: head };
 }
 
-const runnersText = (r: Awaited<ReturnType<typeof runnersApi.list>>): ToolResult =>
-  show(`${r.runners.length} Task Runner${r.runners.length === 1 ? "" : "s"}.`, "task runners", r.runners.map((h) => ({
-    id: h.tokenId, label: h.label, machine: h.machine ? `${h.machine.hostname} (${h.machine.platform} ${h.machine.arch})` : null, readiness: h.readiness, lastSeen: h.lastSeen,
+const runnersText = (r: Awaited<ReturnType<typeof runnersApi.list>>): ToolResult => {
+  const n = r.runners.filter((h) => h.taskRunner).length;
+  const cli = r.runners.length - n;
+  return show(`${n} Task Runner${n === 1 ? "" : "s"}, ${cli} CLI login${cli === 1 ? "" : "s"}.`, "task runners", r.runners.map((h) => ({
+    id: h.tokenId, kind: h.taskRunner ? "task runner" : "cli login", label: h.label, machine: h.machine ? `${h.machine.hostname} (${h.machine.platform} ${h.machine.arch})` : null, readiness: h.readiness, lastSeen: h.lastSeen,
     harness: h.harness, version: h.helperVersion, maxCalls: h.maxCalls, agent: h.agent, answer: h.answer, createdAt: h.createdAt, expiresAt: h.expiresAt,
   })));
+};
 
 /** list_runners: GET /api/runners. */
 async function listRunners(env: McpEnv, raw: unknown): Promise<ToolResult> {

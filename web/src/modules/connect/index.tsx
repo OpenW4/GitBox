@@ -3,7 +3,7 @@ import { lazyView } from "../../registry/lazyView";
 
 const ConnectView = lazyView(() => import("./views"), "ConnectView");
 
-/** The MCP Connector and Task Runners. Opened by a device-login link, not from the rail. */
+/** Connect: agent tokens, CLI logins, Task Runners and Discord linking; in the rail for operators and maintainers, and opened by a device-login link. */
 export const connectModule: FeatureModule = {
   id: "connect",
   permission: "viewer",

@@ -31,12 +31,12 @@ export function HomeV2View(_: ViewProps) {
     : connected === 1 ? t("1 Task Runner running {n} calls", { n: calls }) : t("{count} Task Runners running {n} calls", { count: connected, n: calls });
   return (
     <Page narrow title={t("Home")}>
-      {/* The status line opens the Overview; with no Task Runner connected, setting one up keeps its own link to the Runner page. */}
+      {/* The status line opens the Overview; with no Task Runner connected, setting one up keeps its own link to the Connect page. */}
       <div className="relative flex min-h-11 items-center gap-2.5 rounded-xl border border-line bg-raised px-3.5 py-2.5 text-sm hover:bg-ink/[0.04]">
         <span aria-hidden className={cn("size-2.5 shrink-0 rounded-full", connected ? "bg-ok" : "bg-bad")} />
         <span className="min-w-0 flex-1">
           <Link to="/overview" className="rounded before:absolute before:inset-0 before:rounded-xl">{runnerLine}</Link>
-          {connected === 0 && <> · <Link to="/runner" className="relative z-10 rounded font-semibold text-accent-ink hover:underline">{t("Set up a Task Runner")}</Link></>}
+          {connected === 0 && <> · <Link to="/connect" className="relative z-10 rounded font-semibold text-accent-ink hover:underline">{t("Set up a Task Runner")}</Link></>}
         </span>
       </div>
       <Section title={t("Needs your answer")}>

@@ -8,7 +8,7 @@
 // One file, only `node:` imports, Node 22 or later. The dashboard serves it at /mcp/autocraft.mjs and /worker/autocraft.mjs.
 // The harness runs inside bubblewrap on Linux and WSL, inside sandbox-exec on macOS.
 //
-//   autocraft login <server-url> [--label X] [--no-wait] [--answer] [--no-agent]  makes a credential and has it approved on the dashboard
+//   autocraft login <server-url> [--label X] [--no-wait] [--answer] [--no-agent] [--runner]  makes a credential and has it approved on the dashboard
 //   autocraft login --wait                 waits for the approval of a login started with --no-wait (at most 9 minutes)
 //   autocraft login <server-url> --stdin   stores a Task Runner credential given on stdin
 //   autocraft harness claude [--keychain]  a `claude setup-token` token on stdin, or (macOS) Claude Code's own login from the Keychain
@@ -34,7 +34,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer } from "node:http";
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync, chmodSync, closeSync } from "node:fs";
 import { homedir, hostname, userInfo } from "node:os";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.5";
+export const HELPER_VERSION = "1.16.7";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -123,7 +123,7 @@ export const ENCODINGS = /** @type {const} */ (["gzip+base64"]);
  */
 /** @typedef {{ ok: true, reserve: Reserve, encodings?: Encoding[], currentHelper?: string }} StatusReply */
 /** @typedef {{ hostname: string, platform: string, arch: string }} Machine */
-/** @typedef {{ credentialHash: string, label: string, machine: Machine, helperVersion: string, scopes?: { agent?: boolean, answer?: boolean } }} LoginStart */
+/** @typedef {{ credentialHash: string, label: string, machine: Machine, helperVersion: string, scopes?: { agent?: boolean, answer?: boolean }, runner?: boolean }} LoginStart */
 /** @typedef {{ userCode: string, verifyUrl: string, interval: number, expiresIn: number, discordConnect?: string }} LoginStartReply */
 /** @typedef {"pending" | "approved" | "denied" | "expired"} LoginState */
 /** @typedef {{ state: LoginState }} LoginPollReply */
@@ -2121,9 +2121,10 @@ const saveConfig = (c) => writePrivate(join(configDir(), "config.json"), c);
  * @property {number} [id]
  * @property {string} [login]
  * @property {string} [label]
+ * @property {boolean} [runner] the credential was logged in for a Task Runner (`login --runner`), not as a CLI login
  * @property {PendingLogin} [pending]
  */
-/** @typedef {{ server: string, credential: string, label: string, userCode?: string, verifyUrl?: string, interval?: number, expiresAt?: number }} PendingLogin */
+/** @typedef {{ server: string, credential: string, label: string, runner?: boolean, userCode?: string, verifyUrl?: string, interval?: number, expiresAt?: number }} PendingLogin */
 const credentialsFile = () => join(configDir(), "credentials.json");
 /** @returns {Credentials} */
 const loadCredentials = () => readJson(credentialsFile()) ?? {};
@@ -4170,7 +4171,8 @@ export const credentialHash = (c) => createHash("sha256").update(c).digest("hex"
 const loginMissing = (server) => new Error(`${server} does not offer Task Runner logins yet (its AutoCraft is older): store a credential from its Connect page with \`autocraft login ${server} --stdin\``);
 
 /**
- * `login <server-url> [--label X] [--no-wait]`: makes a credential, keeps it, and asks the server to have it approved;
+ * `login <server-url> [--label X] [--no-wait] [--runner]`: makes a credential, keeps it, and asks the server to have it approved,
+ * as a CLI login, or with --runner (what `setup` runs) as a Task Runner;
  * `login --wait`: waits for that approval; `login <server-url> --stdin`: stores a credential given on stdin.
  * Exit codes: 0 approved (or started, with --no-wait), 3 still waiting after --wait, 1 denied, expired or failed.
  * @param {string[]} argv
@@ -4179,8 +4181,8 @@ async function cmdLogin(argv) {
   const flags = new Set(argv.filter((a) => a.startsWith("--")));
   const label = argValues(argv, "--label")[0];
   const url = argv.find((a, i) => !a.startsWith("--") && argv[i - 1] !== "--label");
-  const usage = "usage: autocraft login <server-url> [--label <name>] [--no-wait] [--answer] [--no-agent] | login --wait | login <server-url> --stdin";
-  for (const f of flags) if (!["--label", "--no-wait", "--wait", "--stdin", "--answer", "--no-agent"].includes(f)) throw new Error(usage);
+  const usage = "usage: autocraft login <server-url> [--label <name>] [--no-wait] [--answer] [--no-agent] [--runner] | login --wait | login <server-url> --stdin";
+  for (const f of flags) if (!["--label", "--no-wait", "--wait", "--stdin", "--answer", "--no-agent", "--runner"].includes(f)) throw new Error(usage);
   if (flags.has("--wait")) {
     if (url || flags.has("--stdin") || flags.has("--no-wait")) throw new Error(usage);
     const p = loadCredentials().pending;
@@ -4190,19 +4192,20 @@ async function cmdLogin(argv) {
   if (!url) throw new Error(usage);
   const server = serverUrl(url);
   if (flags.has("--stdin")) {
-    const credential = await readSecret("Task Runner credential: ");
+    const credential = await readSecret("Credential: ");
     if (!credential || /\s/.test(credential)) throw new Error("no credential on stdin");
     approve({ server, credential, label: label ?? "" });
     console.log(`logged in to ${server}`);
     return 0;
   }
-  const name = (label ?? `${hostname()}`).trim().slice(0, 100) || "Task Runner";
+  const runner = flags.has("--runner");
+  const name = (label ?? `${hostname()}`).trim().slice(0, 100) || (runner ? "Task Runner" : "CLI");
   /** @type {PendingLogin} */
-  const p = { server, credential: newCredential(), label: name };
+  const p = { server, credential: newCredential(), label: name, ...(runner && { runner: true }) };
   // Kept before the server hears of it, so a login cut off here leaves nothing usable behind on the server.
   saveCredentials({ ...loadCredentials(), pending: p });
   /** @type {LoginStart} */
-  const body = { credentialHash: credentialHash(p.credential), label: name, machine: machine(), helperVersion: HELPER_VERSION, scopes: { agent: !flags.has("--no-agent"), answer: flags.has("--answer") } };
+  const body = { credentialHash: credentialHash(p.credential), label: name, machine: machine(), helperVersion: HELPER_VERSION, scopes: { agent: !flags.has("--no-agent"), answer: flags.has("--answer") }, ...(runner && { runner: true }) };
   /** @type {LoginStartReply} */
   let r;
   try { r = await withRetry(() => api(server, ROUTES.loginStart, null, body), { tries: 4, deadline: Date.now() + 60_000, baseMs: 2000 }); }
@@ -4213,7 +4216,7 @@ async function cmdLogin(argv) {
   }
   Object.assign(p, { userCode: r.userCode, verifyUrl: r.verifyUrl, interval: r.interval, expiresAt: Date.now() + r.expiresIn * 1000 });
   saveCredentials({ ...loadCredentials(), pending: p });
-  console.log(`To add this Task Runner, open ${r.verifyUrl}`);
+  console.log(`To approve this ${runner ? "Task Runner" : "CLI login"}, open ${r.verifyUrl}`);
   console.log(`and check that it shows the code ${r.userCode} (valid for ${Math.round(r.expiresIn / 60)} minutes).`);
   // A Discord member an operator allows connects a restricted Task Runner by typing the code to the bot instead.
   if (typeof r.discordConnect === "string" && /^\/autocraft runner connect [A-Z]{4}-[A-Z]{4}$/.test(r.discordConnect)) console.log(`Or, if you are allowed to connect from Discord, send there: ${r.discordConnect}`);
@@ -4221,10 +4224,10 @@ async function cmdLogin(argv) {
   return awaitApproval(p, p.expiresAt ?? Date.now() + WAIT_MS);
 }
 
-/** Stores `p` as the approved credential, and its server as the config's. @param {{ server: string, credential: string, label: string }} p */
+/** Stores `p` as the approved credential, and its server as the config's. @param {{ server: string, credential: string, label: string, runner?: boolean }} p */
 function approve(p) {
   const { pending: _p, ...rest } = loadCredentials();
-  saveCredentials({ ...(rest.server === p.server && { id: rest.id, login: rest.login }), server: p.server, credential: p.credential, label: p.label, state: "approved" });
+  saveCredentials({ ...(rest.server === p.server && { id: rest.id, login: rest.login }), server: p.server, credential: p.credential, label: p.label, ...(p.runner && { runner: true }), state: "approved" });
   const { agentToken: _a, ...cfg } = loadConfig();
   saveConfig({ ...cfg, server: p.server });
 }
@@ -4248,7 +4251,7 @@ async function awaitApproval(p, until) {
     }
     if (r?.state === "approved") {
       approve(p);
-      console.log(`approved: logged in to ${p.server} as Task Runner "${p.label}"`);
+      console.log(`approved: logged in to ${p.server} as ${p.runner ? "Task Runner" : "CLI login"} "${p.label}"`);
       return 0;
     }
     if (r && r.state !== "pending") return loginEnded(p, r.state);
@@ -5193,8 +5196,8 @@ export function setupSteps(f) {
   }
   if (!f.loggedIn) {
     const other = f.server && f.loggedInTo && f.loggedInTo !== f.server;
-    if (f.server) out.push({ id: "login", problem: other ? `logged in to ${f.loggedInTo}, not to ${f.server}` : "not logged in to a dashboard", fix: `Log in to ${f.server}${other ? ` (this replaces the login to ${f.loggedInTo})` : ""}, then approve the code on its Connect page.`, cmd: `${f.me} login ${shq(f.server)}` });
-    else out.push({ id: "login", problem: "not logged in to a dashboard", fix: "Run `autocraft setup <dashboard URL>`, or `autocraft login <dashboard URL>`." });
+    if (f.server) out.push({ id: "login", problem: other ? `logged in to ${f.loggedInTo}, not to ${f.server}` : "not logged in to a dashboard", fix: `Log in to ${f.server}${other ? ` (this replaces the login to ${f.loggedInTo})` : ""}, then approve the code on its Connect page.`, cmd: `${f.me} login ${shq(f.server)} --runner` });
+    else out.push({ id: "login", problem: "not logged in to a dashboard", fix: "Run `autocraft setup <dashboard URL>`, or `autocraft login <dashboard URL> --runner`." });
   }
   return out;
 }
@@ -5528,6 +5531,21 @@ function lingerOff() {
   return r.status === 0 && r.stdout.trim() === "no";
 }
 
+/**
+ * The node the service runs: the first `node` in an absolute PATH entry that is this same binary, else `execPath`. Node
+ * reports its real path (Homebrew's Cellar/node/<version>/bin/node), which an upgrade deletes; the PATH link follows
+ * upgrades. A relative entry is skipped: it names a different file from the service's directory, and systemd refuses it.
+ * @param {string} execPath @param {string | undefined} path
+ */
+export function serviceNode(execPath, path) {
+  const real = realpathSync(execPath);
+  for (const d of (path ?? "").split(delimiter).filter(isAbsolute)) {
+    const c = join(d, "node");
+    try { if (realpathSync(c) === real) return c; } catch { /* next */ }
+  }
+  return execPath;
+}
+
 /** `service install | uninstall | status`. @param {string[]} argv */
 async function cmdService(argv) {
   const [action, ...given] = argv;
@@ -5540,7 +5558,7 @@ async function cmdService(argv) {
   if (action === "install") {
     const rest = dropParallel(given);
     needLogin(loadConfig());
-    const run = [process.execPath, realpathSync(self), "work", ...rest];
+    const run = [serviceNode(process.execPath, process.env.PATH), realpathSync(self), "work", ...rest];
     const env = Object.fromEntries(SERVICE_ENV.flatMap((k) => (process.env[k] ? [[k, String(process.env[k])]] : [])));
     mkdirSync(dirname(file), { recursive: true });
     if (mac) {
@@ -5857,22 +5875,26 @@ function migrateAtStart() {
 /** A wrong command line: exit code 2. */
 class UsageError extends Error {}
 
+/** Where this machine's credential gets its Can send commands switch on the dashboard's Connect page. */
+const commandsPlace = () => (loadCredentials().runner
+  ? "turn on Can send commands in this Task Runner's row on the dashboard's Connect page, under Task Runners"
+  : "turn on Can send commands in this CLI login's row on the dashboard's Connect page, under Agent and CLI access");
 /** @param {Set<string>} has */
 const commandWhy = (has) => (has.has("my_items")
-  ? "this Task Runner cannot send commands: allow commands for it on the Connect page, and use a maintainer or operator login"
+  ? `this credential cannot send commands: ${commandsPlace()}, and use a maintainer or operator login`
   : "the server did not offer it");
 /** @param {Set<string>} has */
 const workspaceWhy = (has) => (has.has("my_items")
-  ? "only operators, and maintainers with write access to the repository, open workspaces, with the workspaces permission (operators and maintainers have it unless an operator turned it off) and a credential that sends commands (allow commands for this Task Runner on the Connect page), and only where a kubernetes environment takes them"
+  ? `only operators, and maintainers with write access to the repository, open workspaces, with the workspaces permission (operators and maintainers have it unless an operator turned it off) and a credential that sends commands (${commandsPlace()}), and only where a kubernetes environment takes them`
   : "the server did not offer it");
 const LOCAL_WHY = "model calls run on the server's accounts here: the server is not in the user-local inference mode";
 /** @param {Set<string>} has */
 const repoWhy = (has) => (has.has("my_items")
-  ? "only operators, and maintainers with write access to the repository, change its settings or cancel its work, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
+  ? `only operators, and maintainers with write access to the repository, change its settings or cancel its work, with a credential that sends commands (${commandsPlace()})`
   : "the server did not offer it");
 /** @param {Set<string>} has */
 const steerStatusWhy = (has) => (has.has("my_items")
-  ? "only operators, and maintainers with write access to every repository the call names (a call that names no repository: operators only), read a model call's steer messages, with a credential that sends commands (allow commands for this Task Runner on the Connect page)"
+  ? `only operators, and maintainers with write access to every repository the call names (a call that names no repository: operators only), read a model call's steer messages, with a credential that sends commands (${commandsPlace()})`
   : "the server did not offer it");
 /** @param {Set<string>} has */
 const pickWhy = (has) => (has.has("list_model_calls") ? "only maintainers and operators pick model calls" : LOCAL_WHY);
@@ -5948,7 +5970,7 @@ export const CLI_COMMANDS = [
   { path: ["repos", "merge-settings"], tool: "set_merge_settings", args: ["repo"], flags: { quiet: "quiet_minutes", hold: "hold_minutes", "hold-auto": "hold_auto" }, usage: "<repo> [--quiet M] [--hold M | --hold-auto] [--runs K] [--beta B]", summary: "set a repository's landing queue settings: quiet time, hold limit, runs in flight, beta", why: repoWhy, needs: N_REPO, example: `autocraft repos merge-settings designcraft --quiet 2` },
   { path: ["repos", "merge-dry-run"], tool: "set_merge_dry_run", args: ["repo", "on"], usage: "<repo> on|off", summary: "run a repository's landing queue dry (nothing pushed, opened or merged) or live", why: repoWhy, needs: N_REPO },
   { path: ["repos", "merge-check"], tool: "set_merge_check", args: ["repo", "on"], usage: "<repo> on|off", summary: "post AutoCraft's merge check on a repository's pull requests, or stop", why: repoWhy, needs: N_REPO },
-  { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>|outside-surge", summary: "resume a tripped circuit breaker (outside-surge: operators only)", why: repoWhy, needs: N_REPO, example: `autocraft repos resume-breaker merge:designcraft` },
+  { path: ["repos", "resume-breaker"], tool: "resume_breaker", args: ["breaker"], usage: "merge:<repo>", summary: "resume a repository's tripped merge breaker", why: repoWhy, needs: N_REPO, example: `autocraft repos resume-breaker merge:designcraft` },
   { path: ["stats"], tool: "stats", usage: "", summary: "items per state and repository, tasks running now, and the last 7 days of tasks" },
   { path: ["overview"], tool: "overview", usage: "", summary: "AutoCraft health: capacity, flow of work, throughput, landing queues, other queues and service" },
   { path: ["monitor"], tool: "monitor", jsonFormat: true, usage: "[--repo R] [--since T] [--json]", summary: "what is wrong right now and where: current problems ranked by impact, landing queue lines and capacity, with --json the report as JSON (--since: an ISO time or 90m, 6h, 2d)", example: `autocraft monitor --since 2h` },
@@ -6036,7 +6058,7 @@ export function mcpClient(server, credential) {
       try { reason = JSON.parse(text)?.error?.message ?? ""; } catch { reason = text.slice(0, 300); }
       if (res.status === 401) throw new Error(`the server refused the credential (revoked or expired): run \`autocraft login ${server}\``);
       // A server from before agent access answers a runner credential with its connector message.
-      if (res.status === 403) throw new Error(reason && !/MCP Connector|agent access/i.test(reason) ? redact(reason) : `this credential has no Agent access, so server commands (items, item, do, ...) are refused. Fix: tick Agent access for this Task Runner on the dashboard's Connect page, or run \`autocraft login ${server} --answer\` to make a credential with Agent access that may send commands`);
+      if (res.status === 403) throw new Error(reason && !/MCP Connector|agent access/i.test(reason) ? redact(reason) : `this credential has no Agent access, so server commands (items, item, do, ...) are refused. Fix: turn on Agent access for this credential in its row on the dashboard's Connect page, or run \`autocraft login ${server} --answer\` to make a credential with Agent access that may send commands`);
       throw new HttpError("/mcp", res.status, reason || text, retryAfterMs(res.headers.get("retry-after")));
     }
     if (notify || !text.trim()) return undefined;
@@ -6415,9 +6437,9 @@ function cmdLogs(argv) {
  */
 /** @type {readonly LocalCommand[]} */
 const LOCAL_SETUP = [
-  { topic: "runner", path: ["login"], line: "login <url> [--label X] [--answer] [--no-agent] [--no-wait]", summary: "make a credential and wait for its approval on the dashboard; --answer also lets it send commands; --no-agent asks for no Agent access", example: "autocraft login https://autocraft.example --answer" },
+  { topic: "runner", path: ["login"], line: "login <url> [--label X] [--answer] [--no-agent] [--runner] [--no-wait]", summary: "make a CLI login and wait for its approval on the dashboard; --answer also lets it send commands; --no-agent asks for no Agent access; --runner makes it a Task Runner (setup does this)", example: "autocraft login https://autocraft.example --answer" },
   { topic: "runner", path: ["login"], line: "login --wait", summary: "wait for a login started with --no-wait (at most 9 minutes)" },
-  { topic: "runner", path: ["login"], line: "login <url> --stdin", summary: "store a Task Runner credential read from stdin" },
+  { topic: "runner", path: ["login"], line: "login <url> --stdin", summary: "store a credential read from stdin" },
   { topic: "runner", path: ["harness"], line: "harness claude [--keychain]", summary: "store a `claude setup-token` token from stdin; --keychain: Claude Code's login (macOS)" },
   { topic: "runner", path: ["harness"], line: "harness claude --config-dir [<dir>]", summary: "use a Claude config directory's login (default ~/.claude; Linux)" },
   { topic: "runner", path: ["harness"], line: "harness codex [--device-auth]", summary: "log Codex in to the runner's own CODEX_HOME (not your ~/.codex)" },
@@ -6548,7 +6570,7 @@ Exit codes
   (workspace gone or refused); 2 for a wrong command line. The output still lists each line's exit
   code. items search exits 0 with no results.`;
 
-const SERVER_NOTE = wrap("Server commands need Agent access for this Task Runner (the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result (`monitor` and `items export`: the tool's JSON alone). Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
+const SERVER_NOTE = wrap("Server commands need Agent access for this credential (its row on the dashboard's Connect page, or `autocraft login <url> --answer`). Options not shown pass through as --<argument>; `autocraft call <tool> --help` lists them. Add --json for the raw result (`monitor` and `items export`: the tool's JSON alone). Exit 0 done, 1 refused or failed, 2 wrong command line.", HELP_WIDTH).join("\n");
 
 const COMMAND_WORDS = `Write them as you would on GitHub. A command runs only on an unambiguous instruction; otherwise
 nothing runs and the reply says what AutoCraft understood.
@@ -6635,7 +6657,7 @@ function topicText(name) {
 
 /** `help --all`: every topic in loop order, the task commands and the runner's settings. */
 function helpAllText() {
-  const notes = `login --answer also asks to send commands; --no-agent asks for no Agent access.
+  const notes = `login --answer also asks to send commands; --no-agent asks for no Agent access; --runner logs in a Task Runner.
 
 The runner claims only while every plan window keeps more than the reserve free (set per user on the
 dashboard, default 20%), and holds whenever it cannot read the usage.

@@ -8,10 +8,9 @@ import { loadItems } from "../data/mirror/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { liveTasksMany, triesAtMany } from "../data/task/index.ts";
 import { isSessionEnvProblem } from "../build/envs.ts";
-import { loadTrackedRepos, loadTrips, OUTSIDE_SURGE_KEY, readConfig } from "../data/control/index.ts";
+import { loadTrackedRepos, loadTrips, readConfig } from "../data/control/index.ts";
 import { loadEnvs } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
-import { isOutsideAuthor, loadInsiders } from "../data/intake/index.ts";
 import { aheadFor, type AheadView } from "../runner/core-route.ts";
 import { loadCoreHealth } from "../runner/core-health.ts";
 import { itemRoutes, layerHealthyNow, liveOf, loadPool, pausesOf, podsOf } from "./facts.ts";
@@ -34,8 +33,7 @@ type Holds = { live: readonly Task[]; pipelineOn: boolean; repoOn: boolean; trip
  * - `infra`: whether the layer's check passes, whether it has a stored check, the newest release of new code, and on the pod and
  *   workspace layers the session environment's stalled volume provisioner and whether the pool is misconfigured; and the holds
  *   next() checks before it (Holds).
- * - `paused`: the pipeline switch, the repo's switch, the active trips, whether the item's author is outside (read for a surge
- *   wait only; null: not read), and whether its branch is a red-main branch.
+ * - `paused`: the pipeline switch, the repo's switch, the active trips, and whether its branch is a red-main branch.
  * - `access`: nothing; no access wait holds (waitHolds).
  */
 export type WaitState =
@@ -43,7 +41,7 @@ export type WaitState =
   | ({ kind: "pod"; pods: PodFacts } & Holds)
   | ({ kind: "runner"; ahead: AheadView; quiet: boolean; redBranch: boolean; pods: PodFacts } & Holds)
   | ({ kind: "infra"; healthy: boolean; checked: boolean; releasedAt: string | null; volumes?: string; misconfigured?: string } & Holds)
-  | { kind: "paused"; pipelineOn: boolean; repoOn: boolean; trips: ReadonlySet<string>; outside: boolean | null; redBranch: boolean }
+  | { kind: "paused"; pipelineOn: boolean; repoOn: boolean; trips: ReadonlySet<string>; redBranch: boolean }
   | { kind: "access" };
 
 /** `<repo>#<n>` as an item; null for any other ref (a batch). */
@@ -72,7 +70,6 @@ export function waitReads(db: Db, keyed: readonly { item: ItemKey; on: RecheckKe
     const other = x.on.kind === "item" ? itemOfRef(x.on.ref) : null;
     return other ? [[itemId(other), other] as const] : [];
   })).values()];
-  const surge = items.filter((i) => keyed.some((x) => itemId(x.item) === itemId(i) && x.on.kind === "paused" && x.on.ref === "surge"));
   const live = once(() => liveTasksMany(db, items));
   const mirror = once(() => loadItems(db, items, "pr"));
   const rows = once(() => loadItemRows(db, items));
@@ -81,8 +78,6 @@ export function waitReads(db: Db, keyed: readonly { item: ItemKey; on: RecheckKe
   const trips = once(() => loadTrips(db, { active: true }));
   const health = once(() => loadCoreHealth(db));
   const refs = once(() => loadItems(db, others, "ref"));
-  const text = once(() => loadItems(db, surge, "text"));
-  const insiders = once(() => loadInsiders(db));
   // The tries of every item, from the mirror's heads and the core rows' tries starts, with the newest release of new code.
   const tries = once(async () => {
     const [m, r, h] = await Promise.all([mirror(), rows(), health()]);
@@ -111,12 +106,6 @@ export function waitReads(db: Db, keyed: readonly { item: ItemKey; on: RecheckKe
     /** The mirror row of `other`, an item a woken item waits on. */
     async ref(other: ItemKey) {
       return (await refs()).get(itemId(other));
-    },
-    /** Whether the item's author is outside (src/data/intake isOutsideAuthor). */
-    async outside(item: ItemKey): Promise<boolean> {
-      const [t, ins] = await Promise.all([text(), insiders()]);
-      const author = t.get(itemId(item));
-      return !!author && isOutsideAuthor(author, ins);
     },
   };
 }
@@ -165,11 +154,10 @@ export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: s
       };
     }
     case "paused": {
-      const by = on.ref.startsWith("switch:") || on.ref === "surge" || on.ref.startsWith("breaker:");
+      const by = on.ref.startsWith("switch:") || on.ref.startsWith("breaker:");
       if (!by) return null;
-      const surge = on.ref === "surge";
-      const [sw, mirror, outside] = await Promise.all([reads.switches(item), reads.mirror(), surge ? reads.outside(item) : Promise.resolve(null)]);
-      return { kind: "paused", ...sw, outside, redBranch: !!redMainHead(mirror.get(itemId(item))?.head_ref ?? "") };
+      const [sw, mirror] = await Promise.all([reads.switches(item), reads.mirror()]);
+      return { kind: "paused", ...sw, redBranch: !!redMainHead(mirror.get(itemId(item))?.head_ref ?? "") };
     }
     case "access":
       return { kind: "access" };
@@ -193,7 +181,7 @@ export async function readWaitState(db: Db, item: ItemKey, on: RecheckKey, at: s
  *   the same way; a wait that ends at a time on another layer while that time is ahead, the layer passes and has the same kind of
  *   check, and no new code came since it began. A deploy wait takes the full step. A wait of a task holds only while the task is
  *   queued and no pause, source size, incomplete clone or missing packages holds it.
- * - paused: the switch, surge or breaker pause covering the wait's step is still the one the wait names.
+ * - paused: the switch or breaker pause covering the wait's step is still the one the wait names.
  * - access: never: no step makes an access wait any more, so the full step leaves it.
  */
 export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null, now: string): boolean {
@@ -243,10 +231,8 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
     case "paused": {
       if (state.kind !== "paused" || state.redBranch) return false;
       const d = w.detail;
-      if ((d.by !== "switch" && d.by !== "surge" && d.by !== "breaker") || d.step === undefined) return false;
-      // The surge comes before a breaker: without the author read, a tripped surge leaves the answer to the full step.
-      if (state.outside === null && d.by !== "switch" && state.trips.has(OUTSIDE_SURGE_KEY)) return false;
-      const pauses = pausesOf({ row, repo: row.item.repo, repoOn: state.repoOn, pipelineOn: state.pipelineOn, outside: state.outside ?? false, trips: state.trips, mergeLimit: null });
+      if ((d.by !== "switch" && d.by !== "breaker") || d.step === undefined) return false;
+      const pauses = pausesOf({ row, repo: row.item.repo, repoOn: state.repoOn, pipelineOn: state.pipelineOn, trips: state.trips, mergeLimit: null });
       const p = pauses[d.step as TaskKind | "merge"];
       return !!p && p.ref === w.ref && p.by === d.by;
     }
@@ -257,11 +243,10 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
 
 /**
  * Whether a pause covers the queued `task`'s kind, or its tries hold it on a source size, an incomplete clone or packages its
- * toolchain image lacks, or either is unknown: a tripped surge (who is outside is not read).
+ * toolchain image lacks.
  */
 function pausedOrHeld(row: ItemRow, task: Task, h: Holds): boolean {
-  if (h.trips.has(OUTSIDE_SURGE_KEY)) return true;
-  if (pausesOf({ row, repo: row.item.repo, repoOn: h.repoOn, pipelineOn: h.pipelineOn, outside: false, trips: h.trips, mergeLimit: null })[task.kind]) return true;
+  if (pausesOf({ row, repo: row.item.repo, repoOn: h.repoOn, pipelineOn: h.pipelineOn, trips: h.trips, mergeLimit: null })[task.kind]) return true;
   return Object.values(h.tries).some((t) => t && (t.lastSource || t.lastClone || t.lastPackages));
 }
 

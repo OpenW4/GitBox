@@ -26,6 +26,12 @@
 # or a screenshot sees, not what is compiled. The image holds no
 # AutoCraft code: pods run AutoCraft's phases from the AutoCraft image and its step scripts come with the pod spec.
 #
+# cargo-nextest is here because the pods are offline and the CI gates install it per job: test suites written for its
+# process per test (process-wide state, such as photocraft's spill settings) hang under `cargo test`, where a binary's
+# tests share one process. It changes no compiled output, so it is not in the toolchain file. The uid the pods run as
+# gets a passwd entry: programs that look the user up refuse to start without one, among them dbus-daemon, which
+# D-Bus tests start for a session bus.
+#
 #   podman build -f deploy/container/Containerfile.rust-stable -t rust-stable deploy/container
 FROM docker.io/library/rust:1.100.0-bookworm
 
@@ -55,6 +61,20 @@ RUN set -eux; \
     install -m 0755 "/tmp/$name/sccache" /usr/local/bin/sccache; \
     rm -rf /tmp/sccache.tar.gz "/tmp/$name"; \
     sccache --version; \
+    nextest=0.9.150; \
+    case "$(uname -m)" in \
+      x86_64) sum=b0959bc64232974224cf9fb22c915845398c0e8668fa7831eb5b43fb1eef781f ;; \
+      aarch64) sum=9164568e9840c6509177086828ac7d3178c2d8feb0658b4d2bff62fa620e98c8 ;; \
+    esac; \
+    name="cargo-nextest-$nextest-$(uname -m)-unknown-linux-gnu.tar.gz"; \
+    curl -fsSL -o "/tmp/$name" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$nextest/$name"; \
+    echo "$sum  /tmp/$name" | sha256sum -c -; \
+    tar -xzf "/tmp/$name" -C /usr/local/cargo/bin cargo-nextest; \
+    chmod 0755 /usr/local/cargo/bin/cargo-nextest; \
+    rm -f "/tmp/$name"; \
+    cargo nextest --version; \
+    echo 'autocraft:x:10001:10001:autocraft:/tmp:/bin/sh' >> /etc/passwd; \
+    echo 'autocraft:x:10001:' >> /etc/group; \
     mkdir -p /usr/local/share/autocraft; \
     { rustc -vV; rustup component list --installed; rustup target list --installed; sccache --version; \
       dpkg-query -W -f '${binary:Package} ${Version}\n' \

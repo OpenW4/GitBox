@@ -56,7 +56,7 @@ export async function readIdle(db: Db, o: { nowMs: number; prev: IdleReading | n
       if (c.forLogin) bound.push(waitedMs);
       if (free <= 0 || waitedMs <= IDLE_WAIT_MS) continue;
       const picked = c.pickedBy !== null && c.pickUntil !== null && c.pickUntil > nowMs ? c.pickedBy : null;
-      const call = { prompt_id: c.prompt_id, repos: c.repos, step: c.step, refs: c.refs, tier: c.tier, forLogin: picked ?? c.forLogin, refusedToken: c.refusedToken, fallbackLogin: c.fallbackLogin };
+      const call = { prompt_id: c.prompt_id, repos: c.repos, step: c.step, refs: c.refs, tier: c.tier, forLogin: picked ?? c.forLogin, refusedToken: c.refusedToken, fallbackLogin: c.fallbackLogin, workspace: c.workspace === true };
       if (freeTaker(call)) {
         idle.push({ waitedMs, rule: "a free Task Runner takes it and has not claimed it" });
         continue;

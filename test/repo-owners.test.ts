@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { ghClosePr } from "../src/github/write.ts";
 import { mainCiQuery, mainCiVars } from "../src/mainci/index.ts";
 import { ownerOf, resetOwners, UnknownOwnerError } from "../src/owners.ts";
-import { trackedOwners } from "../src/repos.ts";
+import { isTracked, trackedOwners } from "../src/repos.ts";
 import { GithubError, runSync } from "../src/mirror.ts";
 import { RepoError, setHomeOwner, trackRepo, trackRepoChecked } from "../src/repos.ts";
 import { G } from "./guarded.ts";
@@ -105,6 +105,15 @@ test("a failing fetch of another owner's repo leaves the storytold sync working"
   assert.equal(r.mode, "search");
   assert.equal((await db.get(db.k.selectFrom("items").select((eb) => eb.fn.countAll<number>().as("n")).where("repo", "=", "designcraft")))!.n, 1);
   assert.ok((await loadSyncState(db)).polled_at, "outside tracked-only mode the org search finishes the poll though one read failed");
+});
+
+test("tracking a repo gives up when GitHub does not answer in time and tracks nothing", async () => {
+  const db = await syncDb();
+  const never = () => new Promise<boolean>(() => {});
+  const started = Date.now();
+  await assert.rejects(trackRepoChecked(db, "t", "example-org/slowpoke", never, undefined, 50), (e) => e instanceof RepoError && /try again/i.test(e.message));
+  assert.ok(Date.now() - started < 5_000);
+  assert.equal(await isTracked(db, "slowpoke"), false);
 });
 
 test("sync --repo reads the metadata and items of the named repos only", async () => {

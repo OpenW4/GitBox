@@ -26,10 +26,17 @@ export function runnerCredentials(db: Db, nowMs: number, liveOnly = true) {
   return q.k.selectFrom("main.mcp_tokens as t").leftJoin("main.remote_helpers as h", "h.token_id", "t.id").leftJoin("main.access as a", "a.login", "t.login")
     .select(["t.id", "t.login", "a.role", "t.label", "t.created_at", "t.expires_at", "t.can_agent", "t.can_answer", "t.last_used_at", "t.machine as token_machine",
       "h.machine", "h.helper_version", "h.readiness", "h.until", "h.reason", "h.harness", "h.models", "h.reserve", "h.usage", "h.reported_at", "h.slots", "h.busy",
-      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls", "t.restricted"])
+      "h.last_error", "h.idle_claim_at", "h.idle_tiers", "h.login_renews_at", "h.interactive_lane", "h.max_calls", "t.restricted", "t.task_runner"])
     .where("t.kind", "=", "runner").$if(liveOnly, (s) => s.where("t.expires_at", ">", new Date(nowMs).toISOString()));
 }
 type Credential = Awaited<ReturnType<ReturnType<typeof runnerCredentials>["execute"]>>[number];
+
+/**
+ * Whether a runner credential is a Task Runner: approved from a Task Runner's login (`autocraft setup`), restricted, or it has
+ * reported a status (it ran `autocraft work` or `run`). Any other is a CLI login, which runs no model calls.
+ */
+export const taskRunnerOf = (r: { task_runner: number | string | null; restricted: number | string | null; reported_at: number | string | null }): boolean =>
+  Number(r.task_runner) === 1 || Number(r.restricted) === 1 || Number(r.reported_at ?? 0) > 0;
 
 /** A stored Max calls at once: DEFAULT_MAX_CALLS when unset or out of range. */
 export const maxCallsOf = (v: number | string | null | undefined): number => {
@@ -141,7 +148,7 @@ export async function loadHelpers(db: Db, logins: string[], now: number): Promis
       lastSeen: Number.isFinite(seen) ? new Date(seen).toISOString() : null, harness: row.harness, models: row.models, reserve: row.reserve, usage: row.usage, slots: row.slots,
       machine: row.machine, helperVersion: row.helperVersion, createdAt: row.createdAt, expiresAt: row.expiresAt, canAgent: row.canAgent, canAnswer: row.canAnswer,
       cooledUntil: c && row.readiness !== "cooled-off" ? new Date(Number(c.until)).toISOString() : null, cooledReason: c && row.readiness !== "cooled-off" ? c.reason : null,
-      busy: row.busy, lastError: json<{ text: string; at: string } | null>(row.lastError, null), maxCalls: row.maxCalls,
+      busy: row.busy, lastError: json<{ text: string; at: string } | null>(row.lastError, null), maxCalls: row.maxCalls, taskRunner: taskRunnerOf(r),
     };
     const list = out.get(key);
     if (list) list.push(info);

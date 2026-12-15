@@ -17,7 +17,7 @@ export type AppSecrets = {
   owner: AppOwner | null;
 };
 export type AppOwner = { login: string; type: "User" | "Organization" };
-export type Secrets = { githubClientId: string; githubClientSecret: string; sessionKey: string; app: AppSecrets | null };
+export type Secrets = { oauth: { clientId: string; clientSecret: string } | null; sessionKey: string; app: AppSecrets | null };
 
 function configuredDb(env: NodeJS.ProcessEnv): string {
   try {
@@ -99,9 +99,11 @@ export function readSecrets(path: string | undefined): Secrets {
     if (typeof v !== "string" || v.length < min) throw new ConfigError(`secrets file: ${k} is missing or too short`);
     return v;
   };
+  const oauth = raw?.github_client_id === undefined && raw?.github_client_secret === undefined
+    ? null
+    : { clientId: get("github_client_id"), clientSecret: get("github_client_secret") };
   return {
-    githubClientId: get("github_client_id"),
-    githubClientSecret: get("github_client_secret"),
+    oauth,
     sessionKey: get("session_key", 32),
     app: appSecretsOf(raw),
   };
@@ -140,7 +142,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     if (!isLoopback(host)) throw new ConfigError("AUTOCRAFT_DEV_AUTH=1 is allowed only on a loopback listen address");
     // Dev sessions don't survive a restart: the key lives only in this process.
     // A dev secrets file's session_key keeps what is sealed with it (the GitHub App's keys) readable after a restart.
-    secrets = { githubClientId: "dev", githubClientSecret: "dev", sessionKey: devFileKey(envVar("SECRETS_FILE", env)) ?? (devSessionKey ??= randomToken()), app: null };
+    secrets = { oauth: { clientId: "dev", clientSecret: "dev" }, sessionKey: devFileKey(envVar("SECRETS_FILE", env)) ?? (devSessionKey ??= randomToken()), app: null };
   } else {
     secrets = readSecrets(envVar("SECRETS_FILE", env));
   }

@@ -3,7 +3,6 @@
 // re-runs the items paused on it (wait `paused`). The item core is loaded on first use: it reads these modules itself.
 import type { Db } from "../../db/index.ts";
 import type { RecheckEvent } from "../../item/contract.ts";
-import { OUTSIDE_SURGE_KEY } from "./trips.ts";
 
 async function send(db: Db, events: RecheckEvent[]): Promise<void> {
   if (!events.length) return;
@@ -22,13 +21,13 @@ export async function switchesChanged(db: Db, repos: (string | null)[]): Promise
   await send(db, repos.map((repo): RecheckEvent => ({ kind: "switch-changed", repo, at, keys: [{ kind: "paused", ref: `switch:${repo ?? "*"}` }] })));
 }
 
-/** Breakers (stage_trips keys: `<stage>`, `<stage>:<repo>`, or the outside-surge key) that tripped or were resumed. */
+/** Breakers (stage_trips keys: `<stage>` or `<stage>:<repo>`) that tripped or were resumed. */
 export async function breakersChanged(db: Db, keys: string[]): Promise<void> {
   const at = new Date().toISOString();
   await send(db, [...new Set(keys)].map((key): RecheckEvent => ({
     kind: "breaker-changed", ref: `breaker:${key}`, at,
     // A repo's merge breaker (`merge:<repo>`) also stops the merges already queued: their rows wait `ci` on the repo's queue.
-    keys: [{ kind: "paused", ref: key === OUTSIDE_SURGE_KEY ? "surge" : `breaker:${key}` }, ...(key.startsWith("merge:") ? [{ kind: "ci" as const, ref: `queue:${key.slice("merge:".length)}` as const }] : [])],
+    keys: [{ kind: "paused", ref: `breaker:${key}` }, ...(key.startsWith("merge:") ? [{ kind: "ci" as const, ref: `queue:${key.slice("merge:".length)}` as const }] : [])],
   })));
 }
 

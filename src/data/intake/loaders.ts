@@ -4,10 +4,9 @@ import { queryDb } from "../../db/query-db.ts";
 import { resolveKeys, type KeySource, type Ref } from "../keys.ts";
 import { loginsWithRole, loadOwnLogins } from "../access/index.ts";
 import { hiddenRepos } from "../control/fragments.ts";
-import { filtered, loadTrip } from "../control/index.ts";
+import { filtered } from "../control/index.ts";
 import { loadItems } from "../mirror/index.ts";
 import { limitsOf } from "./limits.ts";
-import { OUTSIDE_SURGE } from "./types.ts";
 import { isOutsideAuthor } from "./pure.ts";
 import type { HeldAuthorRow, HiddenRepos, HoldCounts, HoldInfo, HoldReason, HoldStatus, OutsideAuthorRow, OutsideState, RefKey } from "./types.ts";
 
@@ -46,45 +45,42 @@ export async function loadHoldStatus(db: Db, keys: KeySource): Promise<Map<RefKe
   return out;
 }
 
-/** Per author (one spelling, the smallest): count, PRs, oldest item and surge flag, most items first. 2 statements in 2 waves. */
+/** Per author (one spelling, the smallest): count, PRs and oldest item, most items first. 2 statements in 2 waves. */
 export async function listHeldAuthors(db: Db, filter: { hidden: HiddenRepos }): Promise<HeldAuthorRow[]> {
   const q = queryDb(db);
   const k = q.k as any;
-  const holds = await q.all(k.selectFrom("main.outside_holds as h").select(["h.repo", "h.number", "h.author", "h.kind", "h.reason"])
-    .$if(filtered(filter.hidden), (s: any) => s.where(hiddenRepos(db, "h.repo", filter.hidden)))) as { repo: string; number: number; author: string; kind: string; reason: string }[];
+  const holds = await q.all(k.selectFrom("main.outside_holds as h").select(["h.repo", "h.number", "h.author", "h.kind"])
+    .$if(filtered(filter.hidden), (s: any) => s.where(hiddenRepos(db, "h.repo", filter.hidden)))) as { repo: string; number: number; author: string; kind: string }[];
   if (holds.length === 0) return [];
   const items = await loadItems(db, holds.map((h): Ref => ({ repo: h.repo, number: h.number })), "card");
   const by = new Map<string, HeldAuthorRow>();
   for (const h of holds) {
-    const g = by.get(h.author.toLowerCase()) ?? by.set(h.author.toLowerCase(), { author: h.author, count: 0, prs: 0, oldest: null, surge: false }).get(h.author.toLowerCase())!;
+    const g = by.get(h.author.toLowerCase()) ?? by.set(h.author.toLowerCase(), { author: h.author, count: 0, prs: 0, oldest: null }).get(h.author.toLowerCase())!;
     const at = items.get(refKey(h))?.created_at ?? null;
     g.author = h.author < g.author ? h.author : g.author;
     g.count++;
     if (h.kind === "pr") g.prs++;
     if (at !== null && (g.oldest === null || at < g.oldest)) g.oldest = at;
-    if (h.reason === "surge") g.surge = true;
   }
   return [...by.values()].sort((a, b) => b.count - a.count || (a.author < b.author ? -1 : a.author > b.author ? 1 : 0));
 }
 
-/** Held counts: by reason and distinct authors (without case), optionally narrowed to one reason. 1 statement. */
-export async function countHolds(db: Db, filter: { hidden?: HiddenRepos; reason?: HoldReason }): Promise<HoldCounts> {
+/** Held counts: items and distinct authors (without case). 1 statement. */
+export async function countHolds(db: Db, filter: { hidden?: HiddenRepos }): Promise<HoldCounts> {
   const q = queryDb(db);
   const k = q.k as any;
   const c = await q.get(k.selectFrom("main.outside_holds as h").select((eb: any) => [
-    eb.fn.sum(eb.case().when("h.reason", "=", "limit").then(1).else(0).end()).as("l"),
-    eb.fn.sum(eb.case().when("h.reason", "=", "surge").then(1).else(0).end()).as("s"),
+    eb.fn.countAll().as("l"),
     eb.fn.count("h.author").distinct().as("a"),
   ])
-    .$if(!!filter.hidden && filtered(filter.hidden), (s: any) => s.where(hiddenRepos(db, "h.repo", filter.hidden!)))
-    .$if(!!filter.reason, (s: any) => s.where("h.reason", "=", filter.reason))) as { l: number | string | null; s: number | string | null; a: number | string };
-  return { limit: Number(c.l ?? 0), surge: Number(c.s ?? 0), authors: Number(c.a) };
+    .$if(!!filter.hidden && filtered(filter.hidden), (s: any) => s.where(hiddenRepos(db, "h.repo", filter.hidden!)))) as { l: number | string; a: number | string };
+  return { limit: Number(c.l), authors: Number(c.a) };
 }
 
-/** Counts plus the breaker, in one wave. */
+/** Counts plus the limits, in one wave. */
 export async function loadOutsideState(db: Db, hidden: HiddenRepos): Promise<OutsideState> {
-  const [counts, trip, lim] = await db.together(() => Promise.all([countHolds(db, { hidden }), loadTrip(db, OUTSIDE_SURGE), limitsOf(db)]));
-  return { ...lim, heldByLimit: counts.limit, heldBySurge: counts.surge, authors: counts.authors, tripped: trip?.active ? { reason: trip.reason, since: trip.trippedAt } : null };
+  const [counts, lim] = await db.together(() => Promise.all([countHolds(db, { hidden }), limitsOf(db)]));
+  return { ...lim, heldByLimit: counts.limit, authors: counts.authors };
 }
 
 /** Operators, maintainers and own logins, lower case. */

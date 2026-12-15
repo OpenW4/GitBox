@@ -119,7 +119,7 @@ Rules:
 
 ### Home
 
-- One Task Runner line first, linking to the Runner page ("0 Task Runners connected · Set up a Task Runner"), then Needs your answer, Notes to you, Waiting longer than expected, Repositories and Running now (dashboard-spec.md, Home). Each item row is its `ItemRef` with the state line under it.
+- One Task Runner line first, linking to the Connect page ("0 Task Runners connected · Set up a Task Runner"), then Needs your answer, Notes to you, Waiting longer than expected, Repositories and Running now (dashboard-spec.md, Home). Each item row is its `ItemRef` with the state line under it.
 - The Home entry in the sidebar counts the reader's open questions and unread notes.
 - Editable fields use 16 px text on phones, so the page does not zoom on focus.
 

@@ -920,7 +920,7 @@ function quietOnce(db: Db, s: RequestStore, targets: Target[]): () => Promise<Re
 /** One item's check of the commands, which changes nothing: why it refuses them, or what applying them gives. */
 type ItemCheck =
   | { ok: false; code: RefusedCode; line: string }
-  | { ok: true; applied: Applied; question: Question | null; seen: string | null; commands: Command[] };
+  | { ok: true; applied: Applied; question: Question | null; seen: string | null; commands: Command[]; again: boolean };
 
 /**
  * Checks the commands on one item as a request applies them, and applies them to a copy of its row (applyCommands is pure): an
@@ -975,12 +975,15 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
     question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,
     holds: holdsOf(facts), implementationPr: implementationPrOf(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
   });
-  return { ok: true, applied, question, seen, commands };
+  return { ok: true, applied, question, seen, commands, again: taskAgain(question, facts.asker) !== null };
 }
 
-/** One item of a dry run: the commands that would run and the line a real send gives, or why it would be refused. */
+/**
+ * One item of a dry run: the commands that would run and the line a real send gives, or why it would be refused. `again`: an
+ * `answer` there runs the task that asked the open question again (taskAgain); otherwise it is new work in the words.
+ */
 export type PreviewItem =
-  | { item: ItemKey; ok: true; commands: Command[]; line: string }
+  | { item: ItemKey; ok: true; commands: Command[]; line: string; again?: boolean }
   | { item: ItemKey; ok: false; code: RefusedCode; line: string };
 
 /**
@@ -1019,7 +1022,7 @@ export async function previewRequest(db: Db, req: Request, o: RequestOptions = {
   const quietOf = quietOnce(db, s, targets);
   for (const x of targets) {
     const c = await checkItem(db, req, by, s, o, x, reading.commands, quietOf);
-    items.push(c.ok ? { item: x.key, ok: true, commands: c.commands, line: c.applied.line + note } : { item: x.key, ok: false, code: c.code, line: c.line });
+    items.push(c.ok ? { item: x.key, ok: true, commands: c.commands, line: c.applied.line + note, again: c.again } : { item: x.key, ok: false, code: c.code, line: c.line });
   }
   return { kind: "commands", reading, items };
 }

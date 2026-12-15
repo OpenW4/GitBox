@@ -36,7 +36,7 @@ export type PaceKey = { action: string; identity: string; owner: string };
 
 /** A push about to be made to a pull request. `lines`: how many of its lines it changes. */
 export type NewOwnPush = { repo: string; number: number; from: string; to: string; action: string; lines: number | null };
-export type TripStageKey = "outside-surge" | string;
+export type TripStageKey = string;
 
 export type SettingType = "bool" | "int" | "float" | "text" | "json";
 export type SettingScope = "instance" | "repo";

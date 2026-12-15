@@ -299,6 +299,42 @@ export function rustAttrChange(patch: string, o: { testFile?: boolean } = {}): R
   return out;
 }
 
+/** What a whole Rust file holds of tests, read as rustAttrChange reads a hunk side. */
+export type RustTests = {
+  /** Test function names (under an attribute whose last segment is `test`), and the test modules. */
+  tests: string[];
+  mods: string[];
+  /** Each test function's tokens after its name (signature and body; comments left out), by name: a renamed test keeps them. */
+  bodies: Map<string, string[]>;
+  /** The configuration attributes on test code, `<attribute tokens>@<test function or mod name>`, or `@` with none shown. */
+  cfgs: string[];
+};
+
+/** The tests of a whole Rust file. `testFile`: as in rustAttrChange. */
+export function rustTests(src: string, o: { testFile?: boolean } = {}): RustTests {
+  const lines: SideLine[] = src.split("\n").map((text, k) => ({ text, changed: false, line: k + 1 }));
+  const attrs = sideAttrs(lines);
+  const mods = sideMods(lines, attrs).filter((m) => m.test).map((m) => m.name);
+  const tests = attrs.filter((a) => a.last === "test" && a.fn).map((a) => a.fn!);
+  const named = new Set(tests), modSet = new Set(mods);
+  const cfgs = attrs
+    .filter((a) => testCfg(a) || (gates(a) && ((a.fn !== null && named.has(a.fn)) || (a.mod !== null && modSet.has(a.mod)) || (a.inner && !!o.testFile))))
+    .map((a) => `${a.body}@${a.fn ?? (a.mod !== null ? `mod ${a.mod}` : "")}`);
+  const bodies = new Map<string, string[]>();
+  const code = sideTokens(lines);
+  for (let i = 0; i + 1 < code.length; i++) {
+    const name = ident(code[i + 1]!.t);
+    if (ident(code[i]!.t) !== "fn" || name === null || !named.has(name)) continue;
+    let open = i + 2;
+    while (open < code.length && code[open]!.t !== "p:{" && code[open]!.t !== "p:;") open++;
+    const close = code[open]?.t === "p:{" ? closing(code, open) : -1;
+    if (close < 0) continue;
+    bodies.set(name, [...bodies.get(name) ?? [], code.slice(i + 2, close + 1).map((x) => x.t).join(" ")]);
+    i = close;
+  }
+  return { tests, mods, bodies, cfgs };
+}
+
 /** JavaScript and TypeScript sources, whose added lines the gate reads for silenced type checks and lints (nodeSilencing). */
 export const NODE_SOURCE = /\.(?:[cm]?[jt]s|[jt]sx)$/;
 /** A comment's start, then a TypeScript directive that switches type checking off for a line or the file. */

@@ -118,7 +118,7 @@ export type ItemResponse = ItemFacts & StateFields & {
   talk: Talk | null;
   /** The items the duplicate check found to be duplicates of this one, the one kept as the main item first; empty when veiled. */
   duplicates: ItemDuplicate[];
-  /** The outside-author budget holds the item: its author is over the daily limit or it came in during a surge, and no operator released it. */
+  /** The outside-author budget holds the item: its author is over the daily limit and no operator released it. */
   heldOutside: boolean;
   /**
    * What the item's work waits on now (View.wait): the waiting task's place in its resource's queue, a build task no environment takes

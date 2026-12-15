@@ -34,11 +34,12 @@ export type NewOauthState = { state: string; verifier: string; returnTo: string 
 /** The columns loaders return: no hash, and none of the helper columns that moved to `runners.remote_helpers`. */
 export type McpTokenRow = Pick<Selectable<DB["mcp_tokens"]>, "id" | "login" | "label" | "kind" | "can_answer" | "can_agent" | "can_run" | "created_at" | "last_used_at" | "expires_at" | "restricted">;
 export type TokenScopes = { canAnswer?: boolean; canAgent?: boolean; canRun?: boolean };
-export type NewToken = { login: string; hash: string; label: string | null; kind: string; scopes: TokenScopes; expiresAt: string; parentId?: number | null };
+/** `taskRunner`: a runner credential approved from a Task Runner's login (mcp_tokens.task_runner). */
+export type NewToken = { login: string; hash: string; label: string | null; kind: string; scopes: TokenScopes; expiresAt: string; parentId?: number | null; taskRunner?: boolean };
 export type RunnerTokenRow = Pick<McpTokenRow, "id" | "label" | "created_at" | "expires_at" | "can_agent" | "can_answer">;
-export type McpCaller = McpTokenRow & { role: Role | null; workspaces: number; workspaces_off: number };
+export type McpCaller = McpTokenRow & { role: Role | null; workspaces: number; workspaces_off: number; task_runner: number; reported_at: number | string | null };
 export type RunnerLoginRow = Selectable<DB["runner_logins"]>;
-export type NewRunnerLogin = Pick<RunnerLoginRow, "user_code" | "secret_hash" | "label" | "machine" | "ip" | "helper_version" | "created_at" | "expires_at" | "want_agent" | "want_answer">;
+export type NewRunnerLogin = Pick<RunnerLoginRow, "user_code" | "secret_hash" | "label" | "machine" | "ip" | "helper_version" | "created_at" | "expires_at" | "want_agent" | "want_answer"> & Partial<Pick<RunnerLoginRow, "want_runner">>;
 export type LoginState = { state: string; token?: string };
 
 export type UserTokenStatus = "ok" | "refresh-failed";

@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import { AUTO_RULE, infraRetryMs, itemId, triesKey } from "../src/item/contract.ts";
-import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, PodFacts, PrFacts, Question, RecheckEvent, RecheckKey, Recommendation, Wait, WaitLink } from "../src/item/contract.ts";
+import type { Ask, Facts, IssueFacts, ItemEvent, ItemKey, ItemRow, Next, Part, PodFacts, PrFacts, Question, RecheckEvent, RecheckKey, Recommendation, Wait, WaitLink } from "../src/item/contract.ts";
 import { implementedParts, INFRA_FAILURES_MAX, type RunEnd, type SessionReport, type Task, type TaskRun, type TaskSpec } from "../src/task/contract.ts";
 import { doKind } from "../src/task/kinds/do.ts";
 import type { Effect } from "../src/effects/contract.ts";
@@ -17,7 +17,6 @@ import { readWaitState, waitHolds, type WaitState } from "../src/item/wait-check
 import type { AheadView } from "../src/runner/core-route.ts";
 import type { RunnerRow } from "../src/data/runners/types.ts";
 import type { EnvRecord } from "../src/data/build/index.ts";
-import { OUTSIDE_SURGE_KEY } from "../src/data/control/index.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { failedTwiceAsk, next } from "../src/item/next.ts";
@@ -968,12 +967,62 @@ test("a pre-merge review plans its blocking and in-file findings, and a failed f
   const madeAgain = { ...first.row, parts: first.row.parts.map((p) => (p.n === 4 ? { ...p, state: "fixed" as const } : p)) };
   const next: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Breaks the tests", detail: "", blocking: true, file: "src/table.rs", line: 6 }] } };
   assert.equal(applyIntent(madeAgain, ended, { facts: null, task: task("fix-check", { fixTask: 13, parts: [4] }), end: next }).failedTwice?.ask.kind, "failed-twice");
+});
 
-  // A retry that answers "already made" with no push for a part its check found not made is no cover: the part stays planned.
-  const claim: RunEnd = { end: "outcome", outcome: "nothing-to-do", result: { summary: "made", fixedParts: [1] } };
-  const retry = applyIntent(once.row, ended, { facts: null, task: { ...task(null, { parts: [1] }), kind: "fix", pushes: true }, end: claim });
-  assert.equal(retry.row.parts[0]?.state, "planned");
-  assert.equal(retry.failedTwice?.ask.kind, "failed-twice");
+test("a fix that finds made a part its check found not made is no failure: a check of the claim at the head settles it", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const ended: ItemEvent = { item: key(1), at: at(1), kind: "run-ended", taskId: 9, runId: 1 };
+  const base = { item: key(1), instruction: null, requestedBy: null, state: "running" as const, outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at(1), endedAt: null };
+  const fix: Task = { ...base, id: 9, kind: "fix", scope: null, pushes: true, trigger: { parts: [1, 2] }, headAtStart: "h3" };
+  const parts = [
+    { n: 1, title: "Drops the last row", source: "review" as const, blocking: true, state: "planned" as const, checkFailed: 1, notMade: "still dropped" },
+    { n: 2, title: "Unclear name", source: "review" as const, blocking: true, state: "planned" as const },
+  ];
+  const row = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h3", parts });
+  const claim: RunEnd = { end: "outcome", outcome: "nothing-to-do", result: { summary: "both made", fixedParts: [1, 2] } };
+  const claimed = applyIntent(row, ended, { facts: null, task: fix, end: claim });
+  assert.ok(claimed.row.parts.every((p) => p.state === "fixed"), "the claim marks the contested part fixed with the other");
+  assert.ok(!claimed.failedTwice && !claimed.asks.length, "two readings that disagree are no failure");
+
+  // The claim owes a check of the contested part, at the head; a check that read it settles it.
+  const done = { ...fix, state: "done" as const, outcome: "nothing-to-do" as const, result: claim.result };
+  const owed = reviewFacts(claimed.row, "h3", [done], ownEdges([], [done])).fixCheck;
+  assert.deepEqual(owed, { fixTask: 9, parts: [1] });
+  const check: Task = { ...base, id: 10, kind: "review", scope: "fix-check", pushes: false, trigger: owed!, headAtStart: "h3" };
+  assert.equal(reviewFacts(claimed.row, "h3", [done, { ...check, state: "done", outcome: "replied", result: { summary: "made" } }], ownEdges([], [done])).fixCheck, undefined);
+  const checkEnd = { ...ended, taskId: 10 };
+  const clean = applyIntent(claimed.row, checkEnd, { facts: null, task: check, end: { end: "outcome", outcome: "replied", result: { summary: "made" } } });
+  assert.equal(clean.row.parts[0]?.state, "fixed");
+  // The check finds it not made again: that is the second finding, and the fix stops as one that failed twice.
+  const notMade: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Still drops the row", detail: "", blocking: true, part: 1 }] } };
+  assert.equal(applyIntent(claimed.row, checkEnd, { facts: null, task: check, end: notMade }).failedTwice?.ask.kind, "failed-twice");
+});
+
+test("a part a person's answer leaves out is dropped: no fix-up makes it and no check asks for it again", () => {
+  const by = { login: "mira", at: T0, via: "github" as const };
+  const ended: ItemEvent = { item: key(1), at: at(2), kind: "run-ended", taskId: 9, runId: 1 };
+  const base = { item: key(1), state: "running" as const, outcome: null, result: null, pushedHead: null, tries: 0, infraFailures: 0, notBefore: null, sessionId: null, createdAt: at(1), endedAt: null };
+  const part = (n: number, o: Partial<Part> = {}): Part => ({ n, title: `Part ${n}`, source: "review", blocking: false, state: "planned", ...o });
+  const row = rowOf(1, { state: "working", goal: "merge", started: by, approved: by, acceptedHead: "h3", parts: [part(3, { state: "fixed", fixedAt: "h3" }), part(4, { checkFailed: 1, notMade: "not moved upstream" }), part(5)] });
+  // The answer runs the fix again with the person's words; the session reads them as leaving part 4 out (and names 5 as well,
+  // which the words do not name: that one stays).
+  const fix: Task = { ...base, id: 9, kind: "fix", scope: null, pushes: true, trigger: { parts: [4, 5] }, headAtStart: "h3", requestedBy: by,
+    instruction: "The answer of mira to the question this task asked:\nPart 4 is out of scope for this PR; do not check for it or make it." };
+  const end: RunEnd = { end: "outcome", outcome: "failed", why: "part 5 not made", result: { summary: "part 5 not made", droppedParts: [4, 5] } };
+  const answered = applyIntent(row, ended, { facts: null, task: fix, end });
+  const four = answered.row.parts.find((p) => p.n === 4);
+  assert.deepEqual([four?.state, four?.droppedBy], ["dropped", "mira"]);
+  assert.equal(answered.row.parts.find((p) => p.n === 5)?.state, "planned", "a part the person's words do not name is not dropped");
+  // A session no person asked for drops nothing.
+  assert.equal(applyIntent(row, ended, { facts: null, task: { ...fix, requestedBy: null }, end }).row.parts.find((p) => p.n === 4)?.state, "planned");
+
+  // A later fix-check that still finds part 4 missing neither plans it again nor counts it as a failure.
+  const check: Task = { ...base, id: 10, kind: "review", scope: "fix-check", pushes: false, instruction: null, requestedBy: null, trigger: { fixTask: 8, parts: [4, 5] }, headAtStart: "h3" };
+  const restated: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: [{ title: "Part 4", detail: "still in the app", blocking: false }] } };
+  const after = applyIntent(answered.row, { ...ended, taskId: 10 }, { facts: null, task: check, end: restated });
+  assert.equal(after.row.parts.find((p) => p.n === 4)?.state, "dropped");
+  assert.equal(after.row.parts.length, answered.row.parts.length, "the restated finding adds no new part");
+  assert.ok(!after.failedTwice);
 });
 
 test("a fix-up and a review and implement sent before the review carry on from its end without asking, and never approve the merge", () => {
@@ -1458,7 +1507,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   const autoPod = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
   const podOf = (o: Partial<PrFacts>) => prFactsOf({ row: autoPod, pods: full, live: liveOf([queued]), ...o });
   assert.equal(agrees(podOf({}), podOf({}), { kind: "pod", pods: full, ...holdsOf }), true);
-  const podOff = podOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, outside: false, trips: new Set(), mergeLimit: null }) });
+  const podOff = podOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, trips: new Set(), mergeLimit: null }) });
   assert.equal(agrees(podOf({}), podOff, { kind: "pod", pods: full, ...holdsOf, pipelineOn: false }), false);
   const layerFailed = { [triesKey(queued)!]: { head: "h1", since: null, work: 0, infra: INFRA_FAILURES_MAX, lastLayer: "runner" as const, lastEndedAt: at(9) } };
   assert.equal(agrees(podOf({}), podOf({ tries: layerFailed, infra: { runner: T0 } }), { kind: "pod", pods: full, ...holdsOf, tries: layerFailed }), false);
@@ -1502,7 +1551,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   for (const pods of [noSlot, noEnvironment]) assert.equal(agrees(busy.f, { ...busy.f, pods }, { ...busy.state, pods }), false);
   const autoRow = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
   const autoBusy = { ...busy.f, row: autoRow, ...itemRoutes(aheadOf(runnerRow({ slots: 2, leased: 1 })), autoRow, busy.f.live, { quiet: false, redMain: false }) };
-  const switchedOff = { ...autoBusy, paused: pausesOf({ row: autoRow, repo: REPO, repoOn: true, pipelineOn: false, outside: false, trips: new Set(), mergeLimit: null }) };
+  const switchedOff = { ...autoBusy, paused: pausesOf({ row: autoRow, repo: REPO, repoOn: true, pipelineOn: false, trips: new Set(), mergeLimit: null }) };
   assert.equal(agrees(autoBusy, autoBusy, busy.state), true);
   assert.equal(agrees(autoBusy, switchedOff, { ...busy.state, pipelineOn: false }), false);
   const failedLayer = { [triesKey(fix)!]: { head: "h1", since: null, work: 0, infra: INFRA_FAILURES_MAX, lastLayer: "runner" as const, lastEndedAt: at(9) } };
@@ -1526,7 +1575,7 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   assert.equal(agrees(misconfigured, fixedPool, checkFails), false);
   // A pause that comes on while the layer still fails ends the infra wait of an automatic task.
   const infraOf = (o: Partial<PrFacts>) => prFactsOf({ row: autoPod, live: liveOf([fix]), infra: { runner: T0 }, ...o });
-  const pausedOff = infraOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, outside: false, trips: new Set(), mergeLimit: null }) });
+  const pausedOff = infraOf({ paused: pausesOf({ row: autoPod, repo: REPO, repoOn: true, pipelineOn: false, trips: new Set(), mergeLimit: null }) });
   assert.equal(agrees(infraOf({}), infraOf({}), { kind: "infra", healthy: false, checked: false, releasedAt: null, ...holds }), true);
   assert.equal(agrees(infraOf({}), pausedOff, { kind: "infra", healthy: false, checked: false, releasedAt: null, ...holds, pipelineOn: false }), false);
   // A pod wait that names the hour's end holds before it, and not after it.
@@ -1535,19 +1584,16 @@ test("a woken wait's narrow check agrees with next() over the full facts while i
   assert.equal(waitHolds(hourlyRow, { kind: "infra", ref: "pod" }, checkFails, at(10)), true);
   assert.equal(waitHolds(hourlyRow, { kind: "infra", ref: "pod" }, checkFails, at(30)), false);
 
-  // paused: the repo's switch is off, then on; the outside surge is tripped, then cleared.
+  // paused: the repo's switch is off, then on.
   const auto = rowOf(7, { goal: "merge", approved: RULE, started: RULE, acceptedHead: "h1" });
-  const pausedBy = (o: { repoOn: boolean; outside: boolean; trips: string[] }) => {
-    const trips = new Set(o.trips);
-    const f = prFactsOf({ row: auto, live: liveOf([fix]), paused: pausesOf({ row: auto, repo: REPO, repoOn: o.repoOn, pipelineOn: true, outside: o.outside, trips, mergeLimit: null }) });
-    return { f, state: { kind: "paused" as const, pipelineOn: true, repoOn: o.repoOn, trips, outside: o.outside, redBranch: false } };
+  const pausedBy = (o: { repoOn: boolean }) => {
+    const trips = new Set<string>();
+    const f = prFactsOf({ row: auto, live: liveOf([fix]), paused: pausesOf({ row: auto, repo: REPO, repoOn: o.repoOn, pipelineOn: true, trips, mergeLimit: null }) });
+    return { f, state: { kind: "paused" as const, pipelineOn: true, repoOn: o.repoOn, trips, redBranch: false } };
   };
-  const off = pausedBy({ repoOn: false, outside: false, trips: [] }), on = pausedBy({ repoOn: true, outside: false, trips: [] });
+  const off = pausedBy({ repoOn: false }), on = pausedBy({ repoOn: true });
   assert.equal(agrees(off.f, off.f, off.state), true);
   assert.equal(agrees(off.f, on.f, on.state), false);
-  const surge = pausedBy({ repoOn: true, outside: true, trips: [OUTSIDE_SURGE_KEY] }), cleared = pausedBy({ repoOn: true, outside: true, trips: [] });
-  assert.equal(agrees(surge.f, surge.f, surge.state), true);
-  assert.equal(agrees(surge.f, cleared.f, cleared.state), false);
 
   // access: no step makes an access wait any more, so one always ends.
   const access: Wait = { kind: "access", ref: "login:mira", since: T0, detail: { login: "mira", write: "merge" } };

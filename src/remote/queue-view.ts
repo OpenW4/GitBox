@@ -146,6 +146,8 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
   const canWrite = canWriteOf?.(runners.map((r) => r.login)) ?? roomCanWrite(v.snapshot);
   const fresh = pickerLoginsOf(v.snapshot, nowMs);
   const ahead = new Map<Tier, number>();
+  // A bound workspace call runs only on its user's claude runners (takers.ts freeTakerTestIn): the others are not its runners here.
+  const claude = new Set(v.snapshot.runners.filter((h) => h.harness === "claude").map((h) => h.tokenId));
   const calls: QueuedCall[] = [];
   for (const r of snap) {
     const picked = pickCounts(r, nowMs, (l) => fresh.has(l)) ? r.pickedBy : null;
@@ -159,7 +161,7 @@ export function queueViewIn(v: RemoteView, queue: QueueSnapshot, showPicker: boo
     const waitedMs = r.queuedMs + (r.queuedSince === null ? 0 : Math.max(0, nowMs - r.queuedSince));
     const held = renewsAt === null && asked && picked === null && own ? usageHoldOf(v, own, r.tier, r.repos, waitedMs, canWrite, r.refusedToken) : null;
     const pool = waits === null && asked && !followUp && picked === null && r.forLogin === null ? poolWaitOf(v, r, nowMs, showPicker) : null;
-    const why = whyWaiting({ released: released && { ...released, shown: showPicker }, renews: renewsAt === null ? null : { login: own!, at: renewsAt, shown: showPicker }, held: held && { ...held, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits, pool }, runners, n, canWrite);
+    const why = whyWaiting({ released: released && { ...released, shown: showPicker }, renews: renewsAt === null ? null : { login: own!, at: renewsAt, shown: showPicker }, held: held && { ...held, shown: showPicker }, tier: r.tier, promptId: r.prompt_id, step: r.step, repos: r.repos, refs: r.refs, followUp, picked: picked === null ? null : { login: showPicker ? picked : null }, bound: r.forLogin === null ? null : { login: r.forLogin, shown: showPicker }, waits, pool }, r.workspace && r.forLogin !== null ? runners.filter((x) => claude.has(x.tokenId)) : runners, n, canWrite);
     // A call of repos or a task no ready runner takes is passed over, so it is no call ahead of the next; nor is one bound to a user.
     if (!followUp && picked === null && r.forLogin === null && why.code !== "task-off" && why.code !== "items-off" && why.code !== "no-repo-access") ahead.set(r.tier, n + 1);
     if (!asked) continue;

@@ -12,10 +12,10 @@ import type { Candidate, HoldInput, OutsideLimits } from "../../src/data/intake/
 
 const NOW = Date.parse("2026-03-10T12:00:00.000Z");
 const iso = (hoursAgo: number) => new Date(NOW - hoursAgo * 3_600_000).toISOString();
-const limits = (o: Partial<OutsideLimits> = {}): OutsideLimits => ({ prsPerDay: 2, issuesPerDay: 2, surgePerHour: 30, ...o });
+const limits = (o: Partial<OutsideLimits> = {}): OutsideLimits => ({ prsPerDay: 2, issuesPerDay: 2, ...o });
 const cand = (author: string, number: number, hoursAgo: number, o: Partial<Candidate> = {}): Candidate =>
   ({ repo: "app", number, author, author_id: 1, kind: "pr", state: "OPEN", created_at: iso(hoursAgo), released: false, admitted: false, ...o });
-const input = (rows: Candidate[], o: Partial<HoldInput> = {}): HoldInput => ({ rows, limits: limits(), nowMs: NOW, trip: null, whitelisted: new Set(), ...o });
+const input = (rows: Candidate[], o: Partial<HoldInput> = {}): HoldInput => ({ rows, limits: limits(), nowMs: NOW, whitelisted: new Set(), ...o });
 const key = (a: string) => `${a.toLowerCase()}|1`;
 
 test("items past an author's daily limit are held, the first ones are admitted, and the hold lapses 24 hours after the first", () => {
@@ -23,7 +23,6 @@ test("items past an author's daily limit are held, the first ones are admitted, 
   assert.deepEqual(r.holds.map((h) => [h.number, h.reason]), [[3, "limit"], [4, "limit"]]);
   assert.deepEqual(r.admissions.map((a) => a.number), [1, 2]);
   assert.equal(r.wakeAt, Date.parse(iso(5)) + 24 * 3_600_000);
-  assert.equal(r.tripSurge, null);
 });
 
 test("admitted, released and closed items are never held, but still count toward the limit; a whitelisted author is skipped", () => {
@@ -33,28 +32,11 @@ test("admitted, released and closed items are never held, but still count toward
   assert.deepEqual(computeHolds(input([cand("eve", 1, 5), cand("eve", 2, 4), cand("eve", 3, 3, { kind: "issue" })])).holds, []);
 });
 
-test("a surge trips when real items of the last hour pass the threshold, and holds items from an hour before the trip", () => {
-  const rows = Array.from({ length: 4 }, (_, i) => cand(`u${i}`, i + 1, 0.5)).concat([cand("early", 9, 0.9)]);
-  const r = computeHolds(input(rows, { limits: limits({ surgePerHour: 3 }) }));
-  assert.ok(r.tripSurge);
-  assert.match(r.tripSurge!.reason, /5 new items .* \(more than 3\)/);
-  assert.equal(r.holds.length, 5);
-  assert.ok(r.holds.every((h) => h.reason === "surge"));
-  // Whitelisted authors do not count; nobody is held then.
-  const ok = new Set(rows.map((x) => key(x.author)));
-  assert.equal(computeHolds(input(rows, { limits: limits({ surgePerHour: 3 }), whitelisted: ok })).tripSurge, null);
-  // A breaker already tripped holds items created from an hour before its trip, however old, and does not trip again.
-  const old = cand("late", 7, 30);
-  const tripped = computeHolds(input([old, cand("fresh", 8, 0.2)], { limits: limits({ surgePerHour: 3 }), trip: { active: true, trippedAt: iso(29.5), clearedAt: null } }));
-  assert.equal(tripped.tripSurge, null);
-  assert.deepEqual(tripped.holds.map((h) => h.number), [7, 8]);
-});
-
-test("only the authors whose standing the rule may read are listed, and none with the protections off", () => {
+test("only the authors whose standing the rule may read are listed, and none with the budgets off", () => {
   const rows = [cand("eve", 1, 5), cand("eve", 2, 4), cand("eve", 3, 3), cand("bob", 4, 2)];
   assert.deepEqual(holdAuthors(input(rows)).map((a) => a.login), ["eve"]);
-  assert.deepEqual(holdAuthors(input(rows, { limits: limits({ prsPerDay: 0, issuesPerDay: 0, surgePerHour: 0 }) })), []);
-  assert.deepEqual(computeHolds(input(rows, { limits: limits({ prsPerDay: 0, issuesPerDay: 0, surgePerHour: 0 }) })).holds, []);
+  assert.deepEqual(holdAuthors(input(rows, { limits: limits({ prsPerDay: 0, issuesPerDay: 0 }) })), []);
+  assert.deepEqual(computeHolds(input(rows, { limits: limits({ prsPerDay: 0, issuesPerDay: 0 }) })).holds, []);
 });
 
 test("outside authors are those without association, bot status or an insider login; limits parse as whole numbers", () => {
@@ -68,7 +50,7 @@ test("outside authors are those without association, bot status or an insider lo
   assert.equal(isOutsideAuthor(row({ author: null }), insiders), false);
   assert.deepEqual(parseOutsideLimits({ prsPerDay: 0 }, limits()), limits({ prsPerDay: 0 }));
   assert.throws(() => parseOutsideLimits({ issuesPerDay: 1.5 }, limits()), OutsideError);
-  assert.match(holdWait({ reason: "limit", kind: "pr", limit: 5 }), /5 new PRs a day/);
+  assert.match(holdWait({ kind: "pr", limit: 5 }), /5 new PRs a day/);
 });
 
 async function withDb(dialect: Dialect, fn: (db: Db) => Promise<unknown>): Promise<unknown> {
@@ -105,15 +87,10 @@ both("candidates are in-scope items of outside authors with their admission and 
   assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "review", started: { login: "x", at: iso(2), via: "github" } }, row.version));
   await q.run(q.k.insertInto("main.outside_released").values({ repo: "app", number: 1, by: "op", at: iso(1) }));
   await q.run(q.k.insertInto("main.outside_admitted").values({ repo: "app", number: 12, at: iso(1) }));
-  const rows = await loadCandidates(db, { dayAgo: iso(24), surge: false, own: ["ours"], bots: ["dependabot"] });
+  const rows = await loadCandidates(db, { dayAgo: iso(24), own: ["ours"], bots: ["dependabot"] });
   assert.deepEqual(rows.map((r) => r.number), [1, 2, 12]);
   assert.deepEqual(rows.map((r) => [r.released, r.admitted]), [[true, false], [false, false], [false, true]]);
   assert.equal(rows[2]!.kind, "issue");
-  // An active breaker keeps older items from an hour before its trip.
-  await q.run(q.k.insertInto("main.stage_trips").values({ stage: "outside-surge", active: 1, reason: "r", evidence: "[]", tripped_at: iso(28) }));
-  const kept = (await loadCandidates(db, { dayAgo: iso(24), surge: true, own: [], bots: [] })).map((r) => r.number);
-  assert.ok(kept.includes(9) && !kept.includes(13));
-  assert.ok(!(await loadCandidates(db, { dayAgo: iso(24), surge: false, own: [], bots: [] })).some((r) => r.number === 9));
 });
 
 both("a follow-up issue AutoCraft filed for a PR counts as an item of the PR's author", async (db) => {
@@ -130,14 +107,14 @@ both("a follow-up issue AutoCraft filed for a PR counts as an item of the PR's a
     repo: "app", number: 20, kind: "open-issue", effect_key: effect.key, payload: JSON.stringify(effect), state: "done", next_at: iso(2), created_at: iso(2), done_at: iso(2),
     result: JSON.stringify({ number: 21, url: "https://example.test/app/issues/21" }),
   }));
-  const rows = await loadCandidates(db, { dayAgo: iso(24), surge: false, own: [], bots: [] });
+  const rows = await loadCandidates(db, { dayAgo: iso(24), own: [], bots: [] });
   assert.deepEqual(rows.map((r) => [r.number, r.author]), [[20, "eve"], [21, "eve"]]);
 });
 
 both("holds are read by key with the limit of their kind; a held item shows its hold, a released one its release", async (db) => {
   const q = queryDb(db);
   await q.run(q.k.insertInto("main.outside_holds").values([
-    { repo: "app", number: 1, author: "eve", kind: "pr", reason: "limit" }, { repo: "app", number: 2, author: "Eve", kind: "issue", reason: "surge" }, { repo: "app", number: 3, author: "bob", kind: "pr", reason: "limit" },
+    { repo: "app", number: 1, author: "eve", kind: "pr", reason: "limit" }, { repo: "app", number: 2, author: "Eve", kind: "issue", reason: "limit" }, { repo: "app", number: 3, author: "bob", kind: "pr", reason: "limit" },
   ]));
   await q.run(q.k.insertInto("main.outside_released").values([{ repo: "app", number: 4, by: "op", at: iso(1) }, { repo: "app", number: 1, by: "op", at: iso(1) }]));
   await q.run(q.k.insertInto("main.settings").values({ key: "outside_issues_per_day", value: "9" }));
@@ -150,9 +127,8 @@ both("holds are read by key with the limit of their kind; a held item shows its 
   assert.deepEqual(s.get("app#1"), { author: "eve", reason: "limit", releasedBy: null });
   assert.deepEqual(s.get("app#4"), { author: null, reason: null, releasedBy: "op" });
   assert.equal(s.has("app#5"), false);
-  assert.deepEqual(await countHolds(db, {}), { limit: 2, surge: 1, authors: 3 });
-  assert.deepEqual(await countHolds(db, { reason: "surge" }), { limit: 0, surge: 1, authors: 1 });
-  assert.deepEqual(await countHolds(db, { hidden: Object.assign(["app"], {}) }), { limit: 0, surge: 0, authors: 0 });
+  assert.deepEqual(await countHolds(db, {}), { limit: 3, authors: 3 });
+  assert.deepEqual(await countHolds(db, { hidden: Object.assign(["app"], {}) }), { limit: 0, authors: 0 });
   return [...h.keys()];
 });
 
@@ -166,6 +142,6 @@ test("candidates, hold loaders and counts issue the same number of statements at
     return { db, run: () => run(db, size), close: () => t.close() };
   };
   const refs = (n: number) => Array.from({ length: n }, (_, i) => ({ repo: "app", number: i + 1 }));
-  await expectFlat(unit((db) => loadCandidates(db, { dayAgo: iso(24), surge: true, own: ["a"], bots: [] })), 2, 12);
+  await expectFlat(unit((db) => loadCandidates(db, { dayAgo: iso(24), own: ["a"], bots: [] })), 2, 12);
   await expectFlat(unit((db, n) => Promise.all([loadHolds(db, refs(n)), loadHoldStatus(db, refs(n)), countHolds(db, {})])), 2, 12);
 });

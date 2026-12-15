@@ -751,6 +751,56 @@ describe("next() on a pull request", () => {
     assert.ok(!causeHolds(q, { ...moved, ci: { ...pr().ci } }));
   });
 
+  const redWithTests = () => ({
+    ...pr().ci,
+    state: "red" as const,
+    failing: [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }],
+    tests: [{ id: "suite::alpha", check: "AutoCraft CI" }],
+    failingChecks: ["AutoCraft CI"],
+    failingRunIds: ["autocraft-ci"],
+    noNewFailures: false as const,
+  });
+
+  test("ci-fix trigger carries log-parsed test ids from ci.tests instead of check names", () => {
+    const n = decide(pr({ row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead: "fff0000" }, ci: redWithTests() }));
+    assert.ok(n.type === "start-task" && n.task.kind === "ci-fix", JSON.stringify(n));
+    assert.deepEqual(n.task.trigger.failingTests, ["suite::alpha"]);
+  });
+
+  test("ci-fix trigger excludes an unrun AutoCraft CI check when populated from ci.tests", () => {
+    const n = decide(pr({
+      row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead: "fff0000" },
+      ci: {
+        ...redWithTests(),
+        failing: [{ id: "check:AutoCraft CI", check: "AutoCraft CI" }, { id: "check:unit", check: "unit" }],
+        tests: [{ id: "suite::alpha", check: "AutoCraft CI" }, { id: "unit::boom", check: "unit" }],
+        failingChecks: ["AutoCraft CI", "unit"],
+        ownCiUnrun: { reason: "build cancelled", at: NOW, tries: 1, layer: "pod" as const, layerHealthy: true },
+      },
+    }));
+    assert.ok(n.type === "start-task" && n.task.kind === "ci-fix", JSON.stringify(n));
+    assert.deepEqual(n.task.trigger.failingTests, ["unit::boom"]);
+  });
+
+  test("not-the-PR's CI fixes with only check-name entries wait for a third end and name the failing checks", () => {
+    const at = (ends: { taskId: number; tests: string[] }[], rerunAfter: number[] = []) => pr({
+      row: approved(), review: { ...pr().review, finalCovered: true }, github: { ...pr().github, defaultHead: "fff0000" },
+      ci: { ...redWithTests(), rerunsAtHead: rerunAfter.length, ...(rerunAfter.length ? { rerunAfter } : {}) },
+      tries: {
+        "ci-fix": { head: "aaa1111", since: null, work: 0, infra: 0, notOurs: ends },
+        update: { head: "aaa1111", since: null, work: 0, infra: 0, updatedFor: ["fff0000"] },
+      },
+    });
+    const two = [{ taskId: 60, tests: ["check:AutoCraft CI"] }, { taskId: 61, tests: ["check:AutoCraft CI"] }];
+    const rerun = decide(at(two, [60]));
+    assert.ok(rerun.type === "wait" && rerun.effects.some((e) => e.kind === "rerun-failed" && e.afterTask === 61), JSON.stringify(rerun));
+    const third = decide(at(two, [60, 61]));
+    assert.ok(third.type === "start-task" && third.task.kind === "ci-fix", JSON.stringify(third));
+    const asked = decide(at([...two, { taskId: 62, tests: ["check:AutoCraft CI"] }], [60, 61]));
+    assert.ok(asked.type === "ask" && asked.ask.kind === "failed-twice", JSON.stringify(asked));
+    assert.match(asked.ask.text, /the failing checks \(AutoCraft CI\)/);
+  });
+
   test("a CI fix end counts as not the PR's only with evidence, and carries across AutoCraft's own update", async () => {
     const { connectDb } = await import("./helpers/raw-db.ts");
     const { insertTask, moveTask, triesAt } = await import("../src/data/task/index.ts");
@@ -1504,7 +1554,7 @@ describe("next() on a pull request", () => {
     assert.ok(!causeHolds(q, { ...moved, links: { ...links, neededBy: [{ repo: REPO, number: 8 }] }, question: q }), "another set of waiting PRs ends it");
   });
 
-  test("an autorepin waits while its pin is not ready, and the surge breaker pauses only outside authors' automatic work", () => {
+  test("an autorepin waits while its pin is not ready", () => {
     const upstream = { repo: "acme/craft-libs", number: 12 };
     const text = "acme/craft-libs#12";
     const repin = task("do", { requestedBy: MIRA, instruction: "craft-libs#12 via next", trigger: { preset: "autorepin", upstream, via: "next" }, scope: "push" });
@@ -1516,12 +1566,6 @@ describe("next() on a pull request", () => {
     assert.ok(via.type === "wait" && via.wait.kind === "github" && via.wait.detail.what === "upstream" && via.wait.detail.branch === "next");
     const runs = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: null } } }));
     assert.ok(runs.type === "wait" && runs.wait.kind === "runner", "once the pin is ready only a runner holds it");
-
-    const AUTO = { login: "automatic merge rule", at: NOW, via: "auto" as const };
-    const surge = (r: ItemRow, outside: boolean) => pausesOf({ row: r, repo: REPO, repoOn: true, pipelineOn: true, outside, trips: new Set(["outside-surge"]), mergeLimit: null });
-    assert.equal(surge(row({ goal: "merge", started: AUTO, approved: AUTO }), true).review?.by, "surge");
-    assert.equal(surge(row({ goal: "merge", started: AUTO, approved: AUTO }), false).review, undefined, "a member's item goes on");
-    assert.equal(surge(row({ goal: "merge", started: MIRA, approved: AUTO }), true).review, undefined, "work a person started is theirs");
   });
 
   test("no session environment is an infra wait on the workspace layer, not a pod wait", () => {
@@ -2276,4 +2320,13 @@ describe("next(): AutoCraft's change for a person's answer to the review's recom
     assert.notEqual(after.type, "ask", JSON.stringify(after));
     assert.ok(after.type === "start-task" && after.task.kind === "review" && after.task.scope === "pre-merge", JSON.stringify(after));
   });
+});
+
+test("work asked after an update starts that update when an answer queued it behind the work", () => {
+  // The answer to the question the update's conflict asked queues the update again after the work that waits on it.
+  const k = "github:mira:1";
+  const work = { item: { repo: REPO, number: 7 }, kind: "do" as const, scope: "push" as const, pushes: true, instruction: "rework it", trigger: { afterUpdate: k }, requestedBy: MIRA, headAtStart: null };
+  const update = { ...work, kind: "conflict" as const, scope: null, instruction: "the answer", trigger: { update: k }, requestedBy: { ...MIRA, at: NOW }, headAtStart: "aaa1111" };
+  const n = decide(pr({ row: approved({ requests: [work, update] }), afterUpdate: { [k]: { state: "running" } } }));
+  assert.ok(n.type === "start-task" && n.task.kind === "conflict" && n.task.trigger.update === k, JSON.stringify(n));
 });

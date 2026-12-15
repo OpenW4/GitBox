@@ -31,6 +31,7 @@ import { weightAutoSqlite } from "./db/weight-auto.ts";
 import { workspacesOffSqlite } from "./db/workspaces-off.ts";
 import { passRecordsEndedSqlite } from "./db/pass-records-ended.ts";
 import { inboxKeysSqlite } from "./db/inbox-keys.ts";
+import { outsideBudgetOnlySqlite } from "./db/outside-budget-only.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "./core/rules.ts";
 import { widenTaskKinds } from "./db/task-kinds.ts";
 import { backfillRefusalsSqlite } from "./db/refused-runs.ts";
@@ -811,6 +812,13 @@ const STATE_COLUMNS: [table: string, column: string, type: string][] = [
   // the run's own progress is what it added (src/runner/retry-on.ts progressThisRun). NULL: its first run.
   ["jobs", "items_before", "INTEGER"],
   ["jobs", "acted_before", "INTEGER"],
+  // A device login made for a Task Runner (LoginStart.runner: `autocraft setup`, `login --runner`); 0: a CLI login.
+  ["runner_logins", "want_runner", "INTEGER NOT NULL DEFAULT 0"],
+  // A runner credential approved from a Task Runner's login (or a restricted one). With a status report it counts as a Task Runner
+  // (taskRunnerOf in src/data/runners/helpers.ts); without either it is a CLI login.
+  ["mcp_tokens", "task_runner", "INTEGER NOT NULL DEFAULT 0"],
+  // JSON KeptAnswer[]: people's answers in their own words that the item's later work tasks carry (src/item/contract.ts ItemRow.answers).
+  ["item_state", "answers", "TEXT"],
 ];
 
 const STATE_INDEXES = [
@@ -875,7 +883,7 @@ export const HISTORY_COPY_SQL = `INSERT INTO main.opus_review_history (repo, num
   WHERE NOT EXISTS (SELECT 1 FROM main.opus_review_history h WHERE h.repo = o.repo AND h.number = o.number AND h.head_oid = o.head_oid AND h.at = o.at)`;
 
 // Bump when migrateValues() or backfill() change what they do.
-const MIGRATION_VERSION = 38;
+const MIGRATION_VERSION = 39;
 
 // Rows written before their column existed.
 function backfill(db: DatabaseSync): void {
@@ -927,6 +935,7 @@ function backfill(db: DatabaseSync): void {
   workspacesOffSqlite(db);
   passRecordsEndedSqlite(db);
   inboxKeysSqlite(db);
+  outsideBudgetOnlySqlite(db);
   // Reviews made before snapshots existed count as having read everything up to now: no wave of re-reviews.
   const now = new Date().toISOString();
   db.prepare("UPDATE main.opus_reviews SET seen_at = ? WHERE seen_at IS NULL").run(now);

@@ -35,7 +35,7 @@ Open items count by their label (Not started, Working, Waiting, Waiting for auth
 
 ## Pages
 
-The rail lists Home, Landing queue, Overview, Items, Work queue, Agents and Stats for everyone; Runner for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
+The rail lists Home, Landing queue, Overview, Items, Work queue, Agents and Stats for everyone; Connect for operators and maintainers; a Reference group (Prompts, Environments, Downloads, Audit log); an Admin group (Users and access, Repos, Health, Instance settings, Inference, Storage, GitHub App, Discord, Limits), where Repos shows to everyone and the other pages to operators; and Help. A page the reader may not open is left out, and so is a group with no page left.
 
 The project picker at the top of the rail (in the phone's navigation drawer) lists every repo the reader may see, and "All projects". The pick is kept in the browser and narrows the scoped pages only: Home, Overview, Items, Work queue, Landing queue and Stats. A scoped page keeps its project in its URL (`?repo=`), so a copied link shows the same list; opening a link with `?repo=X` shows X and leaves the pick as it is. The server applies the project only on routes marked `scoped` (`x-autocraft-scope`), and only to hide more. Pages reached by their own link, settings and every write show every repo the reader may see.
 
@@ -43,7 +43,7 @@ The project picker at the top of the rail (in the phone's navigation drawer) lis
 
 One response, `GET /api/v2/home`, in this order:
 
-- A Task Runner line that links to the Overview page: "0 Task Runners connected · Set up a Task Runner" (that part links to the Runner page), or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
+- A Task Runner line that links to the Overview page: "0 Task Runners connected · Set up a Task Runner" (that part links to the Connect page), or how many Task Runners are connected (each runner credential with a fresh status, so one person's several runners each count) and how many calls they run (runner counts for operators and maintainers only).
 - **Needs your answer**: the open questions in the reader's inbox, up to 20, each with its item and state line. The rail's Home entry counts them together with unread notes.
 - **Notes to you**: unread notes written to the reader, with who wrote them and when (shown only when there are some). A note leaves the inbox when the reader opens its item.
 - **Waiting longer than expected**: items whose wait is past its bound, up to 20.
@@ -59,7 +59,7 @@ Whether AutoCraft is healthy or stuck, from one response, `GET /api/v2/overview`
 wide screen). It reads again when its live topics move and every 15 seconds, for the numbers that change only with time. Each number
 links to the list behind it; a part only operators and maintainers may see says so to other readers.
 
-- **Capacity**: the connected Task Runners (links to Runner), their call slots in total, in use now and on average over the last hour
+- **Capacity**: the connected Task Runners (links to Connect), their call slots in total, in use now and on average over the last hour
   and 24 hours (the overlap of the runner model calls with each window), the same per model family the runner reports (Claude,
   Codex); the model calls waiting for a slot and the oldest wait (links to Agents). Runners and slots: operators and maintainers.
 - **Flow of work**: items working, waiting, needing an answer and on hold, each with its oldest item and how many have not changed
@@ -157,13 +157,18 @@ Charts are drawn by the app (no chart library) and give their numbers as text be
 
 Linked from Stats. Each tracked repo's default branch (`GET /api/main-ci`): its state, the failing checks, since when it is red, the likely culprit, the head, the update time and what AutoCraft does about it. Chips filter by state and repo (`?state=`, `?repo=`). Read only.
 
-### Runner (`/runner`) and Connect (`/connect`)
+### Connect (`/connect`)
 
-Runner is for operators and maintainers. With no Task Runner it shows the setup guide; otherwise the status of the reader's Task Runners (online, quota used in the 5-hour and weekly windows), the approval of pending Task Runner logins (`?runner=CODE`, the link `autocraft login` prints), **My settings**, Discord linking and agent tokens.
+One page for the reader's credentials, in this order (`/runner` opens it too):
+
+1. **Approve a login**, while a device login waits (`?runner=CODE`, the link `autocraft login` and `autocraft setup` print): the card names what it adds, a CLI login or a Task Runner, with the machine, addresses, label, Agent access and **Can send commands** (off until the approver ticks it).
+2. **Agent and CLI access**: every credential that runs no model calls. Agent tokens (the MCP Connector; New token, Revoke; whether a token sends commands is set when it is made) and CLI logins (`autocraft login`), each with its label, kind, last use and expiry. A CLI login's row has its **Can send commands** switch (and Agent access while that is off) and Revoke. Folds show how to connect an agent and how to log in the CLI. Viewers see their own tokens and make none.
+3. **Task Runners** (optional): credentials that run model calls, logged in with `autocraft setup` (`autocraft login --runner`), restricted ones, and any credential that has reported a runner status. Each row shows readiness, machine, version, quota used in the 5-hour and weekly windows, last seen and busy slots, with Agent access and Can send commands always in view; opened, Max calls at once, Rename, Revoke and its Agents link. With none, the section is the setup steps. **My settings** follows once the reader has a Task Runner.
+4. **Discord**: Link Discord or Unlink, while the server has a Discord bot.
+
+`/connect/setup` is the Setup guide. Viewers see Agent and CLI access only.
 
 **My settings** (`PUT /api/me/settings`) decide what the reader's Task Runner takes: only what they start, or anything they may run (narrowed by repo and task kind); Fix red main on their runner (per repo or all), which lets it take a repo's red-main fixes even when it takes only what they start; the share of the 5-hour and weekly quota to keep; Interactive slots (other users' questions and Discord replies at once; 0 takes none); and whether their runner shows on the shared runner list. Each Task Runner's row sets its own **Max calls at once** (`POST /api/runners/settings`; 1 to 64, 4 until set): the most calls that runner runs together.
-
-Connect (`/connect`, `/connect/setup`) holds the Overview (My settings, Task Runners, MCP Connector) and the Setup guide; viewers see only the MCP Connector.
 
 ### Prompts (`/prompts`)
 
@@ -220,7 +225,7 @@ Contributors: a table of login, tier (whitelisted / not / override allow / overr
 
 Pages on using AutoCraft, open to everyone: Get started, Overview, Commands, After a command, Workflows, Examples, Who can do what and Keyboard. The command texts come from the skills registry (`src/skills/registry.ts`), which the parser (through `src/commands/vocab.ts`), Discord help, the agent's tools and the generated commands table in docs/pipeline.md also read.
 
-Short pages on using AutoCraft, open to everyone. The first, **Get started** (`/help/tutorial`), has no prose: under a contents list it has three sections of steps, each a numbered procedure or short bullets with links to its reference page. **Set up**: connecting a Task Runner (Claude or Codex: the Setup guide's `autocraft setup`, which logs it in, then `autocraft harness`, `autocraft doctor`, `autocraft service install`; the My settings that decide what it takes; Rename and Max calls at once on its Connect row; its calls on Agents) and linking Discord (with the Link Discord button). **Work with issues and pull requests**: how AutoCraft works, every command with its one line, answering, where to send commands, asking the model about an item, and following the work (Home, Items qualifiers, Work queue, Agents). The commands are drawn on a code-host thread, a chat channel, the Items command box (ticked rows, the command's words only, one reply line per item) and an item's chat, with replies made by the item core's own parser and confirmation lines (`src/commands/parse.ts`, `src/commands/apply.ts`); the drawn surfaces use the theme's tokens and no other product's logo, colours or wording. **Your own agent**: the MCP Connector. For maintainers and operators, the Task Runner and Discord steps carry a Done or Not done yet mark: a Task Runner of theirs is fresh and ready; their Discord account is linked (left out when the server has no Discord bot). The page ends with a link to the next help page, Overview.
+Short pages on using AutoCraft, open to everyone. The first, **Get started** (`/help/tutorial`), has no prose: under a contents list it has three sections of steps, each a numbered procedure or short bullets with links to its reference page. **Set up**: connecting a Task Runner (Claude or Codex: the Setup guide's `autocraft setup`, which logs it in, then `autocraft harness`, `autocraft doctor`, `autocraft service install`; the My settings that decide what it takes; Rename and Max calls at once on its Connect row; its calls on Agents) and linking Discord (with the Link Discord button). **Work with issues and pull requests**: how AutoCraft works, every command with its one line, answering, where to send commands, asking the model about an item, and following the work (Home, Items qualifiers, Work queue, Agents). The commands are drawn on a code-host thread, a chat channel, the Items command box (ticked rows, the command's words only, one reply line per item) and an item's chat, with replies made by the item core's own parser and confirmation lines (`src/commands/parse.ts`, `src/commands/apply.ts`); the drawn surfaces use the theme's tokens and no other product's logo, colours or wording. **Your own agent**: an agent token (the MCP Connector) or a CLI login, both under Agent and CLI access. For maintainers and operators, the Task Runner and Discord steps carry a Done or Not done yet mark: a Task Runner of theirs is fresh and ready; their Discord account is linked (left out when the server has no Discord bot). The page ends with a link to the next help page, Overview.
 
 While one of those steps is not done, maintainers and operators see a slim bar under the top bar on every page except Get started: "Finish setting up AutoCraft · 1 of 2 done", a Get started link and Dismiss. It appears once the checks have loaded and stays in place across navigation; a live region announces it once. Dismiss moves the focus to the page and hides it for good for that person; a failed write brings it back with the reason (`setupDismissed` in `PUT /api/me/settings`, stored in `user_settings`); Get started stays in Help. Viewers never see it.
 
@@ -265,9 +270,9 @@ Model work runs on the Task Runners of maintainers and operators, on their own s
 | Ask the model about an item (`ask`, or a question in the item's chat) | operator, or a maintainer with write permission on the item's repo; it runs on an opted-in user's Interactive slot, else on their own Task Runner (see Requests run on an opted-in user's inference first) |
 | Make an MCP Connector token | operator or maintainer (audited); anyone lists and revokes their own |
 | Make an MCP Connector token that may send commands | operator or maintainer (audited); lasts 7 days |
-| Approve or deny a Task Runner's login; remove your own Task Runner | operator or maintainer (audited; operator-only audit rows) |
-| Rename a Task Runner (Connect page, the runner's row; 1 to 64 characters) | its owner, or an operator (audited as `runner-rename` with the old and new label; operator-only audit rows) |
-| Set a Task Runner's Max calls at once (Connect page, the runner's row; 1 to 64) | its owner (audited as `max-calls` with the runner's id, the new and old value) |
+| Approve or deny a device login (CLI login or Task Runner); remove your own | operator or maintainer (audited; operator-only audit rows) |
+| Rename a Task Runner (Connect page, its row under Task Runners; 1 to 64 characters) | its owner, or an operator (audited as `runner-rename` with the old and new label; operator-only audit rows) |
+| Set a Task Runner's Max calls at once (Connect page, its row under Task Runners; 1 to 64) | its owner (audited as `max-calls` with the runner's id, the new and old value) |
 | Run on my Task Runner (pick a queued model call, `POST /api/model-queue/:id/pick`) | operator or maintainer; only on a call whose repos they have write permission on; operators clear anyone's pick |
 | Whitelist overrides, whitelist rule, settings | operator |
 | Access list, sessions, access-management audit rows | operator |
@@ -276,7 +281,7 @@ Model work runs on the Task Runners of maintainers and operators, on their own s
 | Per repo (the rule is `mayRunRepo`: an operator, or a maintainer with GitHub write permission on the repo, read live): approve labels, merging, CI runs, comments, pushes, issue fixes and red-main fixes; add or remove optional checks; switch the pipeline; switch its build features; cancel a job or build task of the repo; select its nightly checks and open the issue of a failing one | operator or maintainer with write on the repo; others get 403. The API returns `canManage`, `canSwitch`, `canAct`, `canCancel`, `canSelect`, `canOpenIssue` and `manageable` per repo or row, and the web reads them |
 | Per repo and per item, on a repo the person runs: release one held outside item, edit an area list, start area steps, accept or dismiss area proposals | operator, or maintainer with GitHub write permission on the repo (read live). `mayRunRepo` in `src/dash/repo-access.ts`; `GET /api/me` lists the repos in `runRepos`, and the interface reads it instead of the role |
 | Backlog in bulk without a repo, release all items held for an outside author | operator |
-| Resume a push-breaker trip (fix-up, CI fix, fix issue, merge) | a repo's trip (`<stage>:<repo>`): operator, or a maintainer with GitHub write permission (read live) on that repo; a trip on every repo (`<stage>`) and the outside-surge breaker: operator only (audited, the resume records the login) |
+| Resume a push-breaker trip (fix-up, CI fix, fix issue, merge) | a repo's trip (`<stage>:<repo>`): operator, or a maintainer with GitHub write permission (read live) on that repo; a trip on every repo (`<stage>`): operator only (audited, the resume records the login) |
 
 Roles on the access list: `operator`, `maintainer`, `viewer`. A `viewer` is read-only: every write returns 403 and the interface shows no write controls. A `maintainer` acts on the repos GitHub gives them write permission on, as an operator does.
 

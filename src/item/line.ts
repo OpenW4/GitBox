@@ -430,7 +430,7 @@ function waitDraft(wait: Wait): Draft {
       const { login, write } = wait.detail;
       return said(t("Waiting for {login} to sign in so the {write} runs as them; ends when they sign in.", { login, write }), t("Waiting for {login} to sign in so the {write} runs as them", { login, write }));
     }
-    // A daily limit, a breaker or the surge breaker is AutoCraft's own quota or safety switch: publicly only "Paused".
+    // A daily limit or a breaker is AutoCraft's own quota or safety switch: publicly only "Paused".
     case "paused": {
       if (wait.detail.by === "limit") {
         const action = refTail(wait.ref);
@@ -477,11 +477,8 @@ function waitDraft(wait: Wait): Draft {
         const repo = wait.ref.slice("breaker:merge:".length);
         return said(t("Merges of {repo} are paused by a breaker; ends when a maintainer resumes the merges.", { repo }), t("Merges of {repo} are paused by a breaker", { repo }));
       }
-      if (wait.detail.by === "breaker") {
-        const step = refTail(wait.ref);
-        return said(t("The {step} breaker is open; ends when a maintainer resumes it.", { step }), t("The {step} breaker is open", { step }));
-      }
-      return said(t("The outside-surge breaker is open; ends when an operator resumes it."), t("The outside-surge breaker is open"));
+      const step = refTail(wait.ref);
+      return said(t("The {step} breaker is open; ends when a maintainer resumes it.", { step }), t("The {step} breaker is open", { step }));
     }
     case "backoff": {
       const until = when(wait.until);

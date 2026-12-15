@@ -5,7 +5,7 @@ import { parsePinRef, parsePrRef, repinTarget } from "../task/kinds/repin-manife
 import { trackedDep } from "../owners.ts";
 import { commentPieces, GITHUB_COMMENT_MAX } from "../github/note.ts";
 import { scrub } from "../runner/scrub.ts";
-import { AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
+import { ANSWERS_KEPT, AUTO_RULE, itemId, proposalOf, WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN, type By, type Facts, type Goal, type ItemKey, type ItemRow, type LiveTasks, type OffDefaultPin, type Part, type Question, type Recommendation } from "../item/contract.ts";
 import type { Effect } from "../effects/contract.ts";
 import { ownedBy } from "../owners.ts";
 import { isIssueReview, pushesOf, type Task, type TaskKind, type TaskSpec, type TaskTrigger } from "../task/contract.ts";
@@ -171,12 +171,30 @@ function chosen(c: Command): Command {
 /** The instruction of a task a chosen command runs: the person's choice, never the option's words (TaskTrigger.chose). */
 export const choiceLine = (login: string): string => `${login} chose the recommended option of the open question.`;
 
-/** Task kinds whose decision question a person answers in their own words: the same task runs again with them. */
+/** Task kinds whose decision or failed-twice question a person answers in their own words: the same task runs again with them. */
 export const ANSWERED_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "plan", "do"]);
 
-/** The task an `answer` to `q` runs again: the task whose end asked it, when it asked a decision and is of ANSWERED_KINDS. */
+/**
+ * The task an `answer` to `q` runs again: the task whose end asked it, when it is of ANSWERED_KINDS and asked a decision or failed
+ * twice (the question names it, Cause `failed-twice` taskId).
+ */
 export function taskAgain(q: Question | null | undefined, asker: Task | null | undefined): Task | null {
-  return q && asker && q.cause.kind === "decision" && q.taskId === asker.id && ANSWERED_KINDS.has(asker.kind) ? asker : null;
+  return q && asker && (q.cause.kind === "decision" || q.cause.kind === "failed-twice") && q.taskId === asker.id && ANSWERED_KINDS.has(asker.kind) ? asker : null;
+}
+
+/** Task kinds that carry the item's kept answers (ItemRow.answers): the pushing work. */
+const CARRY_KINDS: ReadonlySet<TaskKind> = new Set<TaskKind>(["fix", "ci-fix", "conflict", "implement", "do"]);
+
+/**
+ * The spec as a task is made from it: a pushing work task carries the item's kept answers (TaskTrigger.answers), without one its
+ * own instruction holds already (a task run again with that answer, a `do` in the answer's words). A car's CI fix works on other
+ * PRs' code too, so it carries none. Pure; the one place both the session's prompt and the gate get them from.
+ */
+export function withAnswers(spec: TaskSpec, row: Pick<ItemRow, "answers">): TaskSpec {
+  const own = spec.instruction ?? "";
+  const answers = (row.answers ?? []).filter((a) => a.questionId === null || a.questionId !== spec.trigger.questionId).filter((a) => !own.includes(a.words.trim()));
+  if (!spec.pushes || !CARRY_KINDS.has(spec.kind) || spec.trigger.carFix || !answers.length) return spec;
+  return { ...spec, trigger: { ...spec.trigger, answers: answers.map((a) => ({ login: a.login, words: a.words })) } };
 }
 
 /**
@@ -191,12 +209,12 @@ export function answeredInstruction(given: string | null, login: string, words: 
 const withLine = (given: string | null, line: string): string => (given?.trim() ? `${given.trim()}\n\n${line}` : line);
 
 /**
- * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed or the update it
- * waited on. An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
+ * What a task run again keeps of the asking task's trigger: the work it names, not who asked, how it was routed, the update it
+ * waited on or the answers it carried (withAnswers adds the item's current ones). An update's conflict keeps its key: it is the same update, and the work asked for after it waits on this run's merge
  * (facts.ts updateHeld).
  */
 function againTrigger(trigger: TaskTrigger): TaskTrigger {
-  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, ...kept } = trigger;
+  const { said: _said, replyTo: _replyTo, questionId: _q, asked: _asked, chose: _chose, afterUpdate: _after, routeAs: _route, answers: _answers, ...kept } = trigger;
   return kept;
 }
 
@@ -664,6 +682,10 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
         // The task that asked runs again with the answer; an answer to a question no such task asked is free-form work in its words.
         const again = taskAgain(o.question, o.asker);
         const words = wordsOf(c);
+        // A person's own words stay in force for the item's later work (ItemRow.answers); a chosen option's are a model's.
+        if (!c.chosen && c.instructions.trim() && by.login !== AUTO_RULE) {
+          r.answers = [...(r.answers ?? []), { login: by.login, at: by.at, questionId: o.question?.id ?? null, words: c.instructions.trim() }].slice(-ANSWERS_KEPT);
+        }
         if (!again) {
           placePushing(doSpec(words.instruction, "push", undefined, words.chose, answeredParts()), c.instructions);
           break;

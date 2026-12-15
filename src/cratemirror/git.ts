@@ -15,6 +15,10 @@ const GIT_TIMEOUT_MS = 10 * 60_000;
 const STALL_MS = 60_000;
 // How long an info/refs request waits for a fetch when a mirror already exists; after that it serves the mirror as it is.
 const FETCH_WAIT_MS = 15_000;
+/** Commits one fetch request may have fetched from GitHub by id; more are served as the mirror has them. */
+const MAX_PIN_FETCHES = 8;
+/** How long a commit GitHub did not give is not asked for again. */
+const PIN_MISS_MS = 10 * 60_000;
 /**
  * upload-pack's settings for clients: a pinned commit may be fetched by id, and a fetch may leave out every blob (blob:none),
  * so an upstream clone (src/task/upstreams.ts) gets a long history as commits and trees; other filters are refused.
@@ -68,6 +72,26 @@ export function readAllowlist(file: string | undefined, inline: string | undefin
   return out;
 }
 
+/**
+ * The object ids a fetch request wants (`want <id>` pkt-lines, protocol v0, v1 and v2), each once. A malformed length ends
+ * the read: upload-pack itself refuses such a request.
+ */
+export function wantedIds(body: Buffer): string[] {
+  const out = new Set<string>();
+  for (let i = 0; i + 4 <= body.length;) {
+    const hex = body.toString("latin1", i, i + 4);
+    if (!/^[0-9a-f]{4}$/i.test(hex)) break;
+    const len = Number.parseInt(hex, 16);
+    // 0000 flush, 0001 delimiter, 0002 response end: no payload.
+    if (len < 3) { i += 4; continue; }
+    if (len === 3 || len > body.length - i) break;
+    const m = /^want ([0-9a-f]{40}|[0-9a-f]{64})(?=[ \n]|$)/.exec(body.toString("latin1", i + 4, i + len));
+    if (m) out.add(m[1]!);
+    i += len;
+  }
+  return [...out];
+}
+
 /** A pull request entry of the derived list: `owner/repo/pull/N`. */
 const PULL = /^([^/\s]+\/[^/\s]+)\/pull\/([1-9]\d{0,8})$/;
 
@@ -116,6 +140,10 @@ export class GitMirrors {
   #maxResponse: number;
   #lastFetch = new Map<string, number>();
   #inflight = new Map<string, Promise<void>>();
+  /** On-demand fetches of one commit, by `repo id`. */
+  #pinning = new Map<string, Promise<void>>();
+  /** Until when a commit is not asked for again after a failed fetch, by `repo id`. */
+  #pinMissed = new Map<string, number>();
   #timer: NodeJS.Timeout | undefined;
   #syncing: Promise<void> | undefined;
 
@@ -277,6 +305,54 @@ export class GitMirrors {
     }
   }
 
+  /**
+   * Fetches from GitHub, by id, the wanted commits the mirror lacks, each kept as `refs/pinned/<id>` so prune and gc keep it.
+   * Branches and tags do not reach every commit a manifest pins (a pull request's head, a commit whose branch was deleted);
+   * GitHub gives any commit of the repository by id, so a client's fetch of a pinned rev finds it here as it would there. A
+   * commit GitHub does not give is not asked for again for PIN_MISS_MS, and the client then gets git's own "not our ref".
+   */
+  async #fetchWanted(repo: string, ids: string[]): Promise<void> {
+    if (!ids.length) return;
+    const dir = this.#path(repo);
+    // A commit counts as held only when a ref reaches it: upload-pack refuses an unreachable one to a protocol v0 client, and
+    // objects outlive a deleted branch or pull request ref until gc. Ref tips (a clone wants all of them) need no walk.
+    const tips = new Set((await this.#run(["-C", dir, "for-each-ref", "--format=%(objectname)"])).stdout.toString().split("\n"));
+    const missing: string[] = [];
+    for (const id of ids) {
+      if (tips.has(id)) continue;
+      const r = await this.#run(["-C", dir, "for-each-ref", "--contains", id, "--count=1", "--format=%(refname)"]);
+      if (r.code !== 0 || !r.stdout.toString().trim()) missing.push(id);
+    }
+    const now = Date.now();
+    for (const [k, until] of this.#pinMissed) if (now >= until) this.#pinMissed.delete(k);
+    const todo = missing.filter((id) => now >= (this.#pinMissed.get(`${repo} ${id}`) ?? -Infinity)).slice(0, MAX_PIN_FETCHES);
+    if (!todo.length) return;
+    // A branch fetch writes the same refs files: let one that runs now finish first.
+    await this.#inflight.get(repo)?.catch(() => undefined);
+    for (const id of todo) {
+      const key = `${repo} ${id}`;
+      let p = this.#pinning.get(key);
+      if (!p) {
+        p = (async () => {
+          const started = Date.now();
+          try {
+            await this.#git(["-C", dir, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "origin", `+${id}:refs/pinned/${id}`]);
+            this.#pinMissed.delete(key);
+            this.#log("git-fetch-commit", { repo, commit: id, ms: Date.now() - started });
+          } catch (e) {
+            // Only git's answer that the remote lacks the commit holds for PIN_MISS_MS; any other failure (network, 5xx, lock,
+            // timeout) is tried again after the wait a failed branch fetch has.
+            const absent = /not our ref|couldn't find remote ref/.test((e as Error).message);
+            this.#pinMissed.set(key, Date.now() + (absent ? PIN_MISS_MS : this.#fresh));
+            this.#log("upstream-error", { host: "github.com", repo, error: `commit ${id}: ${(e as Error).message}` });
+          }
+        })().finally(() => this.#pinning.delete(key));
+        this.#pinning.set(key, p);
+      }
+      await p;
+    }
+  }
+
   async #gcIfDue(repo: string): Promise<void> {
     const dir = this.#path(repo);
     const last = Number((await this.#run(["-C", dir, "config", "autocraft.lastgc"])).stdout.toString().trim() || 0);
@@ -350,6 +426,7 @@ export class GitMirrors {
     }
     const bad = await this.#ready(repo, false);
     if (bad) return { status: bad };
+    await this.#fetchWanted(repo, wantedIds(input));
     const release = await this.#slots.take();
     if (!release) return { status: 503 };
     const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: this.#dir, LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };

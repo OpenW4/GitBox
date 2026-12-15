@@ -176,17 +176,16 @@ test("a red main after AutoCraft's merge trips no merge breaker, and the cut-ove
   assert.equal((await mainCiRepos(db)).filter((r) => r.state === "red" && r.culprit?.pr === 7).length, 2);
   assert.deepEqual([...(await loadTrips(db)).keys()], []);
 
-  // Trips the old core left: merges after red mains, a post-merge defect, a push stage everywhere; and the outside-surge breaker.
+  // Trips the old core left: merges after red mains, a post-merge defect, and a push stage everywhere.
   await tripStage(db, [{ key: "merge:app", reason: "main CI of app is red after our merge of #1", evidence: ["main-ci:app#1@e1e1e1e1"], at: t(2) }]);
   await tripStage(db, [{ key: "merge:lib", reason: "the post-merge review of lib#3 found 1 defect", evidence: ["lib#3"], at: t(2) }]);
   await tripStage(db, [{ key: "cifix", reason: "broken pushes in 2 repos", evidence: ["app#2@a2a2a2a2", "svc#4@b4b4b4b4"], at: t(2) }]);
-  await tripStage(db, [{ key: "outside-surge", reason: "too many outside items", evidence: [], at: t(2) }]);
   const { migrate } = await import("../src/item/migrate.ts");
   const keys = (r: { breakers: { key: string }[] }) => r.breakers.map((b) => b.key).sort();
   assert.deepEqual(keys(await migrate(db, { dryRun: true, now: t(3) })), ["cifix", "merge:app", "merge:lib"]);
   assert.equal((await loadTrip(db, "merge:app"))?.active, true, "a dry run retires nothing");
   assert.deepEqual(keys(await migrate(db, { dryRun: false, now: t(3) })), ["cifix", "merge:app", "merge:lib"]);
-  assert.deepEqual([...(await loadTrips(db)).keys()], ["outside-surge"]);
+  assert.deepEqual([...(await loadTrips(db)).keys()], []);
   assert.equal((await loadTrip(db, "merge:lib"))?.clearedBy, "migration");
 });
 

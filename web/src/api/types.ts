@@ -1422,17 +1422,17 @@ export interface ItemStatus {
   next: string | null;
   /** When the item entered this state. */
   since: string;
-  /** Held for model work because its author is outside the team: over the daily limit or in a surge. */
+  /** Held for model work because its author is outside the team and over the daily limit. */
   outside?: OutsideHold;
 }
 
 /** Why an outside author's item waits for model work. `limit` is the author's daily limit for the item's kind. */
-export type OutsideHold = { reason: "limit" | "surge"; author: string; kind: "pr" | "issue"; limit: number };
-/** The outside-author protections: the three numbers (0 turns one off) and how many items are held now. */
-export type OutsideState = { prsPerDay: number; issuesPerDay: number; surgePerHour: number; heldByLimit: number; heldBySurge: number; authors: number; /** The surge breaker while it is tripped. */ tripped: { reason: string; since: string } | null };
+export type OutsideHold = { reason: "limit"; author: string; kind: "pr" | "issue"; limit: number };
+/** The outside-author daily budgets (0 turns one off) and how many items are held now. */
+export type OutsideState = { prsPerDay: number; issuesPerDay: number; heldByLimit: number; authors: number };
 /** One item held for its author, in the group row of Needs you. */
-/** One outside author with held items (GET /api/pipeline/outside/held); `surge`: at least one is held by the surge breaker. */
-export type HeldAuthor = { author: string; prs: number; issues: number; /** When the oldest of them was opened. */ oldest: string | null; surge: boolean };
+/** One outside author with held items (GET /api/pipeline/outside/held). */
+export type HeldAuthor = { author: string; prs: number; issues: number; /** When the oldest of them was opened. */ oldest: string | null };
 
 /** An author's items in the repos the reader may see (GET /api/authors/<login>). Rejected: pull requests closed without a merge. */
 export interface AuthorStats {

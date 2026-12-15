@@ -3,7 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { NavLink, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { Dialog } from "radix-ui";
-import { BookOpenIcon, CaretRightIcon, ChartLineUpIcon, CpuIcon, GaugeIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, QuestionIcon, QueueIcon, RobotIcon, SidebarSimpleIcon, StackIcon, XIcon, type Icon } from "@phosphor-icons/react";
+import { BookOpenIcon, CaretRightIcon, ChartLineUpIcon, GaugeIcon, GearSixIcon, HouseIcon, ListBulletsIcon, ListIcon, MagnifyingGlassIcon, PlugsConnectedIcon, QuestionIcon, QueueIcon, RobotIcon, SidebarSimpleIcon, StackIcon, XIcon, type Icon } from "@phosphor-icons/react";
 import { t, tk } from "../../../src/i18n/index.ts";
 import { modules } from "../registry";
 import { can } from "../registry/permissions";
@@ -46,7 +46,7 @@ const MAIN: Page[] = [
   { to: "/agents", label: tk("Agents"), icon: RobotIcon },
   { to: "/stats", label: tk("Stats"), icon: ChartLineUpIcon, also: ["/main-ci"] },
 ];
-const RUNNER: Page = { to: "/runner", label: tk("Runner"), icon: CpuIcon, also: ["/connect"] };
+const CONNECT: Page = { to: "/connect", label: tk("Connect"), icon: PlugsConnectedIcon };
 const REFERENCE: Page[] = [
   { to: "/prompts", label: tk("Prompts") },
   { to: "/envs", label: tk("Environments"), also: ["/workspaces"] },
@@ -83,7 +83,7 @@ function useRail(user: User, routes: RouteDef[]) {
   };
   const staff = user.role !== "viewer";
   return {
-    main: [...MAIN, ...(staff ? [RUNNER] : [])].filter(opens),
+    main: [...MAIN, ...(staff ? [CONNECT] : [])].filter(opens),
     groups: [
       { id: "reference", label: tk("Reference"), icon: BookOpenIcon, pages: REFERENCE.filter(opens) },
       { id: "admin", label: tk("Admin"), icon: GearSixIcon, pages: ADMIN.filter(opens) },

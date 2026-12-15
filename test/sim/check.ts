@@ -15,7 +15,7 @@ const REF_FORMS: Record<WaitKind, RegExp> = {
   author: /^login:\S+$/,
   item: /^(\S+#\d+|batch:\d+)$/,
   access: /^login:\S+$/,
-  paused: /^(switch:\S+|breaker:\S+|surge|limit:\S+)$/,
+  paused: /^(switch:\S+|breaker:\S+|limit:\S+)$/,
   backoff: /^task:\d+$/,
   infra: /^(workspace|pod|cluster|runner|call|github|network|database|lint)$/,
 };
