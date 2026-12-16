@@ -10,7 +10,8 @@ import { test } from "node:test";
 import { EMPTY_TREE, exec, Git, type Exec, type ExecResult } from "../src/github/git.ts";
 import { CloneIncompleteError } from "../src/build/clone-repair.ts";
 import { gate, type GateDeps } from "../src/task/gate.ts";
-import type { GateInput, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
+import type { GateInput, GateProblem, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
+import type { ResolutionReviewInput } from "../src/prompts/tasks.ts";
 import type { SessionDeps, TurnRequest } from "../src/task/session.ts";
 import type { Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { resolvedRef, runConflict } from "../src/task/kinds/conflict.ts";
@@ -921,6 +922,63 @@ test("a conflict resolved for a batch passes the same gate and goes to AutoCraft
   }
 });
 
+test("a batch resolution that adds a line neither side has is reviewed before it is kept, and a finding keeps it from the batch; taking one side needs no review", async () => {
+  const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  try {
+    const r = await repo(root);
+    await putRepos(db, { name: "demo" });
+    await db.prepare("INSERT INTO items (repo, number, kind, state, title, body, head_oid, head_repo) VALUES ('demo', 7, 'pr', 'OPEN', 't', 'b', ?, 'storytold/demo')").run(r.conflicting);
+    await leased(db, "conflict", r.conflicting);
+    let resolved = "uno y ONE\ntwo\nthree\n";
+    const workspace: WorkspaceDeps = {
+      async workspaceFor(_db, s, seed) { return { id: "1", repo: s.item.repo, head: seed.ref! }; },
+      async placeInputs() {},
+      async readChange(_db, _ws, base) {
+        const tree = await r.git.withFiles(`${base}^{tree}`, [{ path: "a.txt", mode: "100644", content: resolved }], join(root, `index-${Math.random()}`));
+        return { commit: await r.git.commit(tree, base, "resolved\n", who), diff: [{ path: "a.txt", status: "modified", patch: "diff --git a/a.txt b/a.txt\n" }] };
+      },
+      async releaseWorkspace() {},
+    };
+    const session: SessionDeps = {
+      async turn() { return { callId: "1", report: { outcome: "pushed", summary: "Resolve a.txt" } satisfies SessionReport, cost: 0 }; },
+      taskState: async () => "running", workspace, recordGate: async () => {},
+      inputs: {
+        item: async () => ({ title: "Spanish numbers", body: "", comments: [] }), parts: async () => [], question: async () => null,
+        prDiff: async () => ({ ok: true, text: "diff --git a/a.txt b/a.txt\n" }), ciLogs: async () => [], ownerStatements: async () => [],
+      },
+    };
+    const checked: GateInput[] = [], pushed: GateInput[] = [], kept: GateInput[] = [];
+    const resolutionPush = async (_db: unknown, i: GateInput) => { kept.push(i); return { ok: true as const, head: i.commit, remote: "acme/demo", branch: "autocraft/resolved-7" }; };
+    const reviewed: ResolutionReviewInput[] = [];
+    const resolutionReview = async (_db: unknown, _task: Task, input: ResolutionReviewInput): Promise<GateProblem[]> => {
+      reviewed.push(input);
+      return [{ step: "push-check", code: "blocking", path: "a.txt", line: 1, detail: "Resolution review: the line mixes both sides' words" }];
+    };
+    const forBatch: Task = { ...task("conflict", r.conflicting), trigger: { batchResolve: true } };
+    const deps = { session, gate: gateSeams(checked, pushed, r.git), resolutionPush, resolutionReview, identity: async () => who, source: async () => r.side(r.conflicting) };
+
+    const refused = await runConflict(db, forBatch, run, deps);
+    assert.ok(reviewed.length > 0, "the resolution was reviewed");
+    assert.ok(reviewed[0]!.extras.novel.some((l) => l.path === "a.txt" && l.text === "uno y ONE"), "the review saw the line neither side has");
+    assert.ok(!(refused.end === "outcome" && refused.outcome === "pushed"), "a refused resolution is not kept");
+    assert.equal(kept.length, 0, "nothing reached AutoCraft's branch");
+    assert.equal(checked.length, 0, "the push check did not run after the finding");
+    assert.equal(await resolutionAt(db, item, r.conflicting), null, "the batch finds no resolution for the head");
+
+    resolved = "uno\ntwo\nthree\n";
+    const calls = reviewed.length;
+    const taken = await runConflict(db, forBatch, run, deps);
+    assert.equal(reviewed.length, calls, "taking one side needs no review");
+    assert.ok(taken.end === "outcome" && taken.outcome === "pushed");
+    assert.ok(await resolutionAt(db, item, r.conflicting), "the resolution is kept for the batch");
+  } finally {
+    await t.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("a car's conflict onto a base the build pods cannot have or unpack ends with nothing to do; a change of the PR's own they refuse stays the layer's failure", async () => {
   const root = mkdtempSync(join(tmpdir(), "merge-kinds-"));
   const t = await testDatabase();
@@ -1056,7 +1114,10 @@ test("a car's CI fix goes to AutoCraft's own branch with production-shaped deps:
     };
     const carFixPush = async (_db: unknown, i: GateInput) => { kept.push(i); return { ok: true as const, head: i.commit, remote: "acme/demo", branch: "autocraft/car-fix-7" }; };
     const fixTask: Task = { ...task("ci-fix", r.clean), trigger: { failingChecks: ["docs"], failingTests: ["check:docs"], ciAt: tip, carFix: { car: 3, tip, base: r.main } } };
-    const end = await runCiFix(db, fixTask, run, { session, gate: seams, carFixPush, source: async () => r.side(r.clean) });
+    const reviewed: ResolutionReviewInput[] = [];
+    const resolutionReview = async (_db: unknown, _task: Task, input: ResolutionReviewInput): Promise<GateProblem[]> => { reviewed.push(input); return []; };
+    const end = await runCiFix(db, fixTask, run, { session, gate: seams, carFixPush, resolutionReview, source: async () => r.side(r.clean) });
+    assert.ok(reviewed.some((i) => i.kind === "car-fix" && i.extras.novel.some((l) => l.path === "gen.txt" && l.text === "both")), "every car fix is reviewed, with the lines it adds");
     assert.equal(pushed.length, 0, "nothing is pushed to the PR's branch");
     assert.equal(kept.length, 1, "the fix goes to AutoCraft's own branch");
     assert.ok(end.end === "outcome" && end.outcome === "pushed" && !end.pushedHead && end.result.carFix?.branch === "autocraft/car-fix-7", "no pushed head of the PR");

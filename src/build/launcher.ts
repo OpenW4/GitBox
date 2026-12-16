@@ -34,6 +34,10 @@
 // again, and at the task's deadline its claim goes back to the queue without using an attempt. While any claim of the
 // environment, build or workspace, has waited on the provisioner for over VOLUME_STALL_MS, nothing new is claimed and the
 // environment's health fails with the stall, so pod and workspace waits name it until volumes provision again.
+//
+// Lost nodes (src/build/lost-nodes.ts): a node not Ready for over NODE_LOST_MS holds nothing that comes back. A run whose pod or
+// volume is on one starts again from its first stage on a new volume elsewhere, without using an attempt or a restart; pods
+// there are deleted with no grace; its claims are no stall, and the environment's health carries the lost nodes.
 import { podsFailing, podsReady } from "./core-events.ts";
 import type { RepairFetch } from "./clone-repair.ts";
 import { randomBytes } from "node:crypto";
@@ -45,6 +49,7 @@ import { capRequest, computeCapacity, feedbackCapacity, heldByRuns, overQuota, p
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
 import { volumeStall, volumeWaitText, waitsOnVolume, type VolumeStall } from "./volumes.ts";
+import { claimNode, hhmm, lostNodeOf, lostNodesText, NO_LOST_NODES, onLostNode, readLostNodes, type LostNodes } from "./lost-nodes.ts";
 import { podPhases, recordPodPhases } from "./pod-phases.ts";
 import { gib, memoryOf, raiseAfterOom, repoMemory, repoSizing } from "./sizing.ts";
 import { decideCargoWarm, decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
@@ -363,6 +368,8 @@ type EnvCtx = {
   /** The environment's volume claims, build and workspace, and their provisioner's stall when there is one. */
   pvcs: KPvc[];
   stall: VolumeStall | null;
+  /** The cluster's lost nodes (src/build/lost-nodes.ts). */
+  lost: LostNodes;
   /** Capacity `cluster` with node and quota reads available. */
   cluster: boolean;
   /** What this pass's claim read: the sizings of the queued tasks' repos and the other environments. */
@@ -405,7 +412,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     else if (env.health?.state !== "fail" && health?.state === "fail") await podsFailing(db);
   };
   const image = s.image ?? d.defaultImage;
-  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, requests: new Map(), tasks: new Map() };
+  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, lost: NO_LOST_NODES, requests: new Map(), tasks: new Map() };
   let first: Run[] | null = firstRuns;
   const runs = async (): Promise<Run[]> => {
     if (first) {
@@ -441,7 +448,9 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     await offline(`The Kubernetes API did not answer: ${(e as Error).message}`);
     return null;
   }
-  const stall = ctx.stall = volumeStall(ctx.pvcs, now(), ns);
+  ctx.lost = await readLostNodes(d.capacity, now());
+  // A claim pinned to a lost node waits on the node, not on the provisioner: its run starts again elsewhere (advance).
+  const stall = ctx.stall = volumeStall(ctx.pvcs.filter((v) => !ctx.lost.has(claimNode(v) ?? "")), now(), ns);
   // Claims need the capabilities, before any health is known.
   await reportKubeEnv(db, { id: env.id, caps, slots, reachable: true, at: new Date(now()).toISOString() });
 
@@ -604,7 +613,12 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     // Pods and volumes no run owns: a finished stage whose delete failed, a create that failed late, or a task that is no longer this environment's.
     const owned = await runs();
     const podNames = new Set(owned.map((r) => r.pod)), pvcNames = new Set(owned.map((r) => r.pvc));
-    for (const p of ctx.pods) if (!podNames.has(p.metadata.name)) await api.deletePod(ns, p.metadata.name).catch((e: Error) => d.log(`pod launcher: delete pod ${p.metadata.name}: ${e.message}`));
+    // A pod on a lost node never finishes deleting: it is deleted with no grace, also one the cluster is deleting already.
+    for (const p of ctx.pods) {
+      const lostPod = onLostNode(ctx.lost, p);
+      if (podNames.has(p.metadata.name) || (p.metadata.deletionTimestamp && !lostPod)) continue;
+      await api.deletePod(ns, p.metadata.name, lostPod ? { graceSec: 0 } : undefined).catch((e: Error) => d.log(`pod launcher: delete pod ${p.metadata.name}: ${e.message}`));
+    }
     // The workspace launcher owns the workspaces' volumes.
     const buildPvcs = ctx.pvcs.filter((v) => v.metadata.labels?.["app.kubernetes.io/name"] === APP_LABEL["app.kubernetes.io/name"]);
     for (const v of buildPvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => d.log(`pod launcher: delete volume ${v.metadata.name}: ${e.message}`));
@@ -620,7 +634,9 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
       : ctx.pending.length ? { state: "warn", text: ctx.pending[0]!, ...(ctx.headWait?.line === ctx.pending[0] && { headWait: { cpuM: ctx.headWait.cpuM, memBytes: ctx.headWait.memBytes, fits: ctx.headWait.fits } }) }
       : !Object.keys(s.toolchainImages).length ? { state: "warn", text: "No toolchain image is set, so tasks that name a toolchain (every pipeline build) are not taken" }
       : null;
-    await report(health, true);
+    // Lost nodes ride on whatever the health says, for the `nodes` check; alone they are a warning.
+    const lostNodes = [...ctx.lost].map(([node, since]) => ({ node, since }));
+    await report(!lostNodes.length ? health : health ? { ...health, lostNodes } : { state: "warn", text: lostNodesText(lostNodes.map((n) => n.node)), lostNodes }, true);
   };
   return { ctx, head: claims && cluster && env.enabled ? { writer } : null, claim };
 }
@@ -1340,7 +1356,11 @@ async function advance(c: EnvCtx, run: Run): Promise<void> {
   const t = c.tasks.get(run.task_id) ?? (await taskOf(db, run.task_id));
   if (!t || t.env_id !== c.env.id || (t.state !== "claimed" && t.state !== "running")) return removeRun(c, run);
   const listed = run.pod ? c.pods.find((p) => p.metadata.name === run.pod) : undefined;
-  const onVolume = !!listed && waitsOnVolume(listed, c.pvcs.find((v) => v.metadata.name === run.pvc));
+  const pvc = c.pvcs.find((v) => v.metadata.name === run.pvc);
+  // Its pod or volume is on a lost node: nothing there comes back, so the task starts again elsewhere.
+  const lostOn = lostNodeOf(c.lost, listed, pvc);
+  if (lostOn) return nodeLost(c, run, t, listed ?? null, lostOn);
+  const onVolume = !!listed && waitsOnVolume(listed, pvc);
   await trackWait(c, run, listed, onVolume, now);
   // Waiting for room does not use the deadline, but it is bounded: a run that waited as long as its deadline ends as below.
   if (waitedMs(run, now) > c.s.deadlineSec * 1000) return finish(c, run, run.failed ?? `the task waited ${minutes(waitedMs(run, now))} for room on a node for its build pods`);
@@ -1586,9 +1606,28 @@ async function restart(c: EnvCtx, run: Run, t: TaskRow, pod: KPod, why: string):
     `Restarted on another node: ${where} had no room for stage ${run.stage} for ${minutes(STUCK_STAGE_MS)} (${clean(why)}). The task runs again from its first stage on a new volume (restart ${restarts} of ${MAX_RESTARTS}${last}).\n`);
   await releaseUnrunGc(c, pod);
   await c.api!.deletePod(c.s.namespace, pod.metadata.name).catch(() => {});
+  return startAgain(c, run, t, restarts);
+}
+
+/**
+ * The run's pod or volume is on a lost node (src/build/lost-nodes.ts): its pod is deleted with no grace and the task starts again
+ * from its first stage on a new volume, as for restart, without using an attempt or one of its restarts.
+ */
+async function nodeLost(c: EnvCtx, run: Run, t: TaskRow, pod: KPod | null, node: string): Promise<void> {
+  const since = c.lost.get(node);
+  const why = `node ${node} has not been ready since ${since ? hhmm(since) : "a while"}`;
+  c.d.log(`pod launcher: task ${run.task_id}: ${why}, with its stage ${run.stage} pod or volume on it; starting it again elsewhere`);
+  await appendLog(c.d.db, c.env.id, run.task_id, "environment", `Restarted on another node: ${why}, with this task's pod or volume on it. The task runs again from its first stage on a new volume.\n`);
+  if (pod) await releaseUnrunGc(c, pod);
+  if (run.pod) await c.api!.deletePod(c.s.namespace, run.pod, { graceSec: 0 }).catch(() => {});
+  return startAgain(c, run, t, run.restarts);
+}
+
+/** Deletes the run's volume and starts the task from its first stage on a new one, placed again. Its pod is deleted already. */
+async function startAgain(c: EnvCtx, run: Run, t: TaskRow, restarts: number): Promise<void> {
   await c.api!.deletePvc(c.s.namespace, run.pvc).catch(() => {});
   const fresh = { pvc: pvcName(run.task_id), pod: null, restarts, replaces: 0, prepared: null, results: "[]", failed: null, ran: 0 };
-  await patchRun(db, run.task_id, fresh);
+  await patchRun(c.d.db, run.task_id, fresh);
   Object.assign(run, fresh);
   await placeAgain(c, run, t);
   try {

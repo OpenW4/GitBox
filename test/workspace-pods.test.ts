@@ -5,7 +5,8 @@
 // base and the checkpoint; on a new volume, at its first start or rebuilt, it fetches its crates through the crate mirror before a
 // call that needs them runs. The cargo config seeding writes names only the workspace's own crates. Under cluster capacity
 // the pool is what fits, and holds while one of its pods cannot be placed. A clone that lacks objects of the base commit is
-// repaired before the seed, and one the repair cannot complete fails the seed once.
+// repaired before the seed, and one the repair cannot complete fails the seed once. A node lost under a starting workspace holds
+// back no pool: the workspace moves to a new volume, and pods left on the node are deleted.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
@@ -14,7 +15,8 @@ import { after, test } from "node:test";
 import { computeCapacity, poolRoom, toCapNode, type CapNode } from "../src/build/capacity.ts";
 import { createEnv, envSettings, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
-import type { ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build/kube-api.ts";
+import type { CapacityApi, ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build/kube-api.ts";
+import { SELECTED_NODE } from "../src/build/lost-nodes.ts";
 import { launcherPass, LauncherState, type LauncherDeps } from "../src/build/launcher.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
 import { CHECKPOINT_EVERY_MS, IDLE_PARK_MS, NODE_LOST_MS, PARKED_VOLUME_MS, RESUME_PENDING_MS, workspacePass, WorkspaceState } from "../src/build/workspace-launch.ts";
@@ -120,6 +122,7 @@ class FakeKube implements KubeApi {
   /** Nodes by name; a missing one is gone. */
   nodes = new Map<string, KNode>([["node-a", { metadata: { name: "node-a" }, status: { conditions: [{ type: "Ready", status: "True" }] } }]]);
   async getNode(name: string) { return this.nodes.get(name) ?? null; }
+  async listNodes() { return [...this.nodes.values()]; }
   async listPods(_ns: string, sel: string) { return [...this.pods.values()].filter((p) => matches(p.metadata.labels, sel)); }
   /** The namespace each pod was created in, by name. */
   podNs = new Map<string, string>();
@@ -726,6 +729,51 @@ test("under cluster capacity the pool counts no room on a node whose taint keeps
     state.capacity = null;
     await updateEnv(db, "pods", { settings: { capacity: "cluster" } }, "op");
     await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "tainted"));
+  }
+});
+
+test("a lost node holds back no pool: a workspace whose volume it holds moves to a new volume without using a try", async () => {
+  await createEnv(db, {
+    id: "lossy", label: "Lossy", kind: "kubernetes", slots: 1,
+    settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" }, capacity: "cluster", workspaceSlots: 4, workspaceCpuRequest: "1", workspaceMemoryRequest: "1Gi" },
+  }, "op");
+  const room = { cpu: 8000, mem: 8 * 1024 ** 3 };
+  state.capacity = async () => ({
+    cap: computeCapacity({ nodes: [{ name: "node-a", ready: true, unschedulable: false, arch: "amd64", labels: {}, allocatable: room }], pods: [], quota: null, reservations: new Map(), settings: { archLabel: "amd64", nodeReserve: { cpu: 0, mem: 0 }, buildPriority: 0 } }),
+    tooLarge: () => null, hard: null, bounds: { rooms: [{ node: "node-a", room, usable: true }], hard: null, at: clock }, nodeMaxMem: null, runs: new Map(), cpuUse: null, held: new Map(),
+  });
+  deps.capacity = kube as unknown as CapacityApi;
+  await updateEnv(db, "pods", { settings: { capacity: "fixed" } }, "op");
+  try {
+    const a = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "lossy", owner: "cli" }, clock);
+    await pass();
+    const before = (await getWorkspace(db, a))!;
+    assert.equal(before.state, "starting");
+    // The scheduler picked node-b for its volume, and node-b stopped answering: the pod can go nowhere.
+    (kube.pvcs.get(before.pvc!)!.metadata as { annotations?: Record<string, string> }).annotations = { [SELECTED_NODE]: "node-b" };
+    kube.unschedulable(before.pod!, "0/2 nodes are available: 1 node(s) had untolerated taint(s), 1 node(s) didn't find available persistent volumes to bind.");
+    kube.nodes.set("node-b", { metadata: { name: "node-b" }, status: { conditions: [{ type: "Ready", status: "Unknown", lastTransitionTime: iso(clock - NODE_LOST_MS - 60_000) }] } });
+    // An old pod of the environment on node-b, which the cluster is deleting and never will without its kubelet.
+    kube.pods.set("ws-stale", { metadata: { name: "ws-stale", labels: { ...before.pod && kube.pods.get(before.pod)!.metadata.labels }, deletionTimestamp: iso(clock - 3600_000) }, spec: { nodeName: "node-b" }, status: { phase: "Running" } });
+    const b = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "lossy", owner: "cli" }, clock);
+    await pass();
+    assert.equal((await getWorkspace(db, b))!.state, "starting", "the pod held by the lost node holds back no pool");
+    const after = (await getWorkspace(db, a))!;
+    assert.equal(after.state, "starting");
+    assert.notEqual(after.pvc, before.pvc);
+    assert.equal(after.volume_fresh, 1);
+    assert.equal(after.resume_tries, before.resume_tries, "no try used");
+    assert.ok(!kube.pvcs.has(before.pvc!) && !kube.pods.has(before.pod!), "the lost volume and pod are deleted");
+    assert.ok(!kube.pods.has("ws-stale"), "a pod left deleting on the lost node is deleted");
+    clock += 60_000;
+    await pass();
+    assert.ok(kube.pods.has(after.pod!), "it starts again on a new volume");
+  } finally {
+    kube.nodes.delete("node-b");
+    delete deps.capacity;
+    state.capacity = null;
+    await updateEnv(db, "pods", { settings: { capacity: "cluster" } }, "op");
+    await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "lossy"));
   }
 });
 

@@ -2,6 +2,7 @@
 // head the pre-merge review covered, or all of it where none did), and the automatic fix of
 // a classed blocking post-merge finding on the original approver's runner. Follow-ups never hold a merge, nor pause the
 // repo's merges: they are effects of a merged item, and nothing in next() reads them. T2.12.
+import { createHash } from "node:crypto";
 import { loadMainFixApprovals, loadRepoGuards, loadTrackedRepos, readConfig, SETTINGS } from "../data/control/index.ts";
 import { effectsOf, ensureItemRow, eventApplied, loadItemRow } from "../data/item/index.ts";
 import { followUpCounts } from "../data/effects/index.ts";
@@ -279,6 +280,41 @@ export async function postMergeEffects(db: Db, item: ItemKey, taskId: number, re
 
 /** How soon a follow-up held only behind pending ones is checked again: any of them may end as a comment, or fail, and file nothing. */
 export const FOLLOW_UP_RECHECK_MS = 5 * 60_000;
+
+/** An open issue already compared against a pending follow-up and read as a different defect: its number and a digest of the title and body it was read with. */
+export type ComparedIssue = { number: number; digest: string };
+
+/** The digest a compared issue is kept with (ComparedIssue): an edit to its title or body changes it, so the issue is compared again. */
+export const comparedDigest = (issue: { title: string; body: string }): string =>
+  createHash("sha256").update(issue.title).update("\0").update(issue.body).digest("hex").slice(0, 32);
+
+/**
+ * Thrown by the `open-issue` writer when the follow-up is not a duplicate of an open issue and the repo's daily cap holds
+ * back filing a new issue until `until`. The outbox settles it pending with no try counted and keeps `compared`, the open
+ * issues already read as a different defect, so a later pass does not ask the model about them again while they are unchanged.
+ */
+export class FollowUpCapError extends Error {
+  readonly until: string;
+  readonly compared: readonly ComparedIssue[];
+  constructor(until: string, compared: readonly ComparedIssue[] = []) {
+    super("over the daily follow-up cap");
+    this.name = "FollowUpCapError";
+    this.until = until;
+    this.compared = compared;
+  }
+}
+
+/** Open issues already read as a different defect than a pending follow-up, by number (stored on its row's result while the daily cap holds it). */
+export function comparedIssuesOf(result: unknown): Map<number, string> {
+  const c = (result as { compared?: unknown } | null)?.compared;
+  const out = new Map<number, string>();
+  if (!Array.isArray(c)) return out;
+  for (const x of c as unknown[]) {
+    const { number, digest } = (x ?? {}) as { number?: unknown; digest?: unknown };
+    if (typeof number === "number" && Number.isInteger(number) && typeof digest === "string") out.set(number, digest);
+  }
+  return out;
+}
 
 /**
  * When the daily cap (`followup_daily_max`, per target repo and UTC day) holds back follow-up row `row` at `now`. The next 00:00

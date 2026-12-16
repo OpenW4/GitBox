@@ -823,9 +823,12 @@ test("in the worker pool a parked job ends in its worker beside a sibling that r
     // The claim may come before the queue shows the parked job's call (a cached snapshot): ask again until it is offered.
     const [call] = await s.calls();
     let lease: Awaited<ReturnType<typeof s.lease>> | undefined;
-    await until("a claim of the call", async () => ((lease = await s.lease()) !== undefined));
+    // The test scale shortens the lease's idle window to about a second and nothing here heartbeats: on a loaded machine the
+    // statements between the claim and the submit can outlast it. The submit is judged at the time just before the claim.
+    let claimingAt = Date.now();
+    await until("a claim of the call", async () => { claimingAt = Date.now(); return (lease = await s.lease()) !== undefined; });
     assert.equal(lease!.id, call!.id);
-    assert.deepEqual(await submitCall(s.db, lease!.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }), { accepted: true });
+    assert.deepEqual(await submitCall(s.db, lease!.secret, { ok: true, text: JSON.stringify(REPORT), model: "claude-opus-4-5", usage: { inputTokens: 10, outputTokens: 2 } }, claimingAt), { accepted: true });
     await until("the resumed job's end", async () => ["done", "failed", "cancelled"].includes((await s.job()).state));
     assert.equal((await stateOf(s.jobId)).state, "done", `${(await stateOf(s.jobId)).error}; runner log:\n${lines.join("\n")}`);
     assert.equal(lines.filter((l) => l.startsWith(`job ${s.jobId}: started (worker pool`)).length, 2, lines.join("\n"));

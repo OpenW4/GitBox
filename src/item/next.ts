@@ -402,6 +402,9 @@ export function nextPr(f: PrFacts): Next {
   if (goal === "merge" && !f.row.fullReview && !f.review.finalCovered && !f.redMain) {
     return start(f, "review", "final", {}, "Approved without a full review; no check covers the head's code");
   }
+  // The automatic rule merges no change whose review found a part that stops it (Part.stop): a person decides, before any fix.
+  const stopped = goal === "merge" && f.row.approved?.login === AUTO_RULE ? stopParts(f.row.parts) : [];
+  if (stopped.length) return { type: "ask", ask: autoStopAsk(f, stopped), why: `The automatic rule does not merge this pull request: its review found ${stopList(stopped)}` };
   // 12
   if (planned.length) return reviewHold(f) ?? start(f, "fix", null, { parts: planned }, `Parts ${planned.join(", ")} are planned and not fixed`);
   // Goal review never reaches the merge checks: once its work is made it comes back with one recommendation.
@@ -413,6 +416,16 @@ export function nextPr(f: PrFacts): Next {
     const reason = uncoveredReason(uncovered.files);
     const ask = sensitiveAsk(f, [reason]);
     return { type: "ask", ask: { ...ask, cause: { kind: "decision", head: f.github.head, taskId: uncovered.taskId, rule: "uncovered" } }, why: `The automatic rule does not merge this head: ${reason}` };
+  }
+  // The automatic rule merges only a bug fix, infra or test change by its code: a review must state the type, and one that finds
+  // a public API, a default change or a feature (or leaves the type unstated) leaves the merge to a person. An approval from before
+  // the check gets a final review that states it.
+  const typed = f.row.approved?.login === AUTO_RULE && !f.redMain ? f.review.changeType : undefined;
+  if (typed?.state === "missing") return start(f, "review", "final", {}, "No review of the head states the change's type for the automatic rule");
+  if (typed?.state === "flagged") {
+    const reason = typed.what.join("; ");
+    const ask = sensitiveAsk(f, [reason]);
+    return { type: "ask", ask: { ...ask, cause: { kind: "decision", head: f.github.head, taskId: typed.taskId, rule: "change-type" } }, why: `The automatic rule does not merge this head: ${reason}` };
   }
   // A PR that needs another item first (a pin on a PR of a tracked repo, or its text) is reviewed and fixed like any other, then
   // waits here before the merge steps, and is repinned once that PR merged.
@@ -1110,6 +1123,10 @@ export function causeHolds(question: Question, facts: Facts): boolean {
         case "pin-off-default": return (f.links?.offDefault ?? []).some((p) => `${p.upstream}@${p.commit}` === c.detail);
         // Until a later review, which reads the files again (next() asks once more when it too left some unread).
         case "uncovered": return f.kind === "pr" && f.review.lastReviewTaskId === c.taskId;
+        // While that review's reading stands: a person's answer takes the approval off the rule, which ends it.
+        case "change-type": return f.kind === "pr" && f.row.approved?.login === AUTO_RULE && f.review.changeType?.state === "flagged" && f.review.changeType.taskId === c.taskId;
+        // Until a person's answer takes over the approval (src/commands/apply.ts keepApproval), or no part stops the merge any more.
+        case "auto-stop": return f.row.approved?.login === AUTO_RULE && stopParts(f.row.parts).length > 0;
         // Until a person's merge, new work or answer ends the record (src/commands/apply.ts), or the merge approval goes.
         case "dropped-work": return !!f.row.droppedWork?.length && f.row.approved !== null;
         // Until none of the reviews the takeover read holds the PR any more: approved, dismissed, or overruled by the reviewer's
@@ -1143,7 +1160,7 @@ export function causeHolds(question: Question, facts: Facts): boolean {
       // A fix whose fix-up checks found a part not made twice (Part.checkFailed): its tries never failed, so the question holds
       // while such a part stays planned. Only the question asked for that: another fix question goes by its tries and the release.
       if (c.task === "fix" && c.checked === true && f.row.parts.some((p) => p.state === "planned" && (p.checkFailed ?? 0) >= 2)) return true;
-      return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && triggerHolds(f, c.task);
+      return workTries(key ? f.tries[key] : undefined) >= WORK_TRIES_MAX && !triggerGone(f, c.task);
     }
     case "cannot":
       if (f.kind === "issue") return c.rule === "protected-file" || ((c.rule === "package-sources" || c.rule === "stale-lock") && f.github.defaultHead === c.head)
@@ -1457,15 +1474,32 @@ function uncleanAtDefault(f: PrFacts): boolean {
   return !!u && (at === null || at === u.base || (!!u.from && at === u.from));
 }
 
-/** Whether what starts a task of this kind still holds: a failed-twice question is gone once it does not. */
-function triggerHolds(f: Facts, kind: TaskKind): boolean {
-  if (f.kind === "issue") return kind === "implement" ? f.implementationPr === null : true;
+/**
+ * Whether none of what starts an `update` is left (the question does not say which started it): the conflict that asks for it
+ * (not settled mergeable, a refused conflict or an unclean update at the default branch), the CI fix's not-ours failures that
+ * still fail with the PR's own (green CI, no new failures, or the default branch's failures end that one), or a standing
+ * changes-requested review whose takeover is due or scheduled and still wants its update first (neither its update nor the
+ * takeover itself has ended).
+ */
+function updateTriggerGone(f: PrFacts): boolean {
+  if (f.merge.mergeable !== "mergeable" || f.merge.refused?.conflict || uncleanAtDefault(f)) return false;
+  if ((f.tries["ci-fix"]?.notOurs?.length ?? 0) > 0 && !noOwnFailures(f.ci)) return false;
+  const cr = f.merge.changesRequested;
+  return !(cr && cr.takeoverAt && cr.clock && (cr.reviews ?? []).length && !cr.takeover?.updated && !cr.takeover?.ran);
+}
+
+/**
+ * Whether what starts a task of this kind is settled as gone: a failed-twice question is withdrawn only once it is, not while
+ * a reading is in flight (pending, unread or unreported CI, or unknown mergeability).
+ */
+function triggerGone(f: Facts, kind: TaskKind): boolean {
+  if (f.kind === "issue") return kind === "implement" ? f.implementationPr !== null : false;
   switch (kind) {
-    case "ci-fix": return f.ci.state === "red" || f.merge.ejected !== null || !!f.merge.carFix;
-    case "conflict": return f.merge.mergeable === "conflicting" || !!f.merge.refused?.conflict || (f.kind === "pr" && uncleanAtDefault(f));
-    case "update": return f.merge.mergeable === "conflicting";
-    case "fix": return f.row.parts.some((p) => p.state === "planned");
-    default: return true;
+    case "ci-fix": return f.ci.state === "green" && f.merge.ejected === null && !f.merge.carFix;
+    case "conflict": return f.merge.mergeable === "mergeable" && !f.merge.refused?.conflict && !uncleanAtDefault(f);
+    case "update": return updateTriggerGone(f);
+    case "fix": return !f.row.parts.some((p) => p.state === "planned");
+    default: return false;
   }
 }
 
@@ -1678,6 +1712,44 @@ function planAsk(f: IssueFacts, plan: NonNullable<IssueFacts["plan"]>): Ask {
     recommendation: [approved ? merge : implement],
     options: [...(approved ? both.reverse() : both), { label: "Backlog", commands: [{ word: "backlog" }] }, { label: "Close", commands: [{ word: "close" }] }],
     cause: { kind: "recommendation", head: null, taskId: f.review?.taskId ?? null, plan: plan.taskId },
+  };
+}
+
+/** The parts that stop the automatic rule's merge: found with a stop (Part.stop), and neither fixed nor dropped. */
+const stopParts = (parts: readonly Part[]): Part[] => parts.filter((p) => p.stop !== undefined && (p.state === "listed" || p.state === "planned"));
+
+function stopWord(s: NonNullable<Part["stop"]>): string {
+  switch (s) {
+    case "regression": return "regression";
+    case "breaking-api": return "undeclared breaking API change";
+    case "pr-text": return "title or description does not match the code";
+    case "unsure": return "possible regression";
+  }
+}
+
+const stopList = (parts: readonly Part[]): string => parts.map((p) => `part ${p.n} ${p.title} (${stopWord(p.stop!)})`).join("; ");
+
+/**
+ * A person decides a rule-approved PR whose review found parts that stop the rule's merge (Part.stop): fix them first and merge
+ * (recommended), merge as is (they stay listed and are filed at the merge), ask the author when the title or description does
+ * not match the code, or close it. Any answer but the author's ask approves in the person's name, which ends the question.
+ */
+function autoStopAsk(f: PrFacts, stopped: readonly Part[]): Ask {
+  const merge: Command = { word: "merge", fullReview: false };
+  const fixFirst: Command[] = [{ word: "fix", parts: stopped.map((p) => p.n) }, merge];
+  const text = stopped.filter((p) => p.stop === "pr-text");
+  const words = `The title or description of this pull request does not match its code: ${text.map((p) => p.title).join("; ")}. Could you correct them?`;
+  return {
+    kind: "decision",
+    text: `The automatic merge rule approved this pull request, but its review found ${stopList(stopped)}; the rule does not merge it without a person. Fix first?`,
+    recommendation: fixFirst,
+    options: [
+      { label: "Fix first, then merge", commands: fixFirst },
+      { label: "Merge as is", commands: [merge] },
+      ...(text.length ? [{ label: "Ask the author", commands: [{ word: "ask-author", words } as Command] }] : []),
+      { label: "Close", commands: [{ word: "close" }] },
+    ],
+    cause: { kind: "decision", head: f.github.head, taskId: stopped[0]!.taskId ?? null, rule: "auto-stop" },
   };
 }
 

@@ -48,6 +48,9 @@ const DESCRIPTION_PARTS_NOTE = "A part that asks only for a change to the pull r
 
 const person = (login: string): boolean => login !== AUTO_RULE;
 
+/** The pre-merge review's check, on a PR the automatic merge rule approved, that the title and body say what the code does. */
+const PR_TEXT_CHECK = 'The automatic merge rule approved this pull request, so no person has compared its title and body (under "The item" below) with its code. Check them against the code as it will merge. When they materially mismatch it (they claim something the code does not do, miss a significant behaviour or public API change, or give the wrong type, such as a feature described as a fix), report that as a finding with "stop": "pr-text": its file and line are the code that contradicts the text, and its detail says what the text says and what the code does. Minor gaps in wording are not material.';
+
 /**
  * What a person already settled on the item: the merge approval (a maintainer's, not the automatic rule's), and the scope, which
  * an approval or a start at merge or implement settles (a start at review asks the review whether the change is wanted).
@@ -75,11 +78,13 @@ function headsLine(scope: ReviewScope, from: string, to: string): string | null 
 /**
  * What the shared post-merge prompt leaves to the task (task.review.post-merge): where the tree stands and what becomes of the
  * findings, before the merge (`pre-merge`) or after it. `reviewed`: the head a pre-merge review covered, when the post-merge review
- * reads only what the merge landed beyond it.
+ * reads only what the merge landed beyond it. `ruleApproved`: the automatic merge rule approved it, so the review before the merge
+ * also checks the title and body against the code, and a mismatch stops the rule's merge (Part.stop).
  */
-function stageLines(scope: ReviewScope, reviewed: string | null): string | null {
+function stageLines(scope: ReviewScope, reviewed: string | null, ruleApproved: boolean): string | null {
   if (scope === "pre-merge") {
-    return "This pull request is approved for merge and not merged yet: /work/src is its head, and the merge waits for this review while CI runs. Blocking findings are fixed before the merge. Non-blocking findings in files the pull request changes are fixed in one fix-up before the merge; the rest become follow-up issues filed at the merge, unless their severity is low.";
+    const base = "This pull request is approved for merge and not merged yet: /work/src is its head, and the merge waits for this review while CI runs. Blocking findings are fixed before the merge. Non-blocking findings in files the pull request changes are fixed in one fix-up before the merge; the rest become follow-up issues filed at the merge, unless their severity is low.";
+    return ruleApproved ? `${base}\n\n${PR_TEXT_CHECK}` : base;
   }
   if (scope === "post-merge") {
     const what = reviewed
@@ -155,7 +160,7 @@ export function reviewBlock(scope: ReviewScope, input: SessionInput, context: st
     ...input.ciLogs.map((l) => `- ${l.path}: the log of the failing check ${l.check}`),
   ];
   const heads = headsLine(scope, from, to);
-  const stage = stageLines(scope, reviewed);
+  const stage = stageLines(scope, reviewed, input.standing?.approved?.login === AUTO_RULE);
   // The diff the review judges: a delta review's delta when it has one, else the PR's diff (or what the merge landed). A fix-up's
   // check judges only the fix-up's own diff: with none it has no large change to work through.
   const delta = input.context?.files.find((f) => f.path === DELTA_PATH);

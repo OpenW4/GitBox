@@ -230,7 +230,8 @@ export async function hello(db: Db, id: string, body: unknown): Promise<{ envId:
 }
 
 /** `volumes`: claims wait on a stalled volume provisioner (src/build/volumes.ts); the text then says so. */
-export type EnvHealth = { state: "warn" | "fail"; text: string; since: string; headWait?: EnvHeadWait; volumes?: VolumeStall };
+/** `lostNodes`: the cluster's lost nodes and since when (src/build/lost-nodes.ts), which the `nodes` health check names. */
+export type EnvHealth = { state: "warn" | "fail"; text: string; since: string; headWait?: EnvHeadWait; volumes?: VolumeStall; lostNodes?: { node: string; since: string }[] };
 /**
  * Under cluster capacity, the head of the build queue that no node had room for (its CPU and memory request) and how many build
  * pods of the environment's default size would fit beside it: the idle-while-waiting check (src/sched/idle.ts) reads it.

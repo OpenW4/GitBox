@@ -186,7 +186,7 @@ export async function loadRestrictedOf(db: Db, login: Login): Promise<{ id: numb
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("mcp_tokens as t").innerJoin("main.discord_links as l", "l.user_hash", "t.discord_user").select(["t.id", "t.discord_user"])
     .where("t.login", "=", login).where("t.kind", "=", "runner").where("t.restricted", "=", 1).where("t.expires_at", ">", iso(Date.now()))
-    .where((eb) => kx.ciEq(db, "l.login", "t.login")).orderBy("t.id", "desc").limit(1));
+    .where(() => kx.ciEq(db, "l.login", "t.login")).orderBy("t.id", "desc").limit(1));
   return r ? { id: Number(r.id), discordUser: r.discord_user } : null;
 }
 

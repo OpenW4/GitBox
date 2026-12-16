@@ -10,6 +10,7 @@ import { pipeline as pipelineAsync } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import { constants as zc, createZstdCompress, createZstdDecompress } from "node:zlib";
 import { WARM_KEY } from "../worker/warm.ts";
+import { bodyChunks } from "../body-chunks.ts";
 import {
   applyManifest, decodeManifest, encodeManifest, makeHeader, mapLimit, ManifestError, parseLatest, signLatest, verifyLatest, walkTree,
   type ApplyStats, type BlobSource, type Latest, type Manifest, type Previous, type Roots, type WalkSource,
@@ -166,7 +167,7 @@ const PROPFIND_MAX = 16 * 1024 ** 2;
 async function readCapped(r: Response, max: number, what: string): Promise<Buffer> {
   const parts: Buffer[] = [];
   let n = 0;
-  for await (const chunk of (r.body ?? []) as AsyncIterable<Uint8Array>) {
+  for await (const chunk of bodyChunks(r.body)) {
     n += chunk.length;
     if (n > max) throw new StoreError(`${what}: larger than ${max} bytes`);
     parts.push(Buffer.from(chunk));

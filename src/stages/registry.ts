@@ -120,7 +120,7 @@ export const STAGES: StageDef[] = [
     ],
     promptIds: [
       "item.session", "task.review.full", "task.review.delta", "task.review.final", "task.review.post-merge", "task.review.fix-check", "task.review.issue", "task.investigate",
-      "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.do", "interactive.ask", "task.push-check", "takeover.classify", "takeover.proof", "groom.confirm",
+      "task.fix", "task.ci-fix", "task.conflict", "task.implement", "task.do", "interactive.ask", "task.push-check", "task.review.resolution", "takeover.classify", "takeover.proof", "groom.confirm",
     ],
     promptStage: "Item work",
     writes: [

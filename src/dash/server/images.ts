@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Semaphore } from "./limits.ts";
 import { envVar } from "../../env.ts";
+import { bodyChunks } from "../../body-chunks.ts";
 
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 export const MAX_UPSTREAM_FETCHES = 4;
@@ -242,13 +243,11 @@ export class ImageProxy {
         }
         const chunks: Buffer[] = [];
         let size = 0;
-        if (res.body) {
-          // Leaving the loop early cancels the stream.
-          for await (const chunk of res.body) {
-            size += chunk.length;
-            if (size > MAX_IMAGE_BYTES) return { status: 413, error: "image too large" };
-            chunks.push(Buffer.from(chunk));
-          }
+        // Leaving the loop early cancels the stream.
+        for await (const chunk of bodyChunks(res.body)) {
+          size += chunk.length;
+          if (size > MAX_IMAGE_BYTES) return { status: 413, error: "image too large" };
+          chunks.push(Buffer.from(chunk));
         }
         const data = Buffer.concat(chunks);
         const type = sniff(data);

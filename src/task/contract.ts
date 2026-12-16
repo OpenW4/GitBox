@@ -242,6 +242,15 @@ export const FINDING_CLASSES = ["regression", "security", "data-loss", "off-purp
 export type FindingClass = (typeof FINDING_CLASSES)[number];
 
 /**
+ * What stops the automatic merge rule's merge for a person's decision, whatever the finding's class: existing behaviour breaks or
+ * gets worse (`regression`), a public API change the title and body do not declare (`breaking-api`), a title or body that
+ * materially mismatch the code as it will merge (`pr-text`), or a possible regression the review could not settle (`unsure`). On
+ * a PR a person approved it changes nothing.
+ */
+export const STOP_CLASSES = ["regression", "breaking-api", "pr-text", "unsure"] as const;
+export type StopClass = (typeof STOP_CLASSES)[number];
+
+/**
  * Where a finding says code belongs: in `upstream`, a tracked repo the item's repo depends on, as the repo's guidance says. Its
  * follow-up issue is filed in that repo (`issueIn` "upstream") or in the item's own (`here`), as the guidance says.
  */
@@ -256,9 +265,9 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 /**
  * `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list.
  * `inPr`: a pre-merge review's finding in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
- * finding that names a part the fix targeted and did not actually make.
+ * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the automatic merge rule's merge.
  */
-export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity };
+export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity; stop?: StopClass };
 /**
  * Work a task found beside its own, filed as a follow-up issue after the merge: `file` and `line` say where (the issue's
  * Location), `severity` how much it matters (a low one is noted on the item, not filed).
@@ -351,6 +360,12 @@ export type Investigation = {
   reason?: string;
 };
 
+/**
+ * A review's reading of a pull request's type from its code: it adds public items or an opt-in API, it changes a default
+ * behaviour, it adds a feature; `why` one sentence. `unstated`: the report left it out or did not read as booleans.
+ */
+export type ChangeType = { publicApi: boolean; defaultChange: boolean; feature: boolean; why: string } | { unstated: true };
+
 /** A consumer that a change breaks and how many uses of the broken items it has (TaskResult.breaks). */
 export type Break = { consumer: string; uses: number };
 
@@ -368,6 +383,11 @@ export type TaskResult = {
    * take the head until a later review reads every file; on a PR a person approved they are filed as a follow-up at the merge.
    */
   uncovered?: string[];
+  /**
+   * Reviews of a pull request: what the code does by type, whatever its label says (ChangeType). The automatic merge rule merges
+   * only a head whose reviews state it and find none of the three.
+   */
+  change?: ChangeType;
   /** `needs-decision`: the one question with its options. */
   question?: {
     kind: "decision" | "author-work"; text: string; recommendation: Command[]; options: { label: string; commands: Command[] }[];

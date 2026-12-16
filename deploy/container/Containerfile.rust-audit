@@ -2,9 +2,17 @@
 # first step (network "fetch") into CARGO_HOME; the second step runs `cargo audit --no-fetch` offline.
 #
 #   podman build -f deploy/container/Containerfile.rust-audit -t rust-audit deploy/container
-FROM docker.io/library/rust:1-bookworm
+FROM dhi.io/debian-base:trixie-debian13-dev@sha256:d372d0778e3edf15cf6db8d8ff1c3e81e5a527361e961dabeb74fd56245e87ba
+
+# Rust comes from rustup, where the official Rust image keeps it (toolchain-base.sh says why).
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+COPY toolchain-base.sh /tmp/toolchain-base.sh
 
 RUN set -eux; \
+    /tmp/toolchain-base.sh stable; \
     cargo install cargo-audit --locked; \
     rm -rf "$CARGO_HOME/registry" "$CARGO_HOME/git"; \
     chmod -R a+rX /usr/local/rustup /usr/local/cargo

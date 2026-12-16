@@ -4,7 +4,7 @@
 // review's non-blocking ones in files the PR changes are planned, the rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, type Task, type TaskResult } from "../contract.ts";
+import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, STOP_CLASSES, type StopClass, type Task, type TaskResult, type ChangeType } from "../contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
@@ -51,6 +51,20 @@ export function classOf(v: unknown): FindingClass | null | "unknown" | undefined
   return c === undefined ? "unknown" : c;
 }
 
+/** The stop words a report may write for a stop class, besides the class itself (after case, spaces and underscores). */
+const STOP_WORDS: Record<string, StopClass> = { "breaking": "breaking-api", "breaking-change": "breaking-api", "pr": "pr-text", "pr-description": "pr-text", "unsure-regression": "unsure", "possible-regression": "unsure" };
+
+/**
+ * A finding's stop class, read loosely (case, spaces and underscores aside, so "breaking api" and "PR text" read): a word that names
+ * none reads as `unsure`, so a stop the review meant is never lost; absent, null, empty or "none" is no stop.
+ */
+export function stopOf(v: unknown): StopClass | undefined {
+  if (typeof v !== "string") return undefined;
+  const w = v.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  if (!w || w === "none" || w === "null") return undefined;
+  return (STOP_CLASSES as readonly string[]).includes(w) ? w as StopClass : STOP_WORDS[w] ?? "unsure";
+}
+
 /**
  * A finding's placement: an upstream the task listed (matched without case), with where its follow-up is filed ("here" unless
  * the report says "upstream"). Undefined for anything else.
@@ -71,7 +85,7 @@ function placementOf(v: unknown, upstreams: readonly string[]): Placement | unde
  * blocking and null makes it not. A class word that names none keeps the finding blocking with no class, so the post-merge
  * classifier or a person reads it; with no class at all, `blocking: true` keeps it blocking with no class. A placement that
  * names one of `upstreams` (the task's list) makes a finding without a blocking class a placement finding, which never blocks.
- * A severity is kept when it is high, medium or low (case aside).
+ * A severity is kept when it is high, medium or low (case aside), and a stop as stopOf reads it.
  */
 export function findingsOf(v: unknown, first?: number, upstreams: readonly string[] = []): Finding[] {
   if (!Array.isArray(v)) return [];
@@ -94,7 +108,8 @@ export function findingsOf(v: unknown, first?: number, upstreams: readonly strin
     // A fix-check names the part a finding says the fix did not make (reviewEnd keeps it only for a part the fix targeted).
     const part = typeof o.part === "number" && Number.isInteger(o.part) && o.part > 0 ? o.part : undefined;
     const severity = severityOf(o.severity);
-    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }), ...(part !== undefined && { part }), ...(severity && { severity }) });
+    const stop = stopOf(o.stop);
+    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }), ...(part !== undefined && { part }), ...(severity && { severity }), ...(stop && { stop }) });
   }
   return out;
 }
@@ -138,6 +153,18 @@ export function conflictsOf(v: unknown, statements: readonly string[]): Statemen
 
 /** The most consumers a review's `breaks` keeps. */
 export const BREAKS_MAX = 20;
+
+/** The review scopes of a pull request's own code before its merge, whose reports state its type (ChangeType). */
+const TYPED_SCOPES: readonly ReviewScope[] = ["full", "final", "delta", "pre-merge"];
+
+/** The report's `change`, its three readings booleans; anything else is unstated. */
+export function changeOf(v: unknown): ChangeType {
+  if (!v || typeof v !== "object") return { unstated: true };
+  const o = v as Record<string, unknown>;
+  const { public_api: publicApi, default_change: defaultChange, feature } = o;
+  if (typeof publicApi !== "boolean" || typeof defaultChange !== "boolean" || typeof feature !== "boolean") return { unstated: true };
+  return { publicApi, defaultChange, feature, why: text(o.why, 500) };
+}
 
 /**
  * The consumers a report says the change breaks: entries naming a consumer the task listed (without case, an `owner/` prefix
@@ -391,7 +418,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const breaks = scope === "full" ? breaksOf(raw.breaks, input?.consumers ?? []) : [];
   const result: TaskResult = {
     summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
-    ...(breaks.length && { breaks }),
+    ...(breaks.length && { breaks }), ...(TYPED_SCOPES.includes(scope) && { change: changeOf(raw.change) }),
   };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);

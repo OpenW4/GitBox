@@ -3,6 +3,7 @@
 // sets; `autocraft monitor` (src/eval/monitor.ts) and the hourly eval (src/eval/run.ts) read the same groups. Pure.
 import type { EvalEvidence, EvalFacts, MonitorFacts } from "../data/eval/index.ts";
 import { cancelledRun, isStopLayer, SOURCE_SIZE_LAYER } from "../data/task/index.ts";
+import { delayedAfter, type Wait } from "../item/contract.ts";
 import { GIVEN_BACK, NO_ROOM, REPORT_LOST } from "../task/contract.ts";
 import { detect, dur, hash8, HOUR, MIN, normalizeError, type DetectInput, type Group } from "./detect.ts";
 import { DETECTOR_RULES, type Detector } from "./rules.ts";
@@ -107,6 +108,11 @@ function carCiP95(m: MonitorFacts): Map<string, number> {
 
 // ---- stalled things ---------------------------------------------------------------------------------------------------
 
+const waitOf = (it: MonitorFacts["items"][number]): Wait => ({
+  kind: it.waitKind, ref: it.waitRef, since: it.waitSince ?? it.updatedAt, detail: it.waitDetail ?? {},
+  ...(it.waitUntil === null ? {} : { until: it.waitUntil }),
+}) as Wait;
+
 function stalledItems(out: Out, m: MonitorFacts, now: number): void {
   const L = MONITOR_LIMITS;
   const live = new Set(m.liveTasks.map((t) => `${t.repo}#${t.number}`));
@@ -121,9 +127,20 @@ function stalledItems(out: Out, m: MonitorFacts, now: number): void {
       if (!it.waitUntil || now - at(it.waitUntil) < L.backoffLateMs) continue;
       kind = it.waitKind === "backoff" ? "backoff" : "limit"; since = it.waitUntil; note = `${refKey(ref)} still in its ${kind} (${it.waitRef}) ${dur(now - at(it.waitUntil))} after it ended`;
     } else if (it.state === "waiting" && it.waitKind && !PEOPLE_WAITS.has(it.waitKind) && L.itemFloorMs[it.waitKind] !== undefined) {
-      if (unchanged < L.itemFloorMs[it.waitKind]!) continue;
-      kind = it.waitKind; since = it.waitSince ?? it.updatedAt;
-      note = `${refKey(ref)} waiting on ${it.waitKind} (${it.waitRef}) for ${dur(now - at(since))}, unchanged for ${dur(unchanged)}`;
+      const bound = delayedAfter(waitOf(it));
+      if (bound === null) continue;
+      const what = it.waitKind === "github" && typeof it.waitDetail?.what === "string" ? it.waitDetail.what : null;
+      const label = what ? `${it.waitKind}/${what}` : it.waitKind;
+      if (bound === "until") {
+        const until = it.waitUntil ?? (typeof it.waitDetail?.until === "string" ? it.waitDetail.until : null);
+        if (!until || now - at(until) < L.backoffLateMs) continue;
+        kind = it.waitKind; since = until;
+        note = `${refKey(ref)} still waiting on ${label} (${it.waitRef}) ${dur(now - at(until))} after it ended`;
+      } else {
+        if (unchanged < L.itemFloorMs[it.waitKind]!) continue;
+        kind = it.waitKind; since = it.waitSince ?? it.updatedAt;
+        note = `${refKey(ref)} waiting on ${label} (${it.waitRef}) for ${dur(now - at(since))}, unchanged for ${dur(unchanged)}`;
+      }
     } else continue;
     out.add(`stalled:item:${kind}`, "stalled-item", { id: `item:${refKey(ref)}`, at: since, note, ref, ...(it.kind === "issue" && { issue: true }) }, { blocked: [ref, ...waitersOf(m, ref)] });
   }
@@ -225,7 +242,7 @@ function stalledCars(out: Out, m: MonitorFacts, now: number, ciP95: Map<string, 
   }
 }
 
-/** PR CI waits at a head whose stored checks are complete (or that conflicts) and were read well after the item changed, or that are far past the repo's car CI p95 with no check running. */
+/** PR CI waits at a head whose stored checks are complete (or that conflicts) and were read well after the item changed, or that are far past the repo's car CI p95 with no check running (excluding answered fruitless waits where no run can be restarted). */
 function staleCiWaits(out: Out, m: MonitorFacts, now: number, ciP95: Map<string, number>): void {
   const L = MONITOR_LIMITS;
   const checks = new Map(m.prChecks.map((c) => [`${c.repo}#${c.number}`, c]));
@@ -238,9 +255,11 @@ function staleCiWaits(out: Out, m: MonitorFacts, now: number, ciP95: Map<string,
     let note: string | null = null;
     // `none`: no check has reported yet, which is not complete CI.
     const complete = atHead !== undefined && atHead.overall !== "pending" && atHead.overall !== "none";
-    if (atHead && (complete || atHead.mergeable === "CONFLICTING") && at(atHead.fetchedAt) - at(it.updatedAt) >= L.ciReadAfterMs) {
+    const settled = atHead !== undefined && (complete || atHead.mergeable === "CONFLICTING");
+    if (settled && at(atHead.fetchedAt) - at(it.updatedAt) >= L.ciReadAfterMs) {
       note = `${refKey(ref)} waits on CI at ${head.slice(0, 8)} while its stored checks there are ${atHead.overall}${atHead.mergeable === "CONFLICTING" ? " and it conflicts" : ""}, read ${dur(at(atHead.fetchedAt) - at(it.updatedAt))} after the item last changed`;
-    } else {
+    } else if (!(it.waitSpent && (c === undefined || (atHead !== undefined && !settled)))) {
+      // A spent wait is exempt only while no stored checks exist or they are at the wait's head and neither complete nor conflicting; checks at another head mean a new head ended it, and settled checks read too soon after the item changed still fall back to the age bound.
       const bound = Math.max(L.ciWaitFactor * (ciP95.get(it.repo) ?? 0), L.ciWaitFloorMs);
       if (now - at(since) >= bound && (atHead?.running ?? 0) === 0) note = `${refKey(ref)} waits on CI at ${head.slice(0, 8)} for ${dur(now - at(since))} (bound ${dur(bound)}) with no check running`;
     }

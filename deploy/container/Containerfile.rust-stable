@@ -32,10 +32,21 @@
 # gets a passwd entry: programs that look the user up refuse to start without one, among them dbus-daemon, which
 # D-Bus tests start for a session bus.
 #
+# The base is Debian 13 from Docker Hardened Images (pulling it needs a dhi.io login); toolchain-base.sh adds the build
+# packages and rustup with the pinned Rust release.
+#
 #   podman build -f deploy/container/Containerfile.rust-stable -t rust-stable deploy/container
-FROM docker.io/library/rust:1.100.0-bookworm
+FROM dhi.io/debian-base:trixie-debian13-dev@sha256:d372d0778e3edf15cf6db8d8ff1c3e81e5a527361e961dabeb74fd56245e87ba
+
+# Rust comes from rustup, where the official Rust image keeps it (toolchain-base.sh says why).
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+COPY toolchain-base.sh /tmp/toolchain-base.sh
 
 RUN set -eux; \
+    /tmp/toolchain-base.sh 1.100.0; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       pkg-config libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libxrandr-dev libxi-dev libxcursor-dev \

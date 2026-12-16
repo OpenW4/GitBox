@@ -17,7 +17,8 @@
 // the marker tells the reducer that no change of AutoCraft's waits to be pushed.
 // A red merge train car whose log traces to no PR gets its triage on its last PR (`trigger.carFix`, runCarFix): the session works on
 // the car's tip, judges the failure (carTriageEnd), and only a clear fix goes to AutoCraft's own branch and car_fixes, never to the
-// PR's branch.
+// PR's branch. Every car fix is reviewed by a model in front of the push check (src/task/review/resolution.ts), as it rides into the
+// default branch inside the PR's merge.
 import type { Db } from "../../db/index.ts";
 import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type KindModule, type OutcomeEnd, type RunEnd, type SessionReport, type Task, type TaskRun } from "../contract.ts";
 import { InfraError } from "../../effects/infra.ts";
@@ -30,6 +31,7 @@ import { inputDeps, logsFirst, runTask, unreadChecks, type CiLogs, type SessionD
 import { carFixBranch, gate, gateDeps, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { commitDiff, workspaceDeps, type ReadChange, type WorkspaceDeps } from "../workspace.ts";
 import type { Git } from "../../github/git.ts";
+import { carFixExtras, itemTitle, resolutionReview, resolutionReviewInput, reviewedFirst, type ResolutionReviewer } from "../review/resolution.ts";
 import { gh } from "../review/diff.ts";
 import { ciFixText } from "./prompt-text.ts";
 import { failedOf, pushingEnd } from "./report.ts";
@@ -71,6 +73,8 @@ export type CiFixDeps = {
   gate?: GateDeps;
   /** The push of a car's CI fix to AutoCraft's own branch (`pushResolution` to carFixBranch). */
   carFixPush?: (db: Db, input: GateInput) => Promise<ResolutionPush>;
+  /** The review of a car's CI fix before its push check (`resolutionReview`). */
+  resolutionReview?: ResolutionReviewer;
   tested?: TestedRead;
   source?: MergeSource;
   /** Records the default-branch head an open run merged (TaskRun.mergedDefault); `pinMergedDefault` when absent. */
@@ -377,13 +381,16 @@ export function carTriageEnd(task: Task, r: SessionReport): OutcomeEnd | FailedE
  * gate always runs here with that push, whatever gate the session carries. The commit is recorded as the PR's car fix at its head
  * onto that commit (car_fixes) and in the result (`carFix`), with no pushed head of the PR: the train rebuilds the car with it. A tip
  * gone from AutoCraft's clone and from GitHub (the car was superseded and its branch deleted) ends with nothing to do. GitHub refusing
- * the push to AutoCraft's branch for good fails the try.
+ * the push to AutoCraft's branch for good fails the try. The fix rides inside the PR's merge with nobody reading it: every line it
+ * adds or removes is reviewed by a model in front of the push check, and a finding refuses it at that step.
  */
 async function runCarFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps, fix: { car: number; tip: string; base: string; prs?: number[] }): Promise<RunEnd> {
   const head = task.headAtStart;
   if (!head) return { end: "outcome", outcome: "nothing-to-do", result: { summary: "The task has no head to keep the car's CI fix for." } };
+  let git: Git;
   try {
     const side = await (deps.source ?? mergeSource)(db, task);
+    git = side.git;
     for (const sha of [fix.tip, fix.base]) {
       if ((await side.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 || await side.git.fetchCommit(ownerOf(task.item.repo), task.item.repo, sha)) continue;
       return { end: "outcome", outcome: "nothing-to-do", result: { summary: `The merge car's commit ${sha.slice(0, 8)} is no longer in AutoCraft's clone or on GitHub: the merge queue goes on without a fix of the car.` } };
@@ -411,8 +418,17 @@ async function runCarFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps, fix:
       return { ok: true, head: r.head };
     },
   };
+  const seams = deps.gate ?? gateDeps;
+  const reviewer = deps.resolutionReview ?? resolutionReview;
+  const pushCheck = reviewedFirst(async (d, input) => {
+    const extras = await carFixExtras(git, fix.tip, input.commit);
+    const at = (await git.git(["merge-base", head, fix.base])).stdout.trim();
+    const own = at ? await git.diffText(at, head) : "";
+    const subject = { kind: "car-fix" as const, fix: input.commit, tip: fix.tip };
+    return await reviewer(d, task, await resolutionReviewInput(git, task, { title: await itemTitle(d, task), onto: `the merge queue car ${fix.car} at ${fix.tip.slice(0, 8)}`, own, extras, subject }));
+  }, seams.pushCheck);
   // Never the session's own gate: in production it pushes to the PR's branch (pushPrHead).
-  const gateOf = (d: Db, i: GateInput) => gate(d, i, { ...(deps.gate ?? gateDeps), ...push });
+  const gateOf = (d: Db, i: GateInput) => gate(d, i, { ...seams, ...push, pushCheck });
   const end = await runTask(db, task, run, kind, { ...deps.session, gate: gateOf });
   const refused = denied as string | null;
   if (refused !== null && !(end.end === "outcome" && end.outcome === "pushed")) {

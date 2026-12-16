@@ -28,6 +28,7 @@ import { delayed } from "./item/line.ts";
 import { ciMedianMsOf } from "./data/item/index.ts";
 import { itemId, type Wait } from "./item/contract.ts";
 import { SWEEP_EVERY_MS } from "./item/sweep.ts";
+import { hhmm, lostNodesText } from "./build/lost-nodes.ts";
 import { BACKSTOP_MS, pollRunState } from "./mirror.ts";
 import { pathDef, PATHS } from "./db/path-meter.ts";
 import type { PathStatRow } from "./data/jobs/index.ts";
@@ -222,7 +223,7 @@ function wrongEndpoint(f: HealthFacts, nowMs: number): { text: string; since: st
 
 const seenRecently = (e: HealthEnv, nowMs: number): boolean => e.last_seen_at !== null && nowMs - Date.parse(e.last_seen_at) <= THRESHOLDS.workerStaleMs;
 
-type StoredHealth = { state?: unknown; text?: unknown; since?: unknown; volumes?: unknown };
+type StoredHealth = { state?: unknown; text?: unknown; since?: unknown; volumes?: unknown; lostNodes?: unknown };
 const healthOf = (e: HealthEnv): StoredHealth | null => {
   try {
     return e.health ? (JSON.parse(e.health) as StoredHealth) : null;
@@ -237,6 +238,15 @@ function volumesOf(h: StoredHealth): { provisioner: string; claims: number; sinc
   return { provisioner: v.provisioner, claims: v.claims, since: v.since, namespace: v.namespace };
 }
 
+/** The lost nodes a stored health names (src/build/lost-nodes.ts), or none. */
+function lostNodesOf(h: StoredHealth | null): { node: string; since: string }[] {
+  if (!Array.isArray(h?.lostNodes)) return [];
+  return (h.lostNodes as unknown[]).flatMap((n) => {
+    const x = n as Record<string, unknown> | null;
+    return x && typeof x.node === "string" && typeof x.since === "string" ? [{ node: x.node, since: x.since }] : [];
+  });
+}
+
 /** A kubernetes environment: the runner's pod launcher reports for it each pass (src/build/launcher.ts). */
 function kubeCheck(e: HealthEnv, nowMs: number): Check {
   const id = `worker:${e.id}`;
@@ -247,7 +257,9 @@ function kubeCheck(e: HealthEnv, nowMs: number): Check {
   }
   const h = healthOf(e);
   // A stalled volume provisioner is the `build-volumes` check's, so the header shows it once.
-  if (!h || (h.state !== "warn" && h.state !== "fail") || typeof h.text !== "string" || volumesOf(h)) return ok(id, "/envs", { group: "workers" });
+  // So are lost nodes the `nodes` check's.
+  const lost = lostNodesOf(h);
+  if (!h || (h.state !== "warn" && h.state !== "fail") || typeof h.text !== "string" || volumesOf(h) || (lost.length && h.text === lostNodesText(lost.map((n) => n.node)))) return ok(id, "/envs", { group: "workers" });
   return { id, state: h.state, text: `${e.label}: ${clip(h.text, 300)}`, brief: "A build environment has a problem", since: typeof h.since === "string" ? h.since : null, to: "/envs", group: "workers" };
 }
 
@@ -280,6 +292,24 @@ async function volumesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
   // One entry: the oldest stall names the outage.
   out.sort((a, b) => (a.since ?? "").localeCompare(b.since ?? ""));
   return out.length ? [out[0]!] : [ok("build-volumes", "/envs")];
+}
+
+/**
+ * `nodes`: warns while a kubernetes environment's fresh health (src/build/launcher.ts) names lost nodes: nodes not Ready for over
+ * NODE_LOST_MS (src/build/lost-nodes.ts), whose build and workspace pods and volumes the launchers move to the other nodes.
+ * `since` is when the first of them stopped being Ready.
+ */
+async function nodesCheck({ nowMs, f }: CheckCtx): Promise<Check[]> {
+  const lost = new Map<string, string>();
+  for (const e of f.envs) {
+    if (e.kind !== "kubernetes" || !e.health_at || nowMs - Date.parse(e.health_at) > THRESHOLDS.workerStaleMs) continue;
+    for (const n of lostNodesOf(healthOf(e))) if (!lost.has(n.node) || n.since < lost.get(n.node)!) lost.set(n.node, n.since);
+  }
+  if (!lost.size) return [ok("nodes", "/envs")];
+  const list = [...lost].sort((a, b) => a[1].localeCompare(b[1]));
+  const names = list.map(([n, since]) => `${n} (since ${hhmm(since)}, ${minutes(nowMs - Date.parse(since))})`).join(", ");
+  const text = `${list.length === 1 ? "Node" : "Nodes"} ${names} ${list.length === 1 ? "is" : "are"} not ready; AutoCraft moved the build and workspace pods and volumes on ${list.length === 1 ? "it" : "them"} to the other nodes`;
+  return [{ id: "nodes", state: "warn", text: clip(text, 300), brief: list.length === 1 ? "A cluster node is down" : "Cluster nodes are down", since: list[0]![1], count: list.length, to: "/envs" }];
 }
 
 /**
@@ -998,7 +1028,7 @@ async function newItemLatencyCheck({ f }: CheckCtx): Promise<Check[]> {
 }
 
 /** Every check, in the order the lists show them. */
-const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, pathTripsChecks, webhookFailuresCheck, newItemLatencyCheck];
+const SOURCES: ((ctx: CheckCtx) => Promise<Check[]>)[] = [runnerCheck, scaleCheck, idleCheck, jobWorkersCheck, referenceHashesCheck, leaderChecks, workerChecks, volumesCheck, nodesCheck, workspaceStartCheck, queueCheck, confidentialCheck, syncCheck, syncRepoChecks, rateCheck, deadlineChecks, coreCheck, coreFaultsCheck, corePassChecks, coreInboxCheck, stepStalledChecks, appIdentityChecks, userTokensCheck, foreignInstallCheck, authorIdsCheck, remoteCallsCheck, remoteStarvedCheck, remoteManualCheck, remoteNoTakerCheck, interactiveNoTakerCheck, mergeCheckCheck, ciCheckCheck, trainChecksCheck, pathQueueChecks, pathTripsChecks, webhookFailuresCheck, newItemLatencyCheck];
 
 /** What `loadHealthFacts` needs from the thresholds and the environment. */
 export const healthOptions = () => ({

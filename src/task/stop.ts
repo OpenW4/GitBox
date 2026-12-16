@@ -14,6 +14,7 @@ import { cancelTasks, liveBoundCalls, loadOpenTasks, loadWorkspaces } from "../d
 import { endWorkspace } from "../build/workspaces.ts";
 import { LICENCES_STEP, LINT_STEP } from "./build-check.ts";
 import { PUSH_CHECK_ID } from "./push-check.ts";
+import { RESOLUTION_REVIEW_ID } from "./review/resolution.ts";
 
 /** Who cancels the gate's build tasks, in their audit rows. */
 const BY = "AutoCraft";
@@ -72,7 +73,7 @@ export async function liveWorkOf(db: Db, task: Task): Promise<{ runs: TaskRun[];
 
 /**
  * The work of tasks the reducer just cancelled: the model calls bound to the workspaces their open runs and sessions work in,
- * and a pushing task's push-check call, are withdrawn; a read-only task's session ends with its workspace (it served only that
+ * and a pushing task's push-check and resolution review calls, are withdrawn; a read-only task's session ends with its workspace (it served only that
  * task); a pushing task's gate build tasks are cancelled once the caller's transaction commits. A pushing session stays for the item's next task, which reseeds it; it
  * ends with the item (endItemSessions). A task that ended `done` (its last run lost with no try left, or any outcome) has only
  * its gate build tasks cancelled: a lost run leaves them for the next try (src/runner/core-steps.ts lose). Live or gone tasks
@@ -86,7 +87,7 @@ export async function stopTasks(db: Db, ids: readonly number[], at: string, know
     if (!task || task.state !== "cancelled") continue;
     const reason = `withdrawn: task ${task.id} (${task.kind}) was cancelled`;
     const { sessions, callIds: ids } = await liveWorkOf(db, task);
-    await withdrawWorkCalls(db, { ids, item: task.item, promptIds: task.pushes ? [PUSH_CHECK_ID] : [], reason });
+    await withdrawWorkCalls(db, { ids, item: task.item, promptIds: task.pushes ? [PUSH_CHECK_ID, RESOLUTION_REVIEW_ID] : [], reason });
     if (!task.pushes) for (const s of sessions) await endSessionWork(db, s, at, reason);
     // After the commit: the cancel wakes this process's gate waits, which must read outside the reducer's transaction.
     if (task.pushes) db.afterCommit(async () => { await cancelGateBuildTasks(db, task); });

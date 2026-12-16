@@ -17,7 +17,7 @@ import { REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import type { EffectRow } from "../effects/contract.ts";
 import { retired } from "../data/effects/index.ts";
 import { pacedResultOf } from "../effects/paced.ts";
-import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestion, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
+import { addFactsRows, type ColumnRead, ciTimesMsOf, effectsOf, effectsOfMany, emptyFactsRows, emptyRound, factsColumns, FACTS_CHUNK, loadFactsRound, loadFactsRows, roundAsks, type FactsRows, type RoundAsks, type RoundRows, medianMs, p95Ms, eventApplied, eventLines, latestInstructions, loadItemRows, openQuestionsOf, questionsOf, workspaceSlotWaiters } from "../data/item/index.ts";
 import { liveTasksMany, loadEnvsAndSlotUse, loadSlotUse, slotUseOf, tasksOf, tasksOfMany, triesOfMany, triesRowsMany, type TriesRows } from "../data/task/index.ts";
 import { loadAuthorCommentStats, loadChecks, loadCommits, loadFiles, loadGates, loadItemReads, loadItems, loadLatestMainHeads, loadMainCi, loadPrMirror, loadRepos } from "../data/mirror/index.ts";
 import type { FileRow, ItemOf, MainHeadSummary } from "../data/mirror/types.ts";
@@ -33,7 +33,7 @@ import { BUILD_CHECK_STEP, ciRunKey, liveBoundCalls, loadCiRunsAt, type CiRunRow
 import { readBuildTest, readKnownBuild, type BuildTestRead, type KnownBuildRead } from "../task/build-check.ts";
 import { buildManifestOf, repoToolchain } from "../build/toolchain-choice.ts";
 import type { MadePush } from "../data/control/types.ts";
-import { envSettings, sessionEnvProblem, toolchainImagesOf, workspaceSlotsOf } from "../build/envs.ts";
+import { sessionEnvProblem, toolchainImagesOf, workspaceSlotsOf } from "../build/envs.ts";
 import { idleReady, jobKeepsWorkspace, resumePending } from "../build/workspace-idle.ts";
 import { itemSessionOf, RESUME_TRIES } from "../build/workspaces.ts";
 import { loadJobs } from "../data/jobs/index.ts";
@@ -729,7 +729,20 @@ export function reviewFacts(row: ItemRow, head: string, tasks: readonly Task[], 
     ...(recommended && tasks.some((t) => t.id > recommended.id && madeParts(t)) && { fixedSince: true as const }),
     ...(recommended && reviews[0]!.scope === "delta" && reviews[0]!.id > recommended.id && { pushedSince: true as const }),
     ...(reviews[0]?.result?.uncovered?.length && { uncovered: { taskId: reviews[0].id, files: reviews[0].result.uncovered } }),
+    ...changeTypeOf(reviews, final),
   };
+}
+
+/** ReviewFacts.changeType from the reviews since the start (newest first) and those that cover the head. */
+function changeTypeOf(reviews: readonly Task[], covering: readonly Task[]): Pick<ReviewFacts, "changeType"> {
+  for (const t of reviews) {
+    const c = t.result?.change;
+    if (!c) continue;
+    const what = "unstated" in c ? ["the review did not state the change's type"]
+      : [...(c.publicApi ? ["adds a public API"] : []), ...(c.defaultChange ? ["changes a default behaviour"] : []), ...(c.feature ? ["adds a feature"] : [])];
+    if (what.length) return { changeType: { state: "flagged", taskId: t.id, what } };
+  }
+  return covering.some((t) => t.result?.change) ? {} : { changeType: { state: "missing" } };
 }
 
 /**
@@ -2326,7 +2339,7 @@ function assembleItems(g: Gathered, deps: FactsDeps, keys: readonly ItemKey[], a
     now, nowMs, rows, tracked, repoRows, latestMain, live, optionalOf, noCi, trips, cfg, links, depRepos, basePins, depSlugs, repinOf, prs, issues, impls, upstreams,
     checks, commits, files, made, approvals, batches, perms, ahead, envs, mergeLimitHit, openQuestions, ownTasks, ownEffects, reads, quiet, dependents, dependentFiles,
     dependentPrs, prDeps, waitGraph, namedRepoRows, gates, settled, redHeads, mainNows, releasedAt, layerChecks, commentStats, batchRows, mainFails, tries, pool,
-    landings, identity, selfLogins, aloneOf, aloneBatches, ejectedLines, instructions, batchChecks,
+    landings, identity, selfLogins, aloneOf, aloneBatches, ejectedLines, batchChecks,
   } = g;
   const out = new Map<string, Facts>();
   // Each toolchain's image now, which a hold on packages a toolchain image lacked compares with (next.ts packagesHeld).

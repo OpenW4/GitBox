@@ -4,10 +4,12 @@
 # Node 24 LTS and pnpm are pinned. pnpm is installed with npm, as in the AutoCraft image, not through corepack: corepack's
 # shim downloads whatever version a repository's `packageManager` field names, which an offline step cannot do. pnpm's own
 # switch to that version is turned off for the same reason (pnpm_config_pm_on_fail=ignore; pnpm 11.28 has no effect from
-# manage_package_manager_versions, and the steps set pm_on_fail themselves too). git, python3, make and g++ come with the
-# base image, for native modules; node-gyp builds against this Node's headers (npm_config_nodedir), so it needs no download.
-# The base is Debian 13, as in the AutoCraft image: AutoCraft's own suite runs `git merge-tree --merge-base`, which needs
-# git 2.40 (Debian 12 has 2.39). zstd is for the warm store, which AutoCraft's suite also runs.
+# manage_package_manager_versions, and the steps set pm_on_fail themselves too). git, python3, make and g++ are installed by
+# toolchain-base.sh, for native modules; node-gyp builds against this Node's headers (npm_config_nodedir), which the base
+# leaves out and this file fetches, so a step needs no download.
+# The base is a Docker Hardened Image (the dev variant; pulling it needs a dhi.io login) on Debian 13, as in the AutoCraft
+# image: AutoCraft's own suite runs `git merge-tree --merge-base`, which needs git 2.40 (Debian 12 has 2.39). zstd is for the warm
+# store, which AutoCraft's suite also runs.
 #
 # Workspace pods use the same image: Xvfb, x11-utils, xauth and ImageMagick for the virtual display and screenshots, ripgrep
 # for the grep tool, and the fallback fonts the Rust image has, so screenshots show the same glyphs.
@@ -16,7 +18,9 @@
 # releases and the versions of the C toolchain, the tools native builds run (make, python3) and every `-dev` package.
 #
 #   podman build -f deploy/container/Containerfile.node-24 -t node-24 deploy/container
-FROM docker.io/library/node:24.22.2-trixie
+FROM dhi.io/node:24.24.0-debian13-dev@sha256:9d6d0834b09e611ed84ee29b558180d27a9ad3b0aded359717dcace07b7b3fe8
+
+COPY toolchain-base.sh /tmp/toolchain-base.sh
 
 ENV pnpm_config_pm_on_fail=ignore \
     npm_config_nodedir=/usr/local \
@@ -24,12 +28,19 @@ ENV pnpm_config_pm_on_fail=ignore \
     COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 
 RUN set -eux; \
+    /tmp/toolchain-base.sh; \
     apt-get update; \
     apt-get install -y --no-install-recommends \
       xvfb x11-utils xauth libgl1-mesa-dri imagemagick ripgrep jq zstd \
       fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji; \
     git --version; zstd --version; \
     rm -rf /var/lib/apt/lists/*; \
+    node="$(node --version)"; \
+    curl -fsSL -o /tmp/node-headers.tar.gz "https://nodejs.org/dist/$node/node-$node-headers.tar.gz"; \
+    echo "5e9405ddbc35b4272cea7c6a45065eb446d88793dc0a4ff8756a91af82c472a5  /tmp/node-headers.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/node-headers.tar.gz -C /usr/local --strip-components=1; \
+    rm /tmp/node-headers.tar.gz; \
+    test -f /usr/local/include/node/node_api.h; \
     npm install -g pnpm@11.28.10; \
     npm cache clean --force; \
     pnpm --version; \
@@ -38,6 +49,9 @@ RUN set -eux; \
       dpkg-query -W -f '${binary:Package} ${Version}\n' \
         | LC_ALL=C grep -E '^((gcc|g\+\+|cpp|binutils|pkg-config|pkgconf)(-[^: ]+)?|make|python3|python3\.[0-9]+|[^: ]+-dev)(:[a-z0-9]+)? ' | LC_ALL=C sort; } > /usr/local/share/autocraft/toolchain.txt; \
     chmod 0644 /usr/local/share/autocraft/toolchain.txt
+
+# The base image works in /app; the image this replaces worked in /.
+WORKDIR /
 
 # The uid build and workspace pods run as (the AutoCraft image's); steps write only to their mounts.
 USER 10001:10001

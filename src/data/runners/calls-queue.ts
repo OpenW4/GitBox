@@ -249,7 +249,7 @@ export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { r
       .with("it", (kk: any) => kk.insertInto("main.remote_call_items").columns(["call_id", "pos", "repo", "number"]).expression(kk.selectFrom("ins").innerJoin(x, (j: any) => j.onTrue()).select(["ins.id", "x.pos", "x.repo", "x.number"])))
       .with("b", (kk: any) => kk.updateTable("main.workspaces").from("ins").set((eb: Eb) => ({ remote_call_id: eb.ref("ins.id"), updated_at: iso })).where("main.workspaces.id", "=", workspaceId))
       .with("n", (kk: any) => kk.updateTable("main.task_runs").from("ins").set((eb: Eb) => ({ call_id: eb.cast("ins.id", "text"), first_call_id: eb.fn.coalesce("first_call_id", eb.cast("ins.id", "text")) })).where("main.task_runs.id", "=", o.runId).where("main.task_runs.ended_at", "is", null))
-      .selectFrom("chk").select((eb: Eb) => [k.selectFrom("ins").select("ins.id").as("id"), "chk.task_state", "chk.live", "chk.other_id", "chk.other_state"]);
+      .selectFrom("chk").select(() => [k.selectFrom("ins").select("ins.id").as("id"), "chk.task_state", "chk.live", "chk.other_id", "chk.other_state"]);
     const [r] = await q.batch([stmt], { locks: o.locks });
     const got = r!.rows[0] as { id: unknown; task_state: string | null; live: unknown; other_id: unknown; other_state: string | null };
     if (got.id == null) return { refused: refusal(got) ?? { why: "stopped" } };

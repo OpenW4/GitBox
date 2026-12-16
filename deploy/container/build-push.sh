@@ -11,6 +11,7 @@
 # `standalone` image, else none, as the predecessor whose dashboard assets it keeps.
 # --toolchain NAME builds the toolchain image deploy/container/Containerfile.NAME (rust-stable, node-24, ...)
 # instead, tagged NAME and NAME-<commit>; register its digest with `envs set <env> --toolchain-image NAME=<ref>`.
+# Its base is on dhi.io, so log in there first.
 # Extra build arguments go through BUILD_ARGS, for example BUILD_ARGS="--build-arg CLAUDE_CODE_VERSION=2.1.309".
 set -euo pipefail
 
@@ -23,7 +24,7 @@ while [ "$#" -gt 0 ]; do
   --no-push) push=0 ;;
   --standalone) standalone=1 ;;
   --toolchain) toolchain="${2:-}"; shift ;;
-  -h | --help) sed -n '2,14p' "$0"; exit 0 ;;
+  -h | --help) sed -n '2,15p' "$0"; exit 0 ;;
   *) echo "$usage" >&2; exit 2 ;;
   esac
   shift

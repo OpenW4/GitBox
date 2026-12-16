@@ -696,7 +696,7 @@ export function shrunkCpu(s: KubeSettings, cpu: StepCpu | null | undefined, plan
     const all = kept.reduce((n, m) => n + m, pg);
     return all <= reservedM ? all : pg + Math.max(...kept.filter((_, k) => plan[run[k]!]!.cpuFromRequest));
   };
-  const sized = plan.map((x, i) => i).filter((i) => i >= first && plan[i]!.cpuFromRequest);
+  const sized = plan.map((_, i) => i).filter((i) => i >= first && plan[i]!.cpuFromRequest);
   const request = Math.max(SHRINK_MIN_CPU_M, Math.floor(oldM / 2), ...sized.map((i) => Math.min(oldM, need(i))));
   return request < oldM ? request : null;
 }

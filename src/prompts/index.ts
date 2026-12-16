@@ -28,7 +28,7 @@ import { NONE_CHOICE, READ_BARS, READ_ITEMS_MAX, READ_MARGIN, READ_PARTS_MAX, RE
 import { RESULT_LINE_CHARS, RESULT_PARTS_MAX, RESULT_SUMMARY_LINES, RESULT_TITLE_CHARS, SAMPLE_RESULT, resultState, type ResultAsk } from "../discord/result-ask.ts";
 import { SAMPLE_SIGNAL, SIGNAL_JEV_YES, SIGNAL_QUESTION, SIGNAL_TEXT_CHARS, signalState, type SignalAsk } from "../discord/signal-ask.ts";
 import { PROOF_DIFF_CAP, PROOF_FILE_CAP, PROOF_FILES_CAP, takeoverClassifyValue, takeoverProofValue, type TakeoverClassifyInput, type TakeoverProofInput } from "../task/takeover-text.ts";
-import { SAMPLE_PUSH_CHECK, SAMPLE_SESSION_SYSTEM, SAMPLE_TASK_TURNS, TASK_PROMPTS, TOOLCHAIN_RULES, pushCheckValue, type PushCheckInput, type SessionSystemInput, type TaskPromptId, type TaskTurnInput } from "./tasks.ts";
+import { SAMPLE_PUSH_CHECK, SAMPLE_RESOLUTION_REVIEW, SAMPLE_SESSION_SYSTEM, SAMPLE_TASK_TURNS, TASK_PROMPTS, TOOLCHAIN_RULES, pushCheckValue, resolutionReviewValue, type PushCheckInput, type ResolutionReviewInput, type SessionSystemInput, type TaskPromptId, type TaskTurnInput } from "./tasks.ts";
 import { EVAL_FIELDS, EVAL_OUTPUT, EVAL_TEMPLATE, EVAL_VALIDATION, SAMPLE_EVAL, type EvalInput } from "../eval/prompt.ts";
 import { GROOM_FIELDS as GROOM_CONFIRM_FIELDS, GROOM_OUTPUT as GROOM_CONFIRM_OUTPUT, GROOM_TEMPLATE as GROOM_CONFIRM_TEMPLATE, GROOM_VALIDATION as GROOM_CONFIRM_VALIDATION, SAMPLE_GROOM as SAMPLE_GROOM_CONFIRM, type GroomInput as GroomConfirmInput } from "../groom/prompt.ts";
 import { GROOM_FIELDS, GROOM_OUTPUT, GROOM_TEMPLATE, GROOM_VALIDATION, SAMPLE_GROOM, type GroomInput } from "../eval/groom-prompt.ts";
@@ -1088,7 +1088,7 @@ export type JevPromptId = keyof typeof JEV_PROMPTS;
 export const PROMPTS: (ClaudePrompt | JevPrompt)[] = [JEV, HAIKU, REFEREE, PRIORITY_JEV, PRIORITY_HAIKU, DUPES_JEV, DUPES_HAIKU, DUPES_COMPARE_PRS, DUPES_COMPARE_ISSUES, AREAS_JEV, AREAS_HAIKU, AREAS_PROPOSE, AREAS_SUGGEST, DISCORD_ISSUE_QUESTIONS, DISCORD_ISSUE_DRAFT, DISCORD_SIGNAL_JEV, DISCORD_SIGNAL_HAIKU, DISCORD_JUNK_JEV, DISCORD_JUNK_HAIKU, DISCORD_RESULT_HAIKU, COMMAND_READ, COMMAND_READ_INTERACTIVE, ASK_INTERACTIVE, COMMAND_READ_JEV, REFERENCE_JEV, REFERENCE_HAIKU, TAKEOVER_CLASSIFY, TAKEOVER_PROOF, EVAL_INVESTIGATE, GROOM_CONFIRM, EVAL_GROOM, ...Object.values(TASK_PROMPTS)];
 
 /** What each Claude prompt is rendered from. */
-export type ClaudeInput = { "classify.haiku": Item[]; "referee.sonnet": Item[]; "priority.haiku": Item[]; "dupes.haiku": DupePair[]; "dupes.compare-prs.opus": ComparePrs[]; "dupes.compare-issues.sonnet": CompareIssues[]; "areas.haiku": AreaAsk[]; "areas.propose": AreaProposeInput[]; "areas.suggest": AreaSuggestInput[]; "discord.issue-questions": IssueQuestionsInput[]; "discord.issue-draft": IssueDraftInput[]; "discord.signal.haiku": SignalAsk[]; "discord.junk.haiku": JunkAsk[]; "discord.result.haiku": ResultAsk[]; "command.read": ReadAsk[]; "interactive.command-read": ReadAsk[]; "interactive.ask": TaskTurnInput[]; "lint.reference.haiku": ReferenceLintInput[]; "postmerge.blocking.haiku": BlockingAsk[]; "followup.dupe.haiku": FollowUpDupeAsk[]; "merge.culprit": CulpritAsk[]; "takeover.classify": TakeoverClassifyInput[]; "takeover.proof": TakeoverProofInput[]; "eval.investigate": EvalInput[]; "groom.confirm": GroomConfirmInput[]; "eval.groom": GroomInput[]; "item.session": SessionSystemInput[]; "task.push-check": PushCheckInput[] } & { [K in TaskPromptId]: TaskTurnInput[] };
+export type ClaudeInput = { "classify.haiku": Item[]; "referee.sonnet": Item[]; "priority.haiku": Item[]; "dupes.haiku": DupePair[]; "dupes.compare-prs.opus": ComparePrs[]; "dupes.compare-issues.sonnet": CompareIssues[]; "areas.haiku": AreaAsk[]; "areas.propose": AreaProposeInput[]; "areas.suggest": AreaSuggestInput[]; "discord.issue-questions": IssueQuestionsInput[]; "discord.issue-draft": IssueDraftInput[]; "discord.signal.haiku": SignalAsk[]; "discord.junk.haiku": JunkAsk[]; "discord.result.haiku": ResultAsk[]; "command.read": ReadAsk[]; "interactive.command-read": ReadAsk[]; "interactive.ask": TaskTurnInput[]; "lint.reference.haiku": ReferenceLintInput[]; "postmerge.blocking.haiku": BlockingAsk[]; "followup.dupe.haiku": FollowUpDupeAsk[]; "merge.culprit": CulpritAsk[]; "takeover.classify": TakeoverClassifyInput[]; "takeover.proof": TakeoverProofInput[]; "eval.investigate": EvalInput[]; "groom.confirm": GroomConfirmInput[]; "eval.groom": GroomInput[]; "item.session": SessionSystemInput[]; "task.push-check": PushCheckInput[]; "task.review.resolution": ResolutionReviewInput[] } & { [K in TaskPromptId]: TaskTurnInput[] };
 
 /** Pretty JSON for text a stranger wrote, safe inside a tagged frame: JSON leaves "<" alone, so "</pr>" in a body would close the tag. */
 export const untrustedJson = (v: unknown): string => JSON.stringify(v, null, 1).replace(/</g, "\\u003c");
@@ -1379,6 +1379,7 @@ const VALUES: { [K in ClaudePromptId]: (input: ClaudeInput[K]) => Record<string,
   "task.fix": ([t]) => ({ task: t!.task }), "task.ci-fix": ([t]) => ({ task: t!.task }), "task.conflict": ([t]) => ({ task: t!.task }),
   "task.implement": ([t]) => ({ task: t!.task }), "task.plan": ([t]) => ({ task: t!.task }), "task.do": ([t]) => ({ task: t!.task }),
   "task.push-check": ([c]) => ({ change: pushCheckValue(c!) }),
+  "task.review.resolution": ([c]) => ({ change: resolutionReviewValue(c!) }),
   "eval.investigate": ([c]) => {
     const { repo_dir, repo_docs: _d, ...rest } = c!;
     return { cause: untrustedJson(rest), repo_access: repoAccess(repo_dir, "the AutoCraft source at the default branch head", "Judge from the records; say in cause that the code could not be read.") };
@@ -1440,6 +1441,7 @@ export const EXAMPLES: { [K in ClaudePromptId]: { input: ClaudeInput[K]; refs: s
   "item.session": { input: SAMPLE_SESSION_SYSTEM, refs: [] },
   ...(Object.fromEntries(Object.entries(SAMPLE_TASK_TURNS).map(([id, input]) => [id, { input, refs: input.map((t) => t.ref) }])) as { [K in TaskPromptId]: { input: TaskTurnInput[]; refs: string[] } }),
   "task.push-check": { input: SAMPLE_PUSH_CHECK, refs: SAMPLE_PUSH_CHECK.map((c) => c.ref) },
+  "task.review.resolution": { input: SAMPLE_RESOLUTION_REVIEW, refs: SAMPLE_RESOLUTION_REVIEW.map((c) => c.ref) },
 };
 
 /** One pass over the template, so text inside item data is never read as a placeholder. */

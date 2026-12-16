@@ -17,7 +17,8 @@ import { GIVEN_BACK, type FailedEnd, type KindModule, type PassCall, type PassCo
 import { turnText } from "../kinds/prompt-text.ts";
 import { REPORT_MESSAGE, TURN_CALL, type SessionPrompt, type TurnAs } from "../session.ts";
 import { InfraError } from "../../effects/infra.ts";
-import { uncoveredOf } from "../kinds/review.ts";
+import { stopOf, uncoveredOf } from "../kinds/review.ts";
+import { findingClassOf } from "./blocking-ask.ts";
 import { diffIndex, splitDiff } from "./diff.ts";
 import { data, reviewBlock } from "./prompts.ts";
 import { reviewPlan, type ReviewPlan } from "./plan.ts";
@@ -345,16 +346,22 @@ export function mergeCandidates(lists: readonly (readonly Candidate[])[]): Merge
 
 export type Verdict = "confirmed" | "rejected" | "unsure";
 
+/** A candidate a pass classed as a regression. */
+const regressionClaim = (c: Candidate | undefined): boolean => typeof c?.class === "string" && findingClassOf(c.class) === "regression";
+
 /**
  * The integrator's report with its verdicts applied: a finding whose listed candidates were all rejected is dropped, one with no
  * confirmed candidate never blocks (class null), and a candidate it judged confirmed or unsure that no finding covers is added as
- * a finding that does not block, so a judged candidate is not lost. A candidate a finding cites without a verdict counts as
+ * a finding that does not block, so a judged candidate is not lost. What the integrator could not confirm may still be a
+ * regression: a finding with no confirmed candidate keeps any stop as `unsure`, and so does one that cites a candidate a pass classed
+ * as a regression; an added candidate so classed gets stop `unsure` too. A candidate a finding cites without a verdict counts as
  * unsure; one with neither a verdict nor a finding is not posted: it is returned in `unjudged`, for staff. Without the own pass,
  * a finding that names no listed candidate is dropped. A dropped finding leaves a null in its place, so the numbers the report's
  * commands use still point at the same findings.
  */
 export function applyVerdicts(raw: Record<string, unknown>, listed: readonly Merged[], ownPass: boolean): { report: Record<string, unknown>; rejected: number; unsure: number; unjudged: Merged[] } {
   const ids = new Set(listed.map((c) => c.id));
+  const byId = new Map(listed.map((c) => [c.id, c] as const));
   const verdicts = new Map<string, Verdict>();
   for (const x of Array.isArray(raw.verdicts) ? raw.verdicts : []) {
     const o = obj(x);
@@ -375,13 +382,17 @@ export function applyVerdicts(raw: Record<string, unknown>, listed: readonly Mer
     for (const id of cited) covered.add(id);
     const vs = cited.map(of);
     if (vs.every((v) => v === "rejected")) findings.push(null);
-    else findings.push(vs.includes("confirmed") ? f : { ...o, class: null, blocking: false });
+    else if (vs.includes("confirmed")) findings.push(f);
+    else {
+      const unsure = stopOf(o?.stop) !== undefined || cited.some((id) => regressionClaim(byId.get(id)));
+      findings.push({ ...o, class: null, blocking: false, ...(unsure && { stop: "unsure" }) });
+    }
   }
   const unjudged: Merged[] = [];
   for (const c of listed) {
     if (covered.has(c.id) || of(c.id) === "rejected") continue;
     if (!verdicts.has(c.id)) unjudged.push(c);
-    else findings.push({ title: c.title, detail: c.detail, class: null, ...(c.file && { file: c.file }), ...(c.line && { line: c.line }) });
+    else findings.push({ title: c.title, detail: c.detail, class: null, ...(c.file && { file: c.file }), ...(c.line && { line: c.line }), ...(regressionClaim(c) && { stop: "unsure" }) });
   }
   const count = (v: Verdict): number => [...verdicts.values()].filter((x) => x === v).length;
   return { report: { ...raw, findings }, rejected: count("rejected"), unsure: count("unsure") + listed.filter((c) => covered.has(c.id) && !verdicts.has(c.id)).length, unjudged };

@@ -29,6 +29,9 @@
 //   resuming   → parked    a resume that cannot start or seed goes back to parked with its kept volume and checkpoint, up to
 //                          RESUME_TRIES times; then it stays parked with the reason in its error.
 // A parked volume whose last checkpoint failed holds work no checkpoint has: it is kept past PARKED_VOLUME_MS.
+// A lost node (src/build/lost-nodes.ts): a starting workspace whose pod or volume is there moves to a new volume, a seeding or
+// ready one parks, and a parked one's volume there is deleted (unless its last checkpoint failed); pods there are deleted with
+// no grace, and none of them holds the pool back.
 // A review's own workspace ends once its job is gone and not resuming, or, made outside a job, once parked (reviewWorkspaceDone).
 // An item session's workspace ends once its session has ended (sessionRelease).
 // A workspace that leaves its slot (parked, ended, failed) sends the item core a capacity-freed re-check.
@@ -63,6 +66,7 @@ import { feedbackCapacity, nodeRefusal, poolRoom, type Capacity, type Res } from
 import { envSettings, workspaceSlotsOf } from "./envs.ts";
 import { KubeError, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
 import { waitsOnVolume } from "./volumes.ts";
+import { hhmm, lostNodeOf, NO_LOST_NODES, NODE_LOST_MS, onLostNode, readLostNodes, type LostNodes } from "./lost-nodes.ts";
 import { podPhases, recordPodPhases, SEEDED_PHASE } from "./pod-phases.ts";
 import type { CapView, LauncherDeps } from "./launcher.ts";
 import { CREATE_TRIES, ciCheckout, LIST_GRACE_MS, PENDING_LIMIT_MS, PULL_LIMIT_MS, PULL_REASONS, quantity, STUCK_MS, type KubeSettings } from "./pods.ts";
@@ -104,8 +108,7 @@ export const PARKED_VOLUME_MS = 60 * 60_000;
 export const PARKED_END_MS = 24 * 3600_000;
 /** A resume onto a kept volume whose pod is still unscheduled after this long asks whether the volume's node is gone. */
 export const RESUME_PENDING_MS = 3 * 60_000;
-/** A node not ready for this long counts as gone, with the volumes it holds. */
-export const NODE_LOST_MS = 5 * 60_000;
+export { NODE_LOST_MS } from "./lost-nodes.ts";
 /** How often seeding checks a kept volume again after an unclear answer. */
 const KEPT_RETRY_MS = 10_000;
 /** The longest a workspace takes from requested (or parked) to ready before the launcher fails it; a minute more covers its pass interval. */
@@ -235,7 +238,9 @@ type Ctx = { d: LauncherDeps; state: WorkspaceState; api: KubeApi; env: EnvRow; 
   /** The environment is the one item sessions run in, whose slots the item core promises to claimed runs (src/build/slot-promises.ts). */
   promises: boolean;
   /** The pass's unusableNodes, once read. */
-  unusable: Promise<ReadonlyMap<string, string>> | null };
+  unusable: Promise<ReadonlyMap<string, string>> | null;
+  /** The cluster's lost nodes (src/build/lost-nodes.ts), read at the start of the pass. */
+  lost: LostNodes };
 
 const clean = (s: string | undefined): string => (s ?? "").replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300);
 const errText = (e: unknown): string => clean(e instanceof Error ? e.message : String(e));
@@ -263,7 +268,7 @@ export async function workspacePass(d: LauncherDeps, state: WorkspaceState): Pro
     const s = envSettings(env);
     if (s.warmWriter) continue;
     passed.add(env.id);
-    const c: Ctx = { d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, promises: env.id === sessionEnv, unusable: null };
+    const c: Ctx = { d, state, api, env, s, now: d.now ?? Date.now, pass: { rows: [], calls: new Map(), bound: new Map(), queuedSince: new Map() }, release: new Map(), waitPark: null, promises: env.id === sessionEnv, unusable: null, lost: NO_LOST_NODES };
     try {
       await envPass(c);
     } catch (e) {
@@ -294,6 +299,7 @@ async function envPass(c: Ctx): Promise<void> {
   // The agent build share: slots whose build pod ended or never came go back.
   await syncAgentBuildSlots(c.d.db, c.env.id, pods, c.now()).catch((e: unknown) => c.d.log(`workspace launcher: ${c.env.id}: agent build slots: ${errText(e)}`));
   c.pass = await loadWorkspacePass(c.d.db, c.env.id, c.now());
+  c.lost = await readLostNodes(c.d.capacity, c.now());
   markFull(c, pods);
   c.release = await sessionRelease(c);
   c.waitPark = await waitParkOf(c);
@@ -325,7 +331,7 @@ async function envPass(c: Ctx): Promise<void> {
   if (c.env.enabled) {
     const rows = await liveRows(c);
     let active = rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).length;
-    const pool = await clusterPool(c, rows, pods);
+    const pool = await clusterPool(c, rows, pods, pvcs);
     if (pool) live = poolRoom(s.workspaceSlots, active, pool.cap, pool.request, pool.stalled);
     const size = live ?? s.workspaceSlots;
     const order = launchOrder(rows, (w) => w.state_at, c.waitPark ? (w) => boundCall(c.pass, w) : null, (w) => itemSessionOf(w) !== null);
@@ -375,7 +381,12 @@ async function envPass(c: Ctx): Promise<void> {
   const podNames = new Set(owned.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName)).map((w) => w.pod));
   const pvcNames = new Set(owned.map((w) => w.pvc));
   const kept = (p: KPod): boolean => podNames.has(p.metadata.name) || fetchPodKept(p, owned, c.now()) || buildPodKept(p, owned);
-  for (const p of pods) if (!kept(p) && !p.metadata.deletionTimestamp) await api.deletePod(ns, p.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${p.metadata.name}: ${e.message}`));
+  // A pod on a lost node never finishes deleting: it is deleted with no grace, also one the cluster is deleting already.
+  for (const p of pods) {
+    const lostPod = onLostNode(c.lost, p);
+    if (kept(p) || (p.metadata.deletionTimestamp && !lostPod)) continue;
+    await api.deletePod(ns, p.metadata.name, lostPod ? { graceSec: 0 } : undefined).catch((e: Error) => c.d.log(`workspace launcher: delete pod ${p.metadata.name}: ${e.message}`));
+  }
   for (const v of pvcs) if (!pvcNames.has(v.metadata.name)) await api.deletePvc(ns, v.metadata.name).catch((e: Error) => c.d.log(`workspace launcher: delete volume ${v.metadata.name}: ${e.message}`));
   sweepOwn(c, owned);
 
@@ -394,7 +405,7 @@ async function envPass(c: Ctx): Promise<void> {
  * kept volume, a warm copy from its node) is left out of that: no room there says nothing of the others. Null under `fixed`,
  * or when the view cannot be read (logged when the reason changes): the pool then runs its fixed slots.
  */
-async function clusterPool(c: Ctx, rows: readonly WorkspaceRow[], pods: readonly KPod[]): Promise<{ cap: Capacity; request: Res; stalled: boolean } | null> {
+async function clusterPool(c: Ctx, rows: readonly WorkspaceRow[], pods: readonly KPod[], pvcs: readonly KPvc[]): Promise<{ cap: Capacity; request: Res; stalled: boolean } | null> {
   if (c.s.capacity !== "cluster" || !c.state.capacity) return null;
   let why: string | null;
   let view: CapView | null = null;
@@ -411,7 +422,10 @@ async function clusterPool(c: Ctx, rows: readonly WorkspaceRow[], pods: readonly
   if (why !== null || !view || "error" in view) return null;
   const pinned = (w: WorkspaceRow): boolean => (w.volume_fresh === 0 && w.node !== null) || (w.volume_fresh === 1 && !!warmOf(w)?.use);
   const held = new Set(rows.filter((w) => POD_STATES.includes(w.state as WorkspaceStateName) && !pinned(w)).map((w) => w.pod));
-  const stalled = pods.some((p) => held.has(p.metadata.name) && feedbackCapacity(null, p).stop);
+  // A pod on a lost node, or held by its volume there, says nothing of the room on the others.
+  const pvcOf = new Map(rows.map((w) => [w.pod, w.pvc]));
+  const onLost = (p: KPod): boolean => !!lostNodeOf(c.lost, p, pvcs.find((v) => v.metadata.name === pvcOf.get(p.metadata.name)));
+  const stalled = pods.some((p) => held.has(p.metadata.name) && feedbackCapacity(null, p).stop && !onLost(p));
   return { cap: view.cap, request: workspaceRequest(c.s), stalled };
 }
 
@@ -922,6 +936,14 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
     return;
   }
   if (w.state === "parked") {
+    // Its volume's node is lost: a resume rebuilds from base and checkpoint. A volume whose last checkpoint failed stays, as
+    // below: it holds the only copy of the latest work, should the node come back.
+    if (w.pvc && w.node && c.lost.has(w.node) && w.checkpoint_error === null) {
+      if (!await patchIf(c, w, ["parked"], { pvc: w.pvc, checkpoint_error: null }, { pvc: null, node: null, updated_at: new Date(now).toISOString() })) return;
+      await c.api.deletePvc(c.s.namespace, w.pvc).catch(() => {});
+      c.d.log(`workspace launcher: workspace ${w.id}: parked volume deleted, its node ${w.node} has not been ready since ${hhmm(c.lost.get(w.node)!)}; the checkpoint stays`);
+      return;
+    }
     const bound = resumesOf(c, w);
     // Held while only queued (waitHolds): the claim's slot count leaves it out by the same rule (resumePending).
     if (bound && !resumePending(w, bound, !!c.waitPark?.pressure)) return;
@@ -944,6 +966,14 @@ async function advance(c: Ctx, w: WorkspaceRow, pods: KPod[], pvcs: KPvc[]): Pro
   }
   if (!POD_STATES.includes(w.state as WorkspaceStateName)) return;
   const pod = pods.find((p) => p.metadata.name === w.pod);
+  // Its pod or volume is on a lost node: a starting workspace moves to a new volume, a later one parks (its volume goes next pass).
+  const lostOn = lostNodeOf(c.lost, pod, pvcs.find((v) => v.metadata.name === w.pvc), w.volume_fresh === 0 ? w.node : null);
+  if (lostOn) {
+    const why = `its node ${lostOn} has not been ready since ${hhmm(c.lost.get(lostOn)!)}`;
+    if (w.state !== "starting") return lost(c, w, `The workspace pod was lost: ${why}`);
+    if (w.volume_fresh === 0 && w.checkpoint_error !== null) return giveUp(c, w, `${why}, and the last checkpoint failed (${w.checkpoint_error}): the latest work is only on its volume`);
+    return dropVolume(c, w, why);
+  }
   if (!pod) {
     if (w.state !== "starting") return lost(c, w, "The workspace pod disappeared (deleted, or its node went away)");
     // Not made, or gone before it started (a failed create, an old pod of the same name deleted meanwhile): create again.
@@ -1121,9 +1151,11 @@ async function freshVolume(c: Ctx, w: WorkspaceRow, why: string): Promise<Worksp
 async function dropVolume(c: Ctx, w: WorkspaceRow, why: string): Promise<void> {
   const name = workspaceName(w.id, c.now().toString(36));
   const at = new Date(c.now()).toISOString();
-  if (!await patchIf(c, w, ["starting"], { pod: w.pod, checkpoint_error: null }, { pod: name, pvc: name, node: null, volume_fresh: 1, create_tries: 0, pod_created_at: null, updated_at: at, ...lostWarm(w, why) })) return;
+  // A kept volume is dropped only while every change is in the checkpoint; a fresh one holds nothing else.
+  if (!await patchIf(c, w, ["starting"], { pod: w.pod, ...(w.volume_fresh === 0 && { checkpoint_error: null }) }, { pod: name, pvc: name, node: null, volume_fresh: 1, create_tries: 0, pod_created_at: null, updated_at: at, ...lostWarm(w, why) })) return;
   c.d.log(`workspace launcher: workspace ${w.id}: ${why}; rebuilding on a new volume from base and ${w.checkpoint_at ? `the checkpoint of ${w.checkpoint_at}` : "no checkpoint"}`);
-  if (w.pod) await c.api.deletePod(c.s.namespace, w.pod).catch(() => {});
+  // Its node is gone: no kubelet confirms a graceful delete.
+  if (w.pod) await c.api.deletePod(c.s.namespace, w.pod, { graceSec: 0 }).catch(() => {});
   if (w.pvc) await c.api.deletePvc(c.s.namespace, w.pvc).catch(() => {});
 }
 

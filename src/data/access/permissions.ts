@@ -32,7 +32,7 @@ export async function loadPermissions(db: Db, pairs: readonly { login: Login; re
 
 /** The cached permission of each login in `logins` (a table named `w` with columns login and repo) on its repo; rows as loadPermissions reads them. */
 export const permissionsOfQuery = (db: Db, logins: AliasedExpression<{ login: string | null; repo: string | null }, "w">) =>
-  queryDb(db).k.selectFrom("main.repo_permissions as p").innerJoin(logins, (j) => j.onRef("w.repo", "=", "p.repo").on((eb) => kx.ciEq(db, "w.login", "p.login")))
+  queryDb(db).k.selectFrom("main.repo_permissions as p").innerJoin(logins, (j) => j.onRef("w.repo", "=", "p.repo").on(() => kx.ciEq(db, "w.login", "p.login")))
     .select(["p.login", "p.repo", "p.permission", "p.checked_at"]);
 
 /** Adds loadPermissions' rows to `out`, by permKey. */

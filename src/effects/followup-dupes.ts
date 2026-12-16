@@ -69,19 +69,29 @@ export const modelFollowUpDupeJudge: Readonly<FollowUpDupeJudge> = {
  * A failed call is no; one that ends the job's work (isHalt) is thrown, so nothing is filed after it.
  */
 export async function sameDefect(db: Db, a: FollowUpDupeAsk, judge: FollowUpDupeJudge = modelFollowUpDupeJudge, until: number = Date.now() + COMPARE_MAX_MS): Promise<boolean> {
+  return await sameDefectReading(db, a, judge, until) === true;
+}
+
+/**
+ * As sameDefect, with a comparison that ended without a sure answer (both readers unsure or unread, past `until`, or a failed
+ * call) as null instead of no, so a caller that keeps the issues it compared keeps only those read as a different defect.
+ */
+export async function sameDefectReading(db: Db, a: FollowUpDupeAsk, judge: FollowUpDupeJudge = modelFollowUpDupeJudge, until: number = Date.now() + COMPARE_MAX_MS): Promise<boolean | null> {
   let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<false>((resolve) => { timer = setTimeout(resolve, Math.max(0, until - Date.now()), false); });
-  const read = async (): Promise<boolean> => {
+  const late = new Promise<null>((resolve) => { timer = setTimeout(resolve, Math.max(0, until - Date.now()), null); });
+  const read = async (): Promise<boolean | null> => {
     const j = await judge.jev(db, a);
     if (typeof j === "boolean") return j;
-    return Date.now() < until && await judge.haiku(db, a) === true;
+    if (Date.now() >= until) return null;
+    const h = await judge.haiku(db, a);
+    return typeof h === "boolean" ? h : null;
   };
   try {
     return await Promise.race([read(), late]);
   } catch (e) {
     if (isHalt(e)) throw e;
     console.error(`follow-ups: comparing a follow-up with ${a.repo}#${a.issue.number} failed: ${String((e as Error)?.message ?? e).slice(0, 200)}; it is filed`);
-    return false;
+    return null;
   } finally {
     clearTimeout(timer);
   }

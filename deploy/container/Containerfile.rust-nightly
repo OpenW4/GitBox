@@ -2,14 +2,22 @@
 # docs/operations.md (Nightly toolchain images); never at runtime: the sandbox runs steps offline and read-only.
 #
 #   podman build -f deploy/container/Containerfile.rust-nightly -t rust-nightly deploy/container
-FROM docker.io/library/rust:1-bookworm
+FROM dhi.io/debian-base:trixie-debian13-dev@sha256:d372d0778e3edf15cf6db8d8ff1c3e81e5a527361e961dabeb74fd56245e87ba
 
+COPY toolchain-base.sh /tmp/toolchain-base.sh
+
+# Rust comes from rustup, where the official Rust image keeps it (toolchain-base.sh says why).
 # Everything is installed under paths the unprivileged step user can read; steps write only to /src, /target, /cache and /out.
-ENV RUSTUP_TOOLCHAIN=nightly \
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    RUSTUP_TOOLCHAIN=nightly \
     MIRI_SYSROOT=/opt/miri-sysroot \
     XDG_CACHE_HOME=/opt/cache
 
 RUN set -eux; \
+    # Stable stays the default toolchain, as in the official Rust image; nightly is not installed yet, so name stable here.
+    RUSTUP_TOOLCHAIN=stable /tmp/toolchain-base.sh stable; \
     apt-get update; \
     apt-get install -y --no-install-recommends clang lld; \
     rm -rf /var/lib/apt/lists/*; \

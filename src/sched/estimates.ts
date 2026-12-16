@@ -3,7 +3,7 @@
 // resource_estimates with n, p50 and p90 (nearest rank) per key, for the repo and for every repo of the kind ('*'). Sources:
 //   workspace seed     a workspace pod's create to its `seeded` phase, per repo, counted under every kind with a seed stage
 //   workspace session  a task run's claim to its end
-//   inference          a done model call's lease to its end: `task.push-check` as stage push-check, every other call as calls
+//   inference          a done model call's lease to its end: `task.push-check` and `task.review.resolution` as stage push-check, every other call as calls
 //   build              a done gate build's start to its end, with its average cores and peak memory (TaskResult cpuMs, peakMemBytes)
 //   github             the done GitHub writes of an ended task's jobs (audit rows by jobId), zeros included
 // External CI has no source yet. The reader (src/data/sched/estimates.ts estimateOf) falls back from the repo's row to the kind's
@@ -22,8 +22,11 @@ import type { TaskResult } from "../../web/src/api/types.ts";
 export const ESTIMATE_DAYS = 7;
 /** How often the core's schedule queues the `estimates` job (src/runner/core-schedule.ts). */
 export const ESTIMATES_EVERY_MS = 3600_000;
-/** The model call of a task's push check (src/task/push-check.ts); every other call of a task job is a call of its session. */
-const PUSH_CHECK_PROMPT = "task.push-check";
+/**
+ * The model calls of a task's gate step 5: its push check (src/task/push-check.ts) and a resolution's review before it
+ * (src/task/review/resolution.ts); every other call of a task job is a call of its session.
+ */
+const PUSH_CHECK_PROMPTS: ReadonlySet<string> = new Set(["task.push-check", "task.review.resolution"]);
 
 /** The build stages of KIND_STAGES: the build_tasks.step values the job reads. */
 export const BUILD_STAGES: readonly string[] = [...new Set(Object.values(KIND_STAGES).flatMap((s) => s.filter((x) => x.resource === "build").map((x) => x.stage)))];
@@ -81,7 +84,7 @@ export function estimateRows(s: EstimateSamples): EstimateRow[] {
   }
   for (const c of s.calls) {
     const t = taskOfJob.get(c.job);
-    const stage = c.promptId === PUSH_CHECK_PROMPT ? "push-check" : "calls";
+    const stage = PUSH_CHECK_PROMPTS.has(c.promptId) ? "push-check" : "calls";
     if (t && has(t.kind, "inference", stage)) add("inference", t.repo, t.kind, stage, { value: c.endedAt - c.leasedAt });
   }
   for (const b of s.builds) {

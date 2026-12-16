@@ -6,6 +6,7 @@ import { isTrustPath } from "./trust-paths.ts";
 import { packageJsonChanges } from "./package-json.ts";
 import { manifestRiskChanged } from "./cargo-manifest.ts";
 import { lockfileReasons } from "./lockfiles.ts";
+import { sizeReasons } from "./diff-size.ts";
 import { SCRIPT_LIKE, runByWorkflow, runPaths, type WorkflowSteps } from "./workflow-runs.ts";
 
 export const README_REASON = "changes the README";
@@ -128,7 +129,7 @@ function externalLink(f: FileDiff, own: Set<string>, org: string): boolean {
 /**
  * The reasons (in a fixed order) this diff keeps a PR outside the merge rule. `org` is the GitHub org of the repo. `ctx`, as
  * the diff cache stores it beside the diff: `files` the whole head text of edited manifests and lockfiles, `runs` the
- * default branch's workflow steps (null or absent: unread).
+ * default branch's workflow steps (null or absent: unread). The size and churn limits are diff-size.ts's.
  */
 export function sensitiveReasons(diff: string, org: string, ctx: { files?: Record<string, string>; runs?: WorkflowSteps | null } = {}): string[] {
   const own = new Set([...OWN_HOSTS, `${org}.github.io`].map((h) => h.toLowerCase()));
@@ -151,6 +152,6 @@ export function sensitiveReasons(diff: string, org: string, ctx: { files?: Recor
   return [
     ...(readme ? [README_REASON] : []), ...(brand ? [BRAND_REASON] : []), ...(ci ? [CI_FILES_REASON] : []), ...(kind ? [FILE_KIND_REASON] : []),
     ...lockfileReasons(sections, files), ...(unreadable ? [UNREADABLE_PATH_REASON] : []),
-    ...(external ? [EXTERNAL_LINK_REASON] : []),
+    ...(external ? [EXTERNAL_LINK_REASON] : []), ...sizeReasons(diff),
   ];
 }

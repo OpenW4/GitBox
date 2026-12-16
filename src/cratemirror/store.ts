@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, mkdirSync, readdirSync, renameSync, unlinkSync, utimesSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { bodyChunks } from "../body-chunks.ts";
 
 export type Log = (event: string, fields: Record<string, unknown>) => void;
 
@@ -78,7 +79,7 @@ export async function readCapped(res: Response, max: number): Promise<Buffer> {
   }
   const chunks: Buffer[] = [];
   let n = 0;
-  for await (const c of res.body ?? []) {
+  for await (const c of bodyChunks(res.body)) {
     n += c.length;
     if (n > max) throw new TooLarge(`response larger than ${max} bytes`);
     chunks.push(Buffer.from(c));
@@ -97,7 +98,7 @@ export async function downloadTo(res: Response, path: string, max: number): Prom
   const fh = await open(path, "wx");
   let size = 0;
   try {
-    for await (const c of res.body ?? []) {
+    for await (const c of bodyChunks(res.body)) {
       size += c.length;
       if (size > max) throw new TooLarge(`response larger than ${max} bytes`);
       hash.update(c);
