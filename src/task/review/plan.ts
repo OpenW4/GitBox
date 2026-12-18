@@ -1,14 +1,15 @@
-// The production full review's plan (review_variant `auto`, src/task/review/variant.ts), read from the diff alone with no
-// model call. The review eval (AUTO-178) found one Opus review covers small changes and misses much on changes over 100
-// lines, where specialist passes (arm M) found about 59 of the 63 real defects all-Sonnet passes found, at a third of the
-// cost. So:
+// A full review's plan, read from the diff alone with no model call: the change's size, and past the small tier its areas with the
+// lenses that have something to read in each. The review eval (AUTO-178) found one Opus review covers small changes and misses
+// much on changes over 100 lines, where specialist passes (arm M: Haiku passes, correctness on Sonnet) found about 59 of the 63
+// real defects all-Sonnet passes found, at a third of the cost. So:
 // - small: at most SMALL_LINES changed lines in at most SMALL_FILES files with changed lines (a pure rename, a binary or a mode
-//   change counts for neither): one Opus review with task.review.full, as the baseline;
+//   change counts for neither): one review, no passes;
 // - normal: arm M's passes over the whole change, with a second Sonnet correctness pass in place of its second lifecycle pass;
-// - large: the change split into areas of at most AREA_LINES lines each, arm M's passes per area, one integrator over all;
-//   past PASSES_MAX passes, areas lose their lowest-yield lenses first (LENS_KEEP).
-// Past the small tier the passes run under the minor floor and the integrator checks their candidates without a review of its
-// own (variant.ts AUTO).
+// - large: the change split into areas of at most AREA_LINES lines each, arm M's passes per area; past the pass cap, areas lose
+//   their lowest-yield lenses first (LENS_KEEP).
+// The production review (review_variant `auto`) is one Opus session that starts its own reviewers (src/task/review/reviewers.ts):
+// it is shown this plan, capped at SESSION_REVIEWERS_MAX reviewers, as a suggestion. The `passes` variant runs the plan's passes
+// as calls of their own under an integrator (src/task/review/variant.ts), capped at PASSES_MAX.
 // Lockfiles, generated and vendored files count for neither size nor areas. The build lens runs only where build or CI files
 // changed, the specs lens only where documents or doc comments changed or the pull request's body has claims to check.
 import type { ReviewLens } from "../../prompts/tasks.ts";
@@ -18,7 +19,7 @@ export const SMALL_LINES = 100, SMALL_FILES = 4;
 /** The changed lines one area's passes take at most; a single file larger than this is an area of its own. */
 export const AREA_LINES = 1500;
 /**
- * The most specialist passes one review runs. Past it each area first loses its lowest-yield lenses (LENS_KEEP), down to
+ * The most specialist passes one review runs by default (reviewPlan's `max`). Past it each area first loses its lowest-yield lenses (LENS_KEEP), down to
  * LENSES_MIN; only when even that is over the cap do the smallest areas merge with a neighbour, past AREA_LINES.
  */
 export const PASSES_MAX = 24;
@@ -128,10 +129,10 @@ function keepLenses(lenses: readonly ReviewLens[], n: number): ReviewLens[] {
  * The plan of a full review of `diff`. `lenses`: the specialist passes one area gets (PLAN_LENSES, one per entry), before the build
  * and specs lenses are trimmed. `body`: the pull request's body. Groups are packed in path order into areas of at most
  * AREA_LINES lines, and an area under AREA_MIN_LINES merges with its smaller neighbour. While the passes come to more than
- * PASSES_MAX, the area with the most lenses loses its lowest in LENS_KEEP, down to LENSES_MIN each; when even that is over the
- * cap, the smallest area merges with its smaller neighbour.
+ * `max`, the area with the most lenses loses its lowest in LENS_KEEP, down to LENSES_MIN each; when even that is over the cap,
+ * the smallest area merges with its smaller neighbour.
  */
-export function reviewPlan(diff: string, body: string, lenses: readonly ReviewLens[]): ReviewPlan {
+export function reviewPlan(diff: string, body: string, lenses: readonly ReviewLens[], max = PASSES_MAX): ReviewPlan {
   const files = factsOf(diff);
   const lines = sum(files);
   if (lines <= SMALL_LINES && files.filter((f) => f.lines > 0).length <= SMALL_FILES) return { tier: "small", lines, files: files.length, areas: [] };
@@ -149,7 +150,7 @@ export function reviewPlan(diff: string, body: string, lenses: readonly ReviewLe
     for (let k = 1; k < packed.length; k++) if (packed[k]!.lines < packed[i]!.lines) i = k;
     if (packed.length < 2) break;
     if (packed[i]!.lines >= AREA_MIN_LINES) {
-      if (fewest() <= PASSES_MAX) break;
+      if (fewest() <= max) break;
       capped = "areas";
     }
     const j = i === 0 ? 1 : i === packed.length - 1 ? i - 1 : packed[i - 1]!.lines <= packed[i + 1]!.lines ? i - 1 : i + 1;
@@ -158,7 +159,7 @@ export function reviewPlan(diff: string, body: string, lenses: readonly ReviewLe
   }
   const kept = packed.map((g) => lensesOf(g, lenses, claims));
   const passes = (): number => kept.reduce((n, l) => n + l.length, 0);
-  while (passes() > PASSES_MAX) {
+  while (passes() > max) {
     // The area with the most lenses, the smaller of two alike, gives up its lowest-ranked one.
     let i = -1;
     for (const [k, l] of kept.entries()) {

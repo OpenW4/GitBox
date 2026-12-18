@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import type { Db } from "../db/index.ts";
 import { addWorkspaceCalls, loadCallAccounting, loadToolCalls, loadWorkspaces, markCalls, writeToolCall } from "../data/build/index.ts";
 import type { WorkspaceCallRow } from "../data/build/index.ts";
-import { loadRunAllowedTools } from "../data/runners/index.ts";
+import { loadRunAllowedTools, loadRunHasSubagents } from "../data/runners/index.ts";
 import type { ExecOptions, KubeApi } from "./kube-api.ts";
 import {
   ArgError, checkArgs, cutMiddle, FILE_MAX_BYTES, GLOB_LIMIT, IMAGE_EDGE, IMAGE_MAX_BYTES, imageMime, imageSize, isToolName, OUTPUT_CAP, podPath,
@@ -40,12 +40,21 @@ export const WORKSPACE_TOOLS: readonly unknown[] = TOOL_DEFINITIONS;
 /**
  * Per-session limits, counted from the workspace's call rows so a job restart keeps them. Calls, shell time, images, exec slots
  * and running background commands are each model run's own (the rows' run_id): a run that goes on in a stopped run's
- * workspace starts with its whole budget, and a review's specialist passes, which share one workspace, each have theirs.
+ * workspace starts with its whole budget, and a review variant's specialist passes, which share one workspace, each have theirs.
+ * A run whose call starts subagents (a full review's session and its reviewers) has SUBAGENT_SCALE times the calls and exec slots.
  */
 export const SESSION_LIMITS = { calls: 2000, shellMs: 3 * 3600_000, execs: 4, background: 4 } as const;
 /**
- * What all the runs in one workspace hold at once: exec slots and running background commands. A review's passes (up to
- * PASSES_MAX of a large change, most of them reading files) share them; builds wait on cargo's lock in the pod anyway.
+ * The calls and exec slots of a run whose call starts subagents, as a multiple of SESSION_LIMITS: the session and up to about 12
+ * reviewers (src/task/review/reviewers.ts SESSION_REVIEWERS_MAX) share one run, where the passes they replace each had a run of
+ * their own. Four times gives each of the thirteen about 600 calls, well past what a pass used, and the run 16 exec slots, the
+ * workspace's own (WORKSPACE_LIMITS), so its reviewers' short reads do not wait on each other. The dashboard's per-call rate
+ * limit on tool calls grows by the same factor (src/dash/server).
+ */
+export const SUBAGENT_SCALE = 4;
+/**
+ * What all the runs in one workspace hold at once: exec slots and running background commands. A review's reviewers or passes,
+ * most of them reading files, share them; builds wait on cargo's lock in the pod anyway.
  */
 export const WORKSPACE_LIMITS = { execs: 16, background: 16 } as const;
 
@@ -117,8 +126,11 @@ type Out = WorkspaceToolResult & { acct?: Acct; infra?: true; layer?: InfraLayer
  * agent build share (agent-build-slots.ts), which goes back when the job sees the command end. `later`: its row holds a Later.
  */
 type Cmd = { n: number; run: number | null; startMs: number; limitMs: number; endMs: number | null; background: boolean; killMs?: number; heavy?: boolean; build?: boolean; slot?: boolean; later?: boolean };
-/** One model run's budget: its call rows that count, its finished foreground shell time, its images. */
-type Budget = { counted: Set<number>; fgMs: number; images: number };
+/**
+ * One model run's budget: its call rows that count, its finished foreground shell time, its images, and the multiple of the
+ * session limits on calls and exec slots it has (SUBAGENT_SCALE for a run that starts subagents), once read.
+ */
+type Budget = { counted: Set<number>; fgMs: number; images: number; scale?: number };
 
 class Refused extends Error {}
 /** A call that was not run because a wait before its exec passed the call's wait limit (WAIT_LIMIT); the message says which. */
@@ -272,11 +284,13 @@ export class WorkspaceSession {
       return stored;
     }
     this.runs.set(row, prior?.run_id ?? null);
-    const { counted } = this.budget(row);
+    const budget = this.budget(row);
+    const { counted } = budget;
+    const calls = SESSION_LIMITS.calls * (budget.scale ?? await this.scaleOf(prior?.run_id ?? null, budget));
     let out: Out;
     let state: "done" | "failed" = "done";
-    if (!counted.has(row) && counted.size >= SESSION_LIMITS.calls) {
-      out = { text: `refused: the session's ${SESSION_LIMITS.calls} workspace tool calls are used up; submit your work`, isError: true };
+    if (!counted.has(row) && counted.size >= calls) {
+      out = { text: `refused: the session's ${calls} workspace tool calls are used up; submit your work`, isError: true };
     } else {
       counted.add(row);
       // The waits before the exec end at the call's wait limit; the exec itself has its own limits.
@@ -347,6 +361,19 @@ export class WorkspaceSession {
   /** The budget of the run of call row `row`. */
   private budget(row: number): Budget {
     return this.budgetOf(this.runs.get(row) ?? null);
+  }
+
+  /**
+   * The multiple of the session limits run `run` has: SUBAGENT_SCALE when its call starts subagents, else 1, kept on its budget `b`.
+   * A read that fails counts as 1 for this call only, and the next call reads again.
+   */
+  private async scaleOf(run: number | null, b: Budget): Promise<number> {
+    if (run === null) return (b.scale = 1);
+    try {
+      return (b.scale = (await loadRunHasSubagents(this.db, run)) ? SUBAGENT_SCALE : 1);
+    } catch {
+      return 1;
+    }
   }
 
   private budgetOf(run: number | null): Budget {
@@ -445,7 +472,7 @@ export class WorkspaceSession {
   private async slot<T>(row: number, f: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     const run = this.runs.get(row) ?? null;
     let g = this.runGates.get(run);
-    if (!g) this.runGates.set(run, g = new Gate(SESSION_LIMITS.execs, "the session's exec slots"));
+    if (!g) this.runGates.set(run, g = new Gate(SESSION_LIMITS.execs * (this.budgetOf(run).scale ?? 1), "the session's exec slots"));
     return await g.run(async () => await this.gate.run(f, signal), signal);
   }
 

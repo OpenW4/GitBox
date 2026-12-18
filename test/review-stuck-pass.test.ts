@@ -2,7 +2,7 @@
 // a sibling pass whose turn never returns is cut, named by what it was waiting on (PassContext.stalled), and its call withdrawn
 // (PassContext.withdraw), and the review goes on with the passes that finished; with none reporting it fails naming each pass.
 // A pass cut at the bound does not count toward the rule that most passes failing fails the review. A review_variant value that
-// names no variant falls back to the auto plan rather than failing the review.
+// names no variant falls back to the auto review rather than failing the review.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { insertTask } from "../src/data/task/index.ts";
@@ -114,7 +114,7 @@ test("passes cut at the bound do not count toward the rule that most failed pass
   await close();
 });
 
-test("an unreadable review_variant is logged and the full review runs the auto plan instead of failing", async (t) => {
+test("an unreadable review_variant is logged and the full review runs the auto review instead of failing", async (t) => {
   for (const bad of ["arm-x", "{bad"]) {
     const { db, task, close } = await setup(1);
     await writeSetting(db, "review_variant", bad);
@@ -123,7 +123,7 @@ test("an unreadable review_variant is logged and the full review runs the auto p
     const plan = await reviewPasses(db, c, base, BOUNDS);
     logged.mock.restore();
     assert.ok(plan && "prompt" in plan, `${bad}: the review gets a plan, not an end`);
-    assert.equal((seen.saved as { run: { name: string } }).run.name, "auto", `${bad}: the record names the plan that ran`);
+    assert.equal((seen.saved as { session: { name: string } }).session.name, "auto", `${bad}: the record names the review that ran`);
     const lines = logged.mock.calls.map((x) => String(x.arguments[0]));
     assert.ok(lines.some((l) => l.includes("review_variant") && l.includes("auto")), `${bad}: the fallback is logged: ${lines.join(" | ")}`);
     await close();

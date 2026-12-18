@@ -15,6 +15,13 @@ export async function activeBatchRepos(db: Db): Promise<string[]> {
   return (await q.all(q.k.selectFrom("merge_batches").select("repo").distinct().where("state", "in", ACTIVE_BATCH))).map((r) => r.repo);
 }
 
+/** The cars still being worked on (ACTIVE_BATCH), per repo, for the control panel's queue depth. 1 statement. */
+export async function activeBatchCounts(db: Db): Promise<Map<string, number>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("merge_batches").select((eb) => ["repo", eb.fn.countAll<number>().as("n")]).where("state", "in", ACTIVE_BATCH).groupBy("repo"), { label: "merge.activeBatchCounts" });
+  return new Map(rows.map((r) => [r.repo, Number(r.n)]));
+}
+
 /** Batches by id, with members. 1 statement. */
 export async function loadBatches(db: Db, ids: number[]): Promise<Map<number, BatchView>> {
   if (ids.length === 0) return new Map();

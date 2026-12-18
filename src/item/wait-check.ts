@@ -3,7 +3,7 @@
 // Conservative: a kind or a case not covered here, and any input missing, means the full step.
 import type { Db } from "../db/index.ts";
 import { itemId, type ItemKey, type ItemRow, type PodFacts, type RecheckKey, type Tries, type TriesKey, type Wait } from "./contract.ts";
-import { HARNESS_KINDS, type HealthLayer, type Task, type TaskKind } from "../task/contract.ts";
+import { harnessTask, type HealthLayer, type Task, type TaskKind } from "../task/contract.ts";
 import { loadItems } from "../data/mirror/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { liveTasksMany, triesAtMany } from "../data/task/index.ts";
@@ -202,7 +202,7 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
       if (state.kind !== "runner" || (row.kind === "pr" && state.redBranch)) return false;
       const id = w.detail.taskId;
       const task = id === undefined ? undefined : state.live.find((t) => t.id === id);
-      if (!task || task.state !== "queued" || task.kind !== w.detail.task || HARNESS_KINDS.includes(task.kind)) return false;
+      if (!task || task.state !== "queued" || task.kind !== w.detail.task || harnessTask(task)) return false;
       if (!nothingEarlierHolds(row, task, state, now)) return false;
       const p = state.pods;
       if (p.misconfigured || !(task.pushes ? p.workspace : p.readOnly ?? p.workspace)) return false;

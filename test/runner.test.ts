@@ -326,7 +326,15 @@ describe("runner", () => {
     // client fails to start.
     const commandsDue = () => { (r as unknown as { commandAt: number }).commandAt = 0; };
     const planAgain = () => db.run(db.k.deleteFrom("lane_state").where("kind", "=", "mark").where("step", "=", "planned_at"));
-    const pass = async () => { await r.tick(); await new Promise((ok) => setTimeout(ok, 20)); };
+    // A pass also waits for the command loop and the planner it started, which run off the tick: on a slower database they take
+    // longer than a fixed pause, and a drain still running would record its failure after the check that expects it gone.
+    const offTick = r as unknown as { commanding: Promise<void> | null; planning: Promise<void> | null };
+    const pass = async () => {
+      await r.tick();
+      await offTick.commanding;
+      await offTick.planning;
+      await new Promise((ok) => setTimeout(ok, 20));
+    };
     await pass();
     await queueCommands(db, [{ comment_id: 9_001, repo: "app", number: 1, pr: 1, login: "maint", github_id: 5, created_at: new Date().toISOString(), requested_at: new Date().toISOString(), parsed: "{}" }]);
     const broken = t.mock.method(r as unknown as { newClient: () => Promise<unknown> }, "newClient", async () => { throw new Error("no command reads"); });

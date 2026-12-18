@@ -14,7 +14,7 @@ import { queueStatusEffects } from "../prstatus/write.ts";
 import { queueMergeCheckEffects } from "../merge/check.ts";
 import { KINDS } from "../task/kinds/index.ts";
 import { handLate } from "../task/kinds/implement.ts";
-import { HARNESS_KINDS, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
+import { harnessTask, type InfraLayer, type KindModule, type RunEnd, type Task, type TaskKind, type TaskRun } from "../task/contract.ts";
 import { itemId, refs, SWEPT_STATES, type Facts, type ItemKey, type ItemRow, type ItemEvent, type RecheckEvent, type RecheckKey } from "../item/contract.ts";
 import { drainInbox, emit } from "../item/events.ts";
 import { inboxDue, releaseFailedInbox, unrepliedMessages } from "../data/item/index.ts";
@@ -521,8 +521,8 @@ export async function taskStep(db: Db, now: string, deps?: Partial<CoreDeps>, o:
     const task = await taskOf(run.taskId);
     if (!task) continue;
     const resumed = o.taskId !== undefined && (o.job?.resumes ?? 0) > 0;
-    const harness = run.runner === null && HARNESS_KINDS.includes(task.kind);
-    const goesOn = run.runner !== null && !HARNESS_KINDS.includes(task.kind) && task.state === "running" && (resumed
+    const harness = run.runner === null && harnessTask(task);
+    const goesOn = run.runner !== null && !harnessTask(task) && task.state === "running" && (resumed
       || (await openCallLeft(db, run, deps) && await takeOverRun(db, run.id, RUN_TAKEOVERS_MAX)));
     if ((harness || goesOn) && task.state === "running") work.push({ task, run });
     else {

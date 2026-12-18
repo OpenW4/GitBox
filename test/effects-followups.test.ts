@@ -13,7 +13,7 @@ import { sameDefect, type DupeReading } from "../src/effects/followup-dupes.ts";
 import { issueBody, locationOf } from "../src/effects/followup-template.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import { effectsOf } from "../src/data/item/index.ts";
-import type { EffectRow } from "../src/effects/contract.ts";
+import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import type { Exec } from "../src/github/git.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
@@ -34,6 +34,50 @@ async function approvedRow(db: Db): Promise<ItemRow> {
   assert.ok(await writeItemRow(db, row, r.version));
   return (await loadItemRow(db, ITEM))!;
 }
+
+test("a listed part the filing refuses is noted on the item and logged, not dropped silently", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "AutoCraft retries forever", source: "review", blocking: true, state: "listed" }]);
+  const unfiled: string[] = [];
+  const logged: string[] = [];
+  const log = console.log;
+  console.log = (...args: unknown[]) => { logged.push(args.map(String).join(" ")); };
+  try {
+    assert.deepEqual(await followUpEffects(db, ITEM, AT, [], [], unfiled), []);
+  } finally {
+    console.log = log;
+  }
+  assert.equal(unfiled.length, 1);
+  assert.match(unfiled[0]!, /AutoCraft retries forever/);
+  assert.ok(logged.some((line) => /listed part 1 of .* is not filed/.test(line)), "the refusal is logged");
+  await tdb.close();
+});
+
+test("a listed part's class names its filed issue as a post-merge finding's is, and starts no automatic fix", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "Token is written to the log", source: "review", blocking: true, class: "security", state: "listed" }]);
+  const effects = await followUpEffects(db, ITEM, AT);
+  assert.equal(effects.length, 1);
+  const e = effects[0] as Extract<Effect, { kind: "open-issue" }>;
+  assert.equal(e.class, "security");
+  assert.ok(e.title.includes("Token is written to the log") && e.title !== "Token is written to the log", "the title names the class");
+  assert.ok(!e.regression, "a pre-merge part is no regression: no automatic fix starts");
+  await tdb.close();
+});
+
+test("a listed regression part is filed as a regression, so its automatic fix starts as a post-merge one's does", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await mergedWith(db, [{ n: 1, title: "Drops the last row", source: "review", blocking: true, class: "regression", state: "listed" }]);
+  const effects = await followUpEffects(db, ITEM, AT);
+  assert.equal(effects.length, 1);
+  const e = effects[0] as Extract<Effect, { kind: "open-issue" }>;
+  assert.equal(e.class, "regression");
+  assert.equal(e.regression, true, "a pre-merge regression is a regression: the automatic fix and the daily-cap exemption apply");
+  await tdb.close();
+});
 
 test("a listed part is filed once and a post-merge review is due only after AutoCraft pushed", async () => {
   const tdb = await testDatabase();
@@ -248,6 +292,24 @@ test("code that belongs upstream is a non-blocking finding filed in the upstream
   await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "private" }]);
   const [hidden] = await followUpEffects(db, app, AT);
   assert.ok(hidden?.kind === "open-issue" && !hidden.body.includes("in corelib"), "a public repo's follow-up never names a private upstream");
+  await tdb.close();
+});
+
+test("a regression part filed in an upstream repo starts no automatic fix: that fix targets an issue of the PR's own repo", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  const app = { repo: "widget", number: 9 };
+  await putRepos(db, [{ name: "widget", visibility: "public" }, { name: "corelib", visibility: "public" }]);
+  for (const name of ["widget", "corelib"]) await addTrackedRepo(db, { name, by: "mira" });
+  await writeSetting(db, "pipeline_enabled", "1");
+  await setRepoSwitches(db, [{ repo: "corelib", on: true }], "op");
+  const r = await ensureItemRow(db, app, "pr", AT);
+  const parts = [{ n: 1, title: "The colour parser drops the alpha channel", detail: "Broken.", source: "review" as const, blocking: true, class: "regression" as const, placement: { upstream: "corelib", issueIn: "upstream" as const }, state: "listed" as const }];
+  assert.ok(await writeItemRow(db, { ...r, state: "merged", goal: "merge", approved: MIRA, started: MIRA, parts }, r.version));
+  const [up] = await followUpEffects(db, app, AT);
+  assert.ok(up?.kind === "open-issue" && up.repo === "corelib", "filed upstream");
+  assert.equal(up.class, "regression");
+  assert.ok(!up.regression, "an upstream issue number is no issue of the PR's repo");
   await tdb.close();
 });
 

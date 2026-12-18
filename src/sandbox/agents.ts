@@ -9,6 +9,11 @@ export const EXPLORER = "workspace-search";
 export const MCP_PATH = "/mcp.json";
 /** The tool the main call uses to start a subagent (the CLI's name for it). */
 export const AGENT_TOOL = "Agent";
+/**
+ * The `--settings` value of a call with subagents: background tasks off. Without it `claude -p` may start a subagent in the
+ * background and end the call before its reply, losing the reply and leaving the subagent's cost out of the result.
+ */
+export const FOREGROUND_SETTINGS = JSON.stringify({ env: { CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: "1" } });
 export const EXPLORER_MODEL = "haiku";
 export const EXPLORER_TOOLS = ["Read", "Grep", "Glob"];
 

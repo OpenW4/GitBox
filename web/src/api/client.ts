@@ -225,6 +225,10 @@ export interface Api {
     setChannelReview(channelId: string, review: boolean): Promise<DiscordSetup>;
     /** Allows or stops `/autocraft runner` (connecting restricted Task Runners) in a channel. */
     setChannelRunner(channelId: string, runner: boolean): Promise<DiscordSetup>;
+    /** Pins (or takes down) the operators' control panel in a channel. */
+    setChannelCommand(channelId: string, command: boolean): Promise<DiscordSetup>;
+    /** Keeps (or stops) the health-check status board in a channel, which gets failure and recovery posts. */
+    setChannelAlerts(channelId: string, alerts: boolean): Promise<DiscordSetup>;
     /** Sets the roles of a server that allow connecting a restricted Task Runner (none: nobody can). */
     setRunnerRoles(guildId: string, roleIds: string[]): Promise<DiscordSetup>;
     setChannelRepo(channelId: string, repo: string | null): Promise<DiscordSetup>;

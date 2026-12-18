@@ -26,6 +26,7 @@ import { liveBoundCalls, loadLastCallOf } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { awaitCall, resumeRefusal, type Outcome as CallOutcome } from "../remote/calls.ts";
 import { queueNotedWorkspaceCall, queueWorkspaceCall, type WorkspaceCallRequest } from "../build/workspace-call.ts";
+import { REVIEW_TOOLS, type WorkspaceToolName } from "../build/workspace-tool-specs.ts";
 import { callLevel } from "../remote/level.ts";
 import { dependencyFetchDownFor, STOPPED_STREAK, workspaceStoppedFor } from "../build/workspace-relay.ts";
 import { NO_MIRROR_NOTE } from "../build/workspace-fetch.ts";
@@ -135,9 +136,9 @@ export type TurnRequest = {
 };
 /**
  * A turn's prompt in place of its task's: a registered task prompt, one of its models, an effort (the prompt's when absent), and
- * the harness turns the call may take (TURN_CALL.maxTurns when absent).
+ * the harness turns the call may take (TURN_CALL.maxTurns when absent), and the subagents it may start (WorkspaceCallRequest.agents).
  */
-export type TurnAs = { promptId: TaskPromptId; model: string; effort?: SessionPrompt["effort"]; maxTurns?: number };
+export type TurnAs = { promptId: TaskPromptId; model: string; effort?: SessionPrompt["effort"]; maxTurns?: number; agents?: WorkspaceCallRequest["agents"] };
 /** Where a run's last call is: `open` (queued, leased, or answered and unread), `read` (its reply was read), or `ended` (failed or gone). */
 export type EarlierCall = "open" | "read" | "ended";
 /**
@@ -554,7 +555,7 @@ const isDocFile = (f: InputFile): boolean => f.path.startsWith(`${REPO_DOCS_DIR}
 
 /** Asked of a session whose reply was not the report. */
 export const REPORT_MESSAGE = "Your last reply was not the JSON report. Do not use tools. Reply with only the JSON report object, as the instructions describe.";
-/** REPORT_MESSAGE as a new session reads it, after the task's prompt and SESSION_GONE_NOTE: it writes the report itself. */
+/** REPORT_MESSAGE as a new session reads it, after the task's prompt and sessionGoneNote: it writes the report itself. */
 export const REPORT_FRESH_MESSAGE = "The earlier session's last reply was not the JSON report. Check the tree, finish the task as the instructions describe, and write the JSON report yourself.";
 /** Asked of a session whose reply a restart lost after it was read and before the try used it. */
 export const LOST_REPLY_MESSAGE = "AutoCraft restarted and lost your last reply before it read the report. Do not use tools. Reply with only the JSON report object again, as the instructions describe.";
@@ -1060,7 +1061,7 @@ export async function runTask(db: Db, task: Task, run: TaskRun, kind: KindModule
         plan = await kind.passes(db, pc);
       }
       return await loop(plan, pc, { task, run, kind, session, ws, seed: cont.seed, fromStop: true, quiet, deps, w, gateOf, record, now, stopIfEnded, input, docs, ...(given && { given }) }, own,
-        (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note)}`);
+        (p) => `${p}\n\n${continuedNote(cont.stop.limit, cont.stop.note, reviewOnly(task))}`);
     }
     session = cut?.session ?? await sessionFor(db, task.item, form, now(), { fresh: run.try > 1, workspace: w });
     await bindTaskSession(db, task.id, session.id);
@@ -1261,19 +1262,29 @@ const CUT_WHY: Record<TurnStopLimit, string> = {
   login: "its Task Runner's harness login had to be renewed",
 };
 
+/** How a session that goes on from an earlier one picks up: a review, which only reads, reads again; any other task checks the tree. */
+const goOnFrom = (review: boolean): string => (review
+  ? "Go on from where it was: read again what you need of the change and the code around it; your tools only read."
+  : "Go on from where it was: check the tree with `git status` and `git diff --stat` before you continue, and run long builds and tests only as far as you need them.");
+
 /**
  * The note a session that goes on from an earlier one in the same tree gets with the task's prompt: why the earlier one ended
- * (a progress stop, or a cut within the run) and what it did (stopNote).
+ * (a progress stop, or a cut within the run) and what it did (stopNote). `review`: the task is a review, whose tools only read
+ * (reviewOnly).
  */
-export function continuedNote(limit: TurnStopLimit, note: string): string {
-  return `Note from AutoCraft: an earlier session on this task was stopped because ${CUT_WHY[limit]}. /work/src keeps its changes, and the commands it started were stopped. Go on from where it was: check the tree with \`git status\` and \`git diff --stat\` before you continue, and run long builds and tests only as far as you need them.\n${note}`;
+export function continuedNote(limit: TurnStopLimit, note: string, review = false): string {
+  return `Note from AutoCraft: an earlier session on this task was stopped because ${CUT_WHY[limit]}. ${review ? "/work/src is the same tree." : "/work/src keeps its changes, and the commands it started were stopped."} ${goOnFrom(review)}\n${note}`;
 }
 
 /**
  * The note a follow-up turn's fresh prompt (TurnRequest.fresh) gives after the task's prompt: the session that took the earlier
  * turns is gone (its resume was refused or withdrawn), so this one starts in the same tree, and the follow-up comes after it.
+ * `review`: the task is a review, whose tools only read (reviewOnly).
  */
-export const SESSION_GONE_NOTE = "Note from AutoCraft: the session that took the earlier turns of this task is gone, and this is a new one. /work/src keeps its changes. Go on from where it was: check the tree with `git status` and `git diff --stat` before you continue, and run long builds and tests only as far as you need them. What AutoCraft asked of the earlier session follows.";
+export const sessionGoneNote = (review: boolean): string => `Note from AutoCraft: the session that took the earlier turns of this task is gone, and this is a new one. ${review ? "/work/src is the same tree." : "/work/src keeps its changes."} ${goOnFrom(review)} What AutoCraft asked of the earlier session follows.`;
+
+/** Whether `task`'s turns only read (turnTools gives them REVIEW_TOOLS): a review's, whose notes never ask for git, builds or tests. */
+export const reviewOnly = (task: Pick<Task, "kind" | "scope" | "pushes">): boolean => turnTools(taskPromptId(task) ?? "", !task.pushes) === REVIEW_TOOLS;
 
 /**
  * The run after a progress stop goes on where the stopped run was (design 3.5): the task's stop is pending (taskStops: its
@@ -1469,7 +1480,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
   let journaled = c.first && "gate" in c.first ? c.first.gate : null;
   let resume = ask ?? (readOnly || c.fromStop ? null : session.lastCallId);
   let prompt = ask !== null ? LOST_REPLY_MESSAGE : c.prompt, n = 0, refusals = 0, reportAsks = 0, emptyAsks = 0, unusableAsks = 0, lintAsks = 0;
-  // Every follow-up asked of the session so far, each as a new session reads it after the task's prompt and SESSION_GONE_NOTE: the
+  // Every follow-up asked of the session so far, each as a new session reads it after the task's prompt and sessionGoneNote: the
   // turn's fresh prompt, sent when its session's resume is refused or withdrawn (turnCall). Empty for a session's first turn (its
   // prompt is the task's prompt already), after a cut (which starts a new session itself) and for a lost reply (asked again,
   // never in a fresh session). A later ask adds to the earlier ones: the new session hears of every refusal and lint problem.
@@ -1581,7 +1592,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
       ...(adopt !== undefined && { adopt }), ...(c.input.reference && { reference: true }),
       ...(c.input.consumers?.length && { consumers: true }),
       ...(((prompt === LOST_REPLY_MESSAGE && resume !== null) || adoptAskAgain) && { askAgain: true as const }),
-      ...(resume !== null && again.length > 0 && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${SESSION_GONE_NOTE}\n\n${again.join("\n\n")}` }),
+      ...(resume !== null && again.length > 0 && prompt !== LOST_REPLY_MESSAGE && { fresh: `${c.taskPrompt}\n\n${sessionGoneNote(reviewOnly(task))}\n\n${again.join("\n\n")}` }),
     });
     adopt = undefined;
     adoptAskAgain = false;
@@ -1601,7 +1612,7 @@ async function turns(db: Db, c: TurnsCtx): Promise<RunEnd> {
         if (await loginCutsOf(db, task.id) >= LOGIN_CUTS_MAX) throw new InfraError("runner", `the Task Runner's harness login was renewed under ${LOGIN_CUTS_MAX} turns of this task: ${r.stopped.error}`);
         await noteRun(db, run.id, { addLoginCuts: 1 });
       }
-      prompt = `${c.taskPrompt}\n\n${continuedNote(limit, await stopNote(db, c, r.stopped.lastText))}`;
+      prompt = `${c.taskPrompt}\n\n${continuedNote(limit, await stopNote(db, c, r.stopped.lastText), reviewOnly(task))}`;
       again = [];
       resume = null;
       continue;
@@ -1717,8 +1728,17 @@ async function harnessRun(db: Db, c: HarnessCtx): Promise<RunEnd> {
 export type SessionPrompt = { id: string; version: string; model: string; effort: "low" | "medium" | "high" | "xhigh" | "max"; system: string };
 /** The harness turns one turn may take. Its time limits are the session limit settings (SESSION_LIMIT_DEFAULTS). */
 export const TURN_CALL = { maxTurns: 200 };
-/** The workspace tools a read-only session may call: everything but edit and write (the shell builds and tests). */
+/** The workspace tools a read-only session that is no review (an investigation) may call: everything but edit and write (the shell builds and tests). */
 export const READ_ONLY_TOOLS = ["shell", "shell_status", "shell_kill", "read", "glob", "grep", "app_start", "app_stop", "screenshot", "fetch_dependencies"] as const;
+
+/**
+ * The workspace tools a turn of prompt `promptId` may call: a review's (every task.review.* prompt) only REVIEW_TOOLS, so it reads
+ * and never builds, tests or runs code; another read-only task's READ_ONLY_TOOLS; undefined, all of them.
+ */
+export function turnTools(promptId: string, readOnly: boolean): readonly WorkspaceToolName[] | undefined {
+  if (promptId.startsWith("task.review.")) return REVIEW_TOOLS;
+  return readOnly ? READ_ONLY_TOOLS : undefined;
+}
 
 /** Reads a reply as the report: one JSON object with a known outcome and a summary. */
 export function parseReport(text: string): { report: SessionReport } | { error: string } {
@@ -1770,6 +1790,7 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
   const { login, own, interactive } = turnLane(o);
   const cfg = await readConfig(db, [SETTINGS.sessionIdleMinutes.name, SETTINGS.sessionCapMinutes.name]);
   const limits = { capSeconds: cfg.sessionCapMinutes * 60, idleSeconds: cfg.sessionIdleMinutes * 60 };
+  const tools = turnTools(p.id, o.readOnly);
   return {
     workspaceId: Number(o.workspace.id), promptId: interactive ? ASK_PROMPT : p.id, ...(interactive && { lane: "interactive" as const }), promptVersion: p.version, model: p.model, tier: tierOfModel(p.model), effort: p.effort, stdin: o.prompt, system: p.system,
     timeoutSeconds: SESSION_LIMIT_DEFAULTS.fixedMinutes * 60, limits, maxTurns: o.as?.maxTurns ?? TURN_CALL.maxTurns, items: [{ repo: o.task.item.repo, number: o.task.item.number }],
@@ -1777,7 +1798,7 @@ export async function turnCallRequest(db: Db, p: SessionPrompt, o: TurnRequest, 
     // Task Runner may lease them, and without the consumer tools, which read other repos than the review's public one.
     servers: [ITEM_SERVER, ...(o.reference && !o.task.restricted ? [REFERENCE_SERVER] : []), ...(o.consumers && !o.task.restricted ? [CONSUMERS_SERVER] : [])], keepSession: true, itemSession: true, forLogin: login, boundSlot: !own && !interactive, maxAttempts: 2,
     ...(o.task.restricted && { restricted: true }),
-    ...(parent !== null && { parentId: Number(parent) }), ...(o.readOnly && { tools: READ_ONLY_TOOLS }),
+    ...(parent !== null && { parentId: Number(parent) }), ...(tools && { tools }), ...(o.as?.agents && { agents: o.as.agents }),
     ...(o.reference && !o.task.restricted && { referenceRepo: o.task.item.repo }), ...(o.sibling && { sibling: true }),
   };
 }

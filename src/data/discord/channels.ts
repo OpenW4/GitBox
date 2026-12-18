@@ -2,6 +2,7 @@
 import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import * as kx from "../../db/kx.ts";
+import { clearCheckStates } from "./channel-alerts.ts";
 import type { CategoryRow, ChannelBrief, ChannelReport, ChannelRow, StatusRow } from "./types.ts";
 
 const lastBy = <T>(rows: readonly T[], key: (r: T) => string): T[] => [...new Map(rows.map((r) => [key(r), r] as const)).values()];
@@ -88,23 +89,23 @@ export async function listChannelRows(db: Db): Promise<ChannelRow[]> {
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.discord_channels as c")
     .leftJoin("main.discord_categories as k", (j) => j.onRef("k.category_id", "=", "c.category_id").onRef("k.guild_id", "=", "c.guild_id"))
-    .select(["c.channel_id as channelId", "c.guild_id as guildId", "c.guild_name as guildName", "c.name", "c.watched", "c.review", "c.runner", "c.default_repo as defaultRepo", "k.name as category"])
+    .select(["c.channel_id as channelId", "c.guild_id as guildId", "c.guild_name as guildName", "c.name", "c.watched", "c.review", "c.runner", "c.command", "c.alerts", "c.default_repo as defaultRepo", "k.name as category"])
     .where("c.parent_id", "is", null)
-    // Channels the bot cannot view stay listed only while watched, review or runner channels, so they can be switched off.
-    .where((eb) => eb.or([eb("c.viewable", "=", 1), eb("c.watched", "=", 1), eb("c.review", "=", 1), eb("c.runner", "=", 1)]))
+    // Channels the bot cannot view stay listed only while watched, review, runner, command or alert channels, so they can be switched off.
+    .where((eb) => eb.or([eb("c.viewable", "=", 1), eb("c.watched", "=", 1), eb("c.review", "=", 1), eb("c.runner", "=", 1), eb("c.command", "=", 1), eb("c.alerts", "=", 1)]))
     .orderBy("c.guild_name", (o) => o.asc().nullsFirst()).orderBy("c.guild_id")
     .orderBy((eb) => eb("k.category_id", "is not", null)).orderBy((eb) => eb("k.position", "is", null))
     .orderBy("k.position", (o) => o.asc().nullsFirst()).orderBy("k.category_id", (o) => o.asc().nullsFirst())
     .orderBy((eb) => eb("c.position", "is", null)).orderBy("c.position", (o) => o.asc().nullsFirst()).orderBy("c.channel_id"), { label: "discord.listChannelRows" });
-  return rows.map((r) => ({ ...r, watched: Number(r.watched) === 1, review: Number(r.review) === 1, runner: Number(r.runner) === 1 }));
+  return rows.map((r) => ({ ...r, watched: Number(r.watched) === 1, review: Number(r.review) === 1, runner: Number(r.runner) === 1, command: Number(r.command) === 1, alerts: Number(r.alerts) === 1 }));
 }
 
 /** Channel list for the CLI. */
 export async function listChannelBriefs(db: Db): Promise<ChannelBrief[]> {
   const q = queryDb(db);
-  const rows = await q.all(q.k.selectFrom("main.discord_channels").select(["channel_id", "guild_name", "name", "watched", "review", "runner"])
+  const rows = await q.all(q.k.selectFrom("main.discord_channels").select(["channel_id", "guild_name", "name", "watched", "review", "runner", "command", "alerts"])
     .orderBy("guild_name", (o) => o.asc().nullsFirst()).orderBy("name", (o) => o.asc().nullsFirst()), { label: "discord.listChannelBriefs" });
-  return rows.map((r) => ({ channelId: r.channel_id, guildName: r.guild_name, name: r.name, watched: Number(r.watched) === 1, review: Number(r.review) === 1, runner: Number(r.runner) === 1 }));
+  return rows.map((r) => ({ channelId: r.channel_id, guildName: r.guild_name, name: r.name, watched: Number(r.watched) === 1, review: Number(r.review) === 1, runner: Number(r.runner) === 1, command: Number(r.command) === 1, alerts: Number(r.alerts) === 1 }));
 }
 
 /** Each channel's default repo: its own, else its parent's. A channel the bot has not reported is absent. */
@@ -151,7 +152,7 @@ export async function saveChannels(db: Db, rows: ChannelReport[]): Promise<void>
   const q = queryDb(db);
   const values = (r: ChannelReport) => ({
     channel_id: r.channelId, guild_id: r.guildId, guild_name: r.guildName, name: r.name, parent_id: r.parentId ?? null, position: r.position ?? null,
-    category_id: r.categoryId ?? null, viewable: r.viewable === false ? 0 : 1,
+    category_id: r.categoryId ?? null, viewable: r.viewable === false ? 0 : 1, forum: r.forum ? 1 : 0,
   });
   const unique = lastBy(rows, (r) => r.channelId);
   await db.write(async () => {
@@ -161,7 +162,7 @@ export async function saveChannels(db: Db, rows: ChannelReport[]): Promise<void>
           guild_id: eb.ref("excluded.guild_id"),
           guild_name: eb.fn.coalesce("excluded.guild_name", "main.discord_channels.guild_name"),
           name: eb.fn.coalesce("excluded.name", "main.discord_channels.name"),
-          parent_id: eb.ref("excluded.parent_id"), position: eb.ref("excluded.position"), category_id: eb.ref("excluded.category_id"),
+          parent_id: eb.ref("excluded.parent_id"), position: eb.ref("excluded.position"), category_id: eb.ref("excluded.category_id"), forum: eb.ref("excluded.forum"),
           ...(withViewable ? { viewable: eb.ref("excluded.viewable") } : {}),
         }))));
       }
@@ -203,10 +204,62 @@ export async function markRunner(db: Db, channelId: string, runner: boolean): Pr
   return Number((await q.run(q.k.updateTable("main.discord_channels").set({ runner: runner ? 1 : 0 }).where("channel_id", "=", channelId))).changes);
 }
 
+/** Makes a channel the operators' control panel's channel, or not (`command`); 0 rows changed means an unknown channel. The pinned panel goes when it is turned off (src/discord/command-panel.ts). */
+export async function markCommand(db: Db, channelId: string, command: boolean): Promise<number> {
+  const q = queryDb(db);
+  return Number((await q.run(q.k.updateTable("main.discord_channels").set({ command: command ? 1 : 0 }).where("channel_id", "=", channelId))).changes);
+}
+
+/** The channels with a control panel to keep: those flagged `command`, and those still holding a panel message from before. */
+export async function loadCommandPanels(db: Db): Promise<{ channelId: string; name: string | null; command: boolean; commandMessage: string | null }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.discord_channels").select(["channel_id", "name", "command", "command_message"])
+    .where((eb) => eb.or([eb("command", "=", 1), eb("command_message", "is not", null)])).orderBy("channel_id"), { label: "discord.loadCommandPanels" });
+  return rows.map((r) => ({ channelId: r.channel_id, name: r.name, command: Number(r.command) === 1, commandMessage: r.command_message }));
+}
+
+/** Stores (or clears, with null) the control panel's message id in a channel. */
+export async function setCommandMessage(db: Db, channelId: string, messageId: string | null): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("main.discord_channels").set({ command_message: messageId }).where("channel_id", "=", channelId));
+}
+
+/**
+ * Turns the health-check status board of a channel on or off (src/discord/channel-alerts.ts). "unknown": the bot has not reported the channel.
+ * "forum": turning it on is refused for a forum parent, which Discord accepts no plain message in; turning it off always works.
+ */
+export async function markAlerts(db: Db, channelId: string, alerts: boolean): Promise<"set" | "unknown" | "forum"> {
+  const q = queryDb(db);
+  if (alerts) {
+    const row = await q.get(q.k.selectFrom("main.discord_channels").select("forum").where("channel_id", "=", channelId), { label: "discord.markAlerts" });
+    if (row && Number(row.forum) === 1) return "forum";
+  }
+  // Switching off counts in `alerts_epoch` and drops the channel's saved check states, so a pass that sees the board off and on again within
+  // one interval still knows it was switched off: a new start, with nothing refused, remembered or posted before.
+  const changed = Number((await q.run(q.k.updateTable("main.discord_channels")
+    .set((eb) => alerts ? { alerts: 1 } : { alerts: 0, alerts_epoch: eb("alerts_epoch", "+", 1) }).where("channel_id", "=", channelId))).changes);
+  if (changed && !alerts) await clearCheckStates(db, channelId);
+  return changed ? "set" : "unknown";
+}
+
 /** Sets or clears a channel's default repo. */
 export async function setDefaultRepo(db: Db, channelId: string, repo: string | null): Promise<number> {
   const q = queryDb(db);
   return Number((await q.run(q.k.updateTable("main.discord_channels").set({ default_repo: repo }).where("channel_id", "=", channelId))).changes);
+}
+
+/** The status board's message id per channel (src/discord/channel-alerts.ts), for the channels that have one or are flagged; `alerts` tells which are flagged. */
+export async function loadAlertBoards(db: Db): Promise<{ channelId: string; alerts: boolean; message: string | null; viewable: boolean; epoch: number }[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.discord_channels").select(["channel_id", "alerts", "alerts_message", "viewable", "alerts_epoch"])
+    .where((eb) => eb.or([eb("alerts", "=", 1), eb("alerts_message", "is not", null)])), { label: "discord.loadAlertBoards" });
+  return rows.map((r) => ({ channelId: r.channel_id, alerts: Number(r.alerts) === 1, message: r.alerts_message, viewable: Number(r.viewable) === 1, epoch: Number(r.alerts_epoch) }));
+}
+
+/** Stores or clears the status board's message id. */
+export async function setAlertsMessage(db: Db, channelId: string, messageId: string | null): Promise<void> {
+  const q = queryDb(db);
+  await q.run(q.k.updateTable("main.discord_channels").set({ alerts_message: messageId }).where("channel_id", "=", channelId));
 }
 
 /** Stores the panel message id. */

@@ -430,7 +430,10 @@ describe("next() on a pull request", () => {
     const kept = ask(whole);
     assert.deepEqual(kept.recommendation, whole);
     assert.equal(kept.text, "Fix part 1 and 2, then merge.");
-    assert.deepEqual(ask(whole, [...parts, part(6, true, { taskId: 30 })]).recommendation, whole);
+    // A blocking part an older review listed is added too: a yes covers every open blocker, not only the recommendation's review's.
+    const older = ask(whole, [...parts, part(6, true, { taskId: 30 })]);
+    assert.deepEqual(fixed(older), [3, 4, 6], "every open blocker is fixed by the yes, whichever review listed it");
+    assert.match(older.text, /6/);
     // A drop beside the merge, by number or by title words, and a written-out fix: the blocking findings are fixed before the merge.
     const only = [part(2, false), part(3, true), part(4, true)];
     const mergeLast = (a: ReturnType<typeof ask>) => a.recommendation.at(-1)?.word === "merge";
@@ -1236,16 +1239,9 @@ describe("next() on a pull request", () => {
       DELETE FROM pr_files WHERE repo = 'app' AND number = 5;
       UPDATE items SET changed_files = NULL WHERE repo = 'app' AND number = 5`);
 
-    // The upstream merges: the link stays while the head pins it, and one autorepin starts.
+    // The upstream merges with its commit on the default branch: no autorepin of the PR, the landing-queue car repins it.
     await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
-    const merged = await decideAt(app5);
-    assert.ok(merged.type === "start-task" && merged.task.kind === "do" && merged.task.trigger.preset === "autorepin" && merged.task.requestedBy === null, "the merge starts an autorepin");
-    const repin = await insertTask(db, { ...merged.task, item: app5 }, NOW);
-    await moveTask(db, repin.id, ["queued"], { state: "done", outcome: "pushed", at: NOW });
-    // A repin that left the pin as it was is not tried again; one that moved it to the merge commit drops the link.
-    await db.script(`UPDATE items SET head_oid = '${H2}' WHERE repo = 'app' AND number = 5`);
-    await readAt(app5, UP);
-    assert.equal((await decideAt(app5, H2.slice(0, 7))).type, "merge", "no second repin at the new head");
+    assert.equal((await decideAt(app5)).type, "merge", "a merged upstream starts no autorepin for a pin on a commit");
     await db.script(`UPDATE items SET head_oid = '${"1".repeat(40)}' WHERE repo = 'app' AND number = 5`);
     await readAt(app5, MAIN);
     assert.deepEqual((await linksOf(app5))?.waitsOn, [], "a pin on the default branch head names no PR");
@@ -1343,15 +1339,14 @@ describe("next() on a pull request", () => {
     assert.ok(never.ask.text.includes("could not compare"), never.ask.text);
     assert.ok(never.ask.options?.some((o) => o.commands.some((c) => c.word === "ignore" && c.target === `lib@${GONE}`)), JSON.stringify(never.ask.options));
 
-    // A pin on an open upstream PR waits on that PR; once it merged and the autorepin left the pin as it was, it asks.
+    // A pin on an open upstream PR waits on that PR; once it merged with the commit still off the default branch, it asks.
     await readAt(app5, UP, false);
     const open = await decideAt(app5);
     assert.ok(open.type === "wait" && open.wait.kind === "item" && open.wait.ref === "lib#12", "the open upstream PR comes first");
     await db.script(`UPDATE items SET state = 'MERGED' WHERE repo = 'lib' AND number = 12`);
     const merged = await decideAt(app5);
-    assert.ok(merged.type === "start-task" && merged.task.trigger.preset === "autorepin", "the merge starts the autorepin");
-    const repin = await insertTask(db, { ...merged.task, item: app5 }, NOW);
-    await moveTask(db, repin.id, ["queued"], { state: "done", outcome: "pushed", at: NOW });
+    assert.ok(merged.type === "wait", `the commit is not on the default branch yet: the PR waits for it, with no autorepin (${merged.type})`);
+    await readAt(app5, UP, false, OFF_DEFAULT_MOVES);
     const asked = await decideAt(app5);
     assert.ok(asked.type === "ask" && asked.ask.cause.kind === "decision" && asked.ask.cause.rule === "pin-off-default", JSON.stringify(asked));
 
@@ -1665,7 +1660,7 @@ describe("next() on a pull request", () => {
     const via = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: "merged but not on next yet", on: "github", via: "next" } } }));
     assert.ok(via.type === "wait" && via.wait.kind === "github" && via.wait.detail.what === "upstream" && via.wait.detail.branch === "next");
     const runs = decide(pr({ live, ownRunners: { mira: ready }, repins: { [text]: { item: upstream, waits: null } } }));
-    assert.ok(runs.type === "wait" && runs.wait.kind === "runner", "once the pin is ready only a runner holds it");
+    assert.ok(runs.type === "start-task" && runs.hold === "harness", "once the pin is ready the harness runs it, with no Task Runner");
   });
 
   test("no session environment is an infra wait on the workspace layer, not a pod wait", () => {

@@ -239,15 +239,30 @@ export async function loadRunHelperVersion(db: Db, runId: number): Promise<strin
  * (`--allowedTools`); null when the run has no call or its arguments name no tool list. 1 statement.
  */
 export async function loadRunAllowedTools(db: Db, runId: number): Promise<string[] | null> {
+  return argsOf(await latestBundle(db, runId, "runners.loadRunAllowedTools"));
+}
+
+/** Whether the latest call of agent run `runId` starts subagents of its own (its `claude` hints carry `--agents` definitions). 1 statement. */
+export async function loadRunHasSubagents(db: Db, runId: number): Promise<boolean> {
+  const b = await latestBundle(db, runId, "runners.loadRunHasSubagents");
+  return typeof b?.hints?.claude?.agents === "string";
+}
+
+type StoredHints = { hints?: { claude?: { args?: unknown; agents?: unknown } } };
+/** The bundle of agent run `runId`'s latest call, parsed; null when it has none or it does not parse. */
+async function latestBundle(db: Db, runId: number, label: string): Promise<StoredHints | null> {
   const q = queryDb(db);
-  const r = await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("run_id", "=", runId).orderBy("id", "desc").limit(1), { label: "runners.loadRunAllowedTools" });
+  const r = await q.get(q.k.selectFrom("main.remote_calls").select("bundle").where("run_id", "=", runId).orderBy("id", "desc").limit(1), { label });
   if (!r) return null;
-  let args: unknown;
   try {
-    args = (JSON.parse(r.bundle) as { hints?: { claude?: { args?: unknown } } }).hints?.claude?.args;
+    return JSON.parse(r.bundle) as StoredHints;
   } catch {
     return null;
   }
+}
+
+function argsOf(b: StoredHints | null): string[] | null {
+  const args = b?.hints?.claude?.args;
   if (!Array.isArray(args)) return null;
   const i = args.indexOf("--allowedTools");
   return i >= 0 && typeof args[i + 1] === "string" ? (args[i + 1] as string).split(",") : null;

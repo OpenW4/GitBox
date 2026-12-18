@@ -2,20 +2,16 @@
 // ends in a reply, a gated push, or both; form `read-only` (`ask`, a question) answers in words and cannot push: its session
 // has no edit tools, and a push it reports ends the try as failed. A person's change runs first on a shared Task Runner whose
 // settings take Fix-up work, in one of its slots; their question on another user's Interactive slots; else either runs on their own
-// Task Runner, outside its calls-at-once limit (src/runner/core-route.ts). The autorepin preset is a push-form do task whose
-// instruction the harness makes exact first. The takeover preset is a push-form do task next() starts for a changes-requested
+// Task Runner, outside its calls-at-once limit (src/runner/core-route.ts). The autorepin preset is a push-form do task the
+// harness runs with no model (src/task/kinds/repin-run.ts). The takeover preset is a push-form do task next() starts for a changes-requested
 // review nobody acted on: its run reads, makes and proves the requested changes (src/task/takeover.ts).
-import type { Db } from "../../db/index.ts";
 import type { KindModule, RunEnd, SessionInput, SessionReport, Task, TaskResult } from "../contract.ts";
-import { t } from "../../i18n/index.ts";
 import { droppedOf, followUpsOf, protectedCannot, questionOf, unreadQuestionEnd } from "./report.ts";
 import { DROPPED_LINE, turnText } from "./prompt-text.ts";
-import { AUTOREPIN_INSTRUCTION, autorepinInstruction, repinDeps, repinPin, repinTarget, type RepinDeps } from "./autorepin.ts";
+import { runRepin } from "./repin-run.ts";
 import { runTask } from "../session.ts";
 import { takeoverRun } from "../takeover.ts";
 import { reviewersOf } from "../takeover-text.ts";
-
-export { AUTOREPIN_INSTRUCTION };
 
 /** Bounds on the item text placed in the prompt; the session reads the rest with its item tools. */
 const BODY_MAX = 20_000;
@@ -25,13 +21,6 @@ const COMMENTS_MAX = 30;
 const cut = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}\n[… cut; read the rest with the item tools]` : s);
 const isPr = (task: Task): boolean => task.headAtStart !== null;
 const readOnly = (task: Task): boolean => task.scope !== "push";
-
-/** The task's instruction text: the maintainer's words, or an autorepin's fixed instruction when the harness has not made it exact. */
-function instructionOf(task: Task, input: SessionInput): string {
-  const text = input.instruction.trim();
-  if (task.trigger.preset !== "autorepin" || text.startsWith("Autorepin:")) return text;
-  return `Autorepin ${text}: ${AUTOREPIN_INSTRUCTION} The harness found no commit to pin to; if you cannot tell which commit it is, change nothing and report failed, saying so.`;
-}
 
 /** The turn message of a do task (task.do): who it works for, the tree, the form, the instructions, then the item as information. */
 function prompt(input: SessionInput): string {
@@ -50,7 +39,7 @@ function prompt(input: SessionInput): string {
     "",
     reviewers ? `The changes ${reviewers} requested, as AutoCraft read them from the review:` : `Instructions from ${who}:`,
     "<instructions>",
-    instructionOf(task, input),
+    input.instruction.trim(),
     "</instructions>",
     // Only a person's change drops parts (src/item/reduce.ts personDrops).
     ...(!readOnly(task) && !task.trigger.preset && task.requestedBy && input.parts.length ? [DROPPED_LINE] : []),
@@ -113,29 +102,9 @@ export const doKind: KindModule = {
   // The push check judges a do push against the maintainer's instructions (design 3.3).
   scopeSentence: (task) => (readOnly(task) ? null : task.instruction),
   end,
-  beforeRun: (db, task) => prepareDo(db, task),
-  // A review takeover reads, makes and proves the requested changes around its session; any other do task is its session.
-  run: (db, task, run, deps) => (task.trigger.preset === "takeover" ? takeoverRun(db, task, run, doKind, deps) : runTask(db, task, run, doKind, deps.session)),
+  // A review takeover reads, makes and proves the requested changes around its session; an autorepin runs no session; any
+  // other do task is its session.
+  run: (db, task, run, deps) => (task.trigger.preset === "takeover" ? takeoverRun(db, task, run, doKind, deps)
+    : task.trigger.preset === "autorepin" ? runRepin(db, task, run, { gate: deps.gate })
+    : runTask(db, task, run, doKind, deps.session)),
 };
-
-/** What a do task needs before its run: the task to run (an autorepin's instruction made exact), or the run's end. */
-export type DoPrepared = { task: Task } | { end: RunEnd };
-
-/**
- * Prepares a do task for its run. Anything but an autorepin runs as it is. An autorepin reads its pin from GitHub: ready, the
- * task runs with the exact instruction; ended, or `off`, it replies why nothing is repinned. While the upstream pull request
- * is open, or GitHub has no pin for it yet (not merged, or not yet on the `via` branch), the task is not claimed (facts
- * repinWaits, queuedHold wait `item`), so a run that still finds no pin raced GitHub. It replies with the reason, so the
- * maintainer knows the autorepin did nothing. A GitHub read that fails throws its InfraError.
- */
-export async function prepareDo(db: Db, task: Task, deps: RepinDeps = repinDeps): Promise<DoPrepared> {
-  if (task.kind !== "do" || task.trigger.preset !== "autorepin") return { task };
-  const reply = (text: string): DoPrepared => ({ end: { end: "outcome", outcome: "replied", result: { summary: text, reply: text } } });
-  const target = repinTarget(task.instruction);
-  if (target === "off") return reply(t("Autorepin is off for this pull request: nothing was repinned."));
-  if (!target) return reply(t("Autorepin needs a pull request to follow, written as owner/name#12, name#12 or its link."));
-  const pin = await repinPin(db, target, deps);
-  if (pin.state === "ended") return reply(t("Nothing was repinned: {why}", { why: pin.why }));
-  if (pin.state === "wait") return reply(t("Nothing was repinned yet: {why} Send the autorepin again once it is.", { why: pin.why }));
-  return { task: { ...task, instruction: autorepinInstruction(pin) } };
-}

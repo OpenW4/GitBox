@@ -7,7 +7,7 @@
 import type { Db } from "../db/index.ts";
 import type { EnvRecord } from "../data/build/index.ts";
 import { liveRuns, liveSessions, unplacedRunTasks } from "../data/task/index.ts";
-import { HARNESS_KINDS, type ItemSession, type Task, type TaskRun } from "../task/contract.ts";
+import { harnessTask, type ItemSession, type Task, type TaskRun } from "../task/contract.ts";
 import { itemId } from "../item/contract.ts";
 import { envSettings } from "./envs.ts";
 
@@ -31,7 +31,7 @@ export function promisedSlots(counted: Iterable<{ id: number }>, unplaced: reado
   let n = 0;
   for (const r of unplaced) {
     const t = runTasks.get(r.taskId);
-    if (!t || HARNESS_KINDS.includes(t.kind)) continue;
+    if (!t || harnessTask(t)) continue;
     if ((t.sessionId !== null && holding.has(t.sessionId)) || formHolding.has(`${itemId(t.item)} ${t.pushes ? "push" : "read-only"}`)) continue;
     n++;
   }

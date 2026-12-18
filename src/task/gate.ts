@@ -12,6 +12,9 @@ import { exec, failReason, fixupDir, Git, GitKilledError, type Exec } from "../g
 import { nameGiveaway, patchGiveaway, QUIET_PATCH_REFUSAL } from "../security/rules.ts";
 import { buildScriptsAt, isLicenceOrOwnership, trustPath, type BuildScripts, type TreeReader } from "./protected.ts";
 import { dependencyChanges, lintsAllowed, riskChanges } from "./manifest.ts";
+import { blankTrackedPins, lockPackageKeys } from "../deps/cargo.ts";
+import { loadTrackedRepos } from "../data/control/index.ts";
+import { slugOf } from "../owners.ts";
 import { NODE_SOURCE, nodeSilencing, rustAttrChange, rustTests, TEST_PATH, type RustTests } from "./test-guard.ts";
 import { buildTestOnPod, GateCannot, licencesOnPod, lintOnPod, npmLicencesOnPod, PackagesMissingError, SourceRefusedError } from "./build-check.ts";
 import type { NpmLicenceTarget } from "../worker/node.ts";
@@ -266,7 +269,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     };
     note("lease", await lease(db, input));
     step = "mechanical";
-    const ctx = await changeContext(await deps.tree(input), input, { node: await isNodeRepo(db, input.repo) });
+    const ctx = await changeContext(await deps.tree(input), input, { node: await isNodeRepo(db, input.repo), tracked: await trackedSlugs(db) });
     note("mechanical", mechanical(input, ctx));
     step = "dependencies";
     note("dependencies", await dependencies(input, deps, ctx, db));
@@ -408,6 +411,11 @@ export type ChangeContext = {
    * be found). Read only when the change's hunks lose a test (testLosses): the losses are judged on them (judgeTests).
    */
   rust: Map<string, FileSides>;
+  /**
+   * A repin (pinOnlyChange): the change only moves where Cargo manifests pin tracked repos, with the Cargo.lock that follows.
+   * `lockChanged`: the names of the lock's packages it adds or gives another version or source. Null or absent for any other change.
+   */
+  pinOnly?: { lockChanged: string[] } | null;
 };
 
 type Side = string | null | "unreadable";
@@ -441,7 +449,47 @@ async function scriptsAt(tree: TreeReader, sha: string): Promise<BuildScripts> {
   return new Set([...scripts].filter((p) => files.has(p)));
 }
 
-export async function changeContext(tree: TreeReader, input: GateInput, o: { node?: boolean } = {}): Promise<ChangeContext> {
+/** The tracked repos as `owner/name`, lower case: the upstreams a pin-only change may move. */
+async function trackedSlugs(db: Db): Promise<Set<string>> {
+  const out = new Set<string>();
+  for (const name of (await loadTrackedRepos(db)).keys()) {
+    try { out.add(slugOf(name).toLowerCase()); } catch { /* an owner not known yet: no upstream a pin may move */ }
+  }
+  return out;
+}
+
+const CARGO_LOCK = /(^|\/)Cargo\.lock$/;
+
+/**
+ * Whether the change is a repin: a single-parent commit that only modifies Cargo manifests where they pin tracked repos (a
+ * `rev`, or a `branch` made a `rev`; blankTrackedPins gives the same text on both sides) and Cargo.lock files. The lock's
+ * packages it adds or gives another version or source are named for the licence lookup; a tracked repo's own git packages
+ * count as the same when only their rev and commit moved. Null for any other change, or a file it could not read.
+ */
+async function pinOnlyChange(input: GateInput, manifests: Map<string, Manifest | "unreadable">, read: (sha: string, path: string) => Promise<string | undefined>, tracked: ReadonlySet<string>): Promise<{ lockChanged: string[] } | null> {
+  if (input.parents?.length || !input.diff.length) return null;
+  let pins = false;
+  for (const f of input.diff) {
+    if (f.status !== "modified" || f.mode !== undefined || f.binary || f.symlink) return null;
+    if (CARGO_LOCK.test(f.path)) continue;
+    const m = manifests.get(f.path);
+    if (!m || m === "unreadable" || m.before === null || m.after === null) return null;
+    if (blankTrackedPins(m.before, tracked) !== blankTrackedPins(m.after, tracked)) return null;
+    pins = true;
+  }
+  if (!pins) return null;
+  const changed = new Set<string>();
+  for (const f of input.diff) {
+    if (!CARGO_LOCK.test(f.path)) continue;
+    const before = await read(input.base, f.path), after = await read(input.commit, f.path);
+    if (before === undefined || after === undefined) return null;
+    const was = new Set(lockPackageKeys(before, tracked));
+    for (const k of lockPackageKeys(after, tracked)) if (!was.has(k)) changed.add(k.split("\0")[0]!);
+  }
+  return { lockChanged: [...changed].sort() };
+}
+
+export async function changeContext(tree: TreeReader, input: GateInput, o: { node?: boolean; tracked?: ReadonlySet<string> } = {}): Promise<ChangeContext> {
   const node = o.node ?? false;
   const parents = input.parents ?? [];
   const scripts = {
@@ -488,8 +536,10 @@ export async function changeContext(tree: TreeReader, input: GateInput, o: { nod
         mergeBases: await Promise.all(bases.map((b) => (b === null ? "unreadable" as const : side(b, p)))),
       });
   }
+  const manifests = await sidesOf(MANIFEST);
+  const pinOnly = o.tracked?.size && !node ? await pinOnlyChange(input, manifests, read, o.tracked) : null;
   return {
-    node, scripts, manifests: await sidesOf(MANIFEST), lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
+    pinOnly, node, scripts, manifests, lockfiles: node ? await sidesOf(PNPM_LOCK) : none, packageJsons: node ? await sidesOf(PACKAGE_JSON) : none,
     workspaceYamls: node ? await sidesOf(PNPM_WORKSPACE) : none, rust,
   };
 }
@@ -716,7 +766,8 @@ export function mechanical(input: GateInput, ctx: ChangeContext): GateProblem[] 
     if (m === "unreadable") add("protected-path", `${f.path} could not be read to check it`, { path: f.path });
     else if (m) {
       const dir = f.path.slice(0, -"Cargo.toml".length).replace(/\/$/, "");
-      const risks = onEverySide(m, (b) => riskChanges(b, m.after, dir));
+      // A repin's manifests change only where they pin tracked repos.
+      const risks = ctx.pinOnly ? [] : onEverySide(m, (b) => riskChanges(b, m.after, dir));
       if (risks === null) add("protected-path", `${f.path} does not parse as a Cargo manifest`, { path: f.path });
       else for (const r of risks) add("protected-path", `${f.path} ${r.slice(0, 200)}: a build-time or source setting`, { path: f.path });
       for (const lint of onEverySide(m, (b) => lintsAllowed(b, m.after)) ?? [])
@@ -788,7 +839,8 @@ const failedCode = (f: LicenceFailure): GateProblemCode => f.tooLarge ? "too-lar
  * the problems of the other steps.
  */
 export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licences" | "npmLicences">, ctx: ChangeContext, db: Db): Promise<GateProblem[]> {
-  const changes = input.diff.flatMap((f) => {
+  // A repin changes no dependency of a manifest: the lock's added or changed packages are looked up instead.
+  const changes = ctx.pinOnly ? [] : input.diff.flatMap((f) => {
     const m = ctx.manifests.get(f.path);
     if (!m || m === "unreadable") return [];
     const changed = onEverySide(m, (b) => dependencyChanges(b, m.after), (d) => `${d.name}\0${d.crate}\0${d.kept}`);
@@ -800,9 +852,10 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     const changed = onEverySide(m, (b) => npmDependencyChanges(b, m.after), (d) => `${d.importer}\0${d.name}\0${d.kept}\0${d.version}`);
     return (changed ?? []).map((d) => ({ ...d, path: f.path, ...lockLineAt(f.patch, d.name) }));
   });
-  if (!changes.length && !npm.length) return [];
+  const locked = ctx.pinOnly?.lockChanged ?? [];
+  if (!changes.length && !npm.length && !locked.length) return [];
   const kind = input.task.kind;
-  if (!DEPENDENCY_KINDS.includes(kind)) {
+  if (!DEPENDENCY_KINDS.includes(kind) && (changes.length || npm.length)) {
     const at = (c: { path: string; line?: number }) => ({ path: c.path, ...(c.line !== undefined && { line: c.line }) });
     return [
       ...changes.map((c) => problem("dependencies", "dependency-kind", `${c.path}${c.line ? `:${c.line}` : ""} changes dependency ${c.crate}; a ${kind} task may change only Cargo.lock`, at(c))),
@@ -814,7 +867,7 @@ export async function dependencies(input: GateInput, deps: Pick<GateDeps, "licen
     if (l === null) out.push(problem("dependencies", "dependency-licence", `${name} names no licence`));
     else if (!licenceAllowed(l)) out.push(problem("dependencies", "dependency-licence", `${name} is licensed ${l}, which is not on the allowed list`));
   };
-  const kept = [...new Set(changes.filter((c) => c.kept).map((c) => c.crate))];
+  const kept = [...new Set([...changes.filter((c) => c.kept).map((c) => c.crate), ...locked])];
   if (kept.length) {
     const licences = await deps.licences(input, kept, db);
     if (!(licences instanceof Map)) return [problem("dependencies", failedCode(licences), licences.failed)];

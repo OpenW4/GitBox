@@ -15,7 +15,8 @@ import { listQuietPrs, loadQuiet } from "../data/security/index.ts";
 import { gateRepo } from "../github/guard.ts";
 import { loadRepos, openIssueTitles } from "../data/mirror/index.ts";
 import { knownOwner } from "../owners.ts";
-import { classless, classTitle, classVariants, issueBody, issueTitle, isNamedClass, locationOf, refusal } from "./followup-template.ts";
+import { classless, classTitle, classVariants, findingKey, followUpKey, followUpOf, issueBody, issueTitle, isNamedClass, listedPartText, locationOf, refusal, upstreamSource } from "./followup-template.ts";
+export { findingKey } from "./followup-template.ts";
 import { FINDING_CLASSES, severityOf, type FindingClass, type FollowUp, type Severity, type TaskResult } from "../task/contract.ts";
 import type { Effect, EffectRow } from "./contract.ts";
 
@@ -39,19 +40,6 @@ export function uncoveredFollowUp(item: ItemKey, head: string | null, files: rea
     title: `Review the files of #${item.number} its automatic review did not read`,
     body: [`The review${at} did not read these changed files:`, "", ...files.slice(0, UNCOVERED_LISTED).map((f) => `- \`${f.replace(/`/g, "")}\``), ...(more > 0 ? [`- and ${more} more`] : [])].join("\n"),
   };
-}
-
-/** Words that change no finding's meaning; negations stay. */
-const FILLER = new Set(["a", "an", "the", "is", "are", "was", "be", "it", "its", "of", "by", "in", "on", "to", "for", "and", "from", "with", "at", "this", "that"]);
-
-/**
- * One finding's identity within an item: its title in lower case, punctuation and filler words dropped. Several tries of one
- * step each report the same finding, worded alike; they are filed once.
- */
-export function findingKey(title: string): string {
-  const words = title.normalize("NFKC").toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
-  const kept = words.filter((w) => !FILLER.has(w));
-  return (kept.length ? kept : words).join(" ");
 }
 
 type IssueEffect = Extract<Effect, { kind: "open-issue" }>;
@@ -85,7 +73,7 @@ const filedFor = async (db: Db, item: ItemKey): Promise<IssueEffect[]> =>
  * `effects` without those whose title says they are filed: one whose finding an issue effect of `before` has (other than its own
  * key, which the outbox drops anyway), or whose title an open issue of the repo has.
  */
-async function newTitles(db: Db, item: ItemKey, effects: IssueEffect[], before: readonly IssueEffect[]): Promise<IssueEffect[]> {
+async function newTitles(db: Db, item: ItemKey, effects: IssueEffect[], before: readonly IssueEffect[], titled: IssueEffect[] = []): Promise<IssueEffect[]> {
   const filed = new Map<string, (string | null)[]>();
   for (const e of before) {
     const k = findingKey(classless(e.title));
@@ -94,7 +82,14 @@ async function newTitles(db: Db, item: ItemKey, effects: IssueEffect[], before: 
   const open = new Set<string>();
   const byRepo = Map.groupBy(effects, (e) => e.repo ?? item.repo);
   for (const [repo, es] of byRepo) for (const t of await openIssueTitles(db, repo, es.flatMap((e) => classVariants(e.title)))) open.add(`${repo}\u0000${t}`);
-  return effects.filter((e) => !classVariants(e.title).some((t) => open.has(`${e.repo ?? item.repo}\u0000${t}`)) && !(filed.get(findingKey(classless(e.title))) ?? []).some((key) => key !== e.key));
+  return effects.filter((e) => {
+    // An open issue of the repo with the title: it is the follow-up already (noted in `titled`, which the item's history line shows).
+    if (classVariants(e.title).some((t) => open.has(`${e.repo ?? item.repo}\u0000${t}`))) {
+      titled.push(e);
+      return false;
+    }
+    return !(filed.get(findingKey(classless(e.title))) ?? []).some((key) => key !== e.key);
+  });
 }
 
 /**
@@ -113,7 +108,7 @@ async function lowNotes(db: Db, item: ItemKey, low: ReadonlyMap<string, IssueEff
  * a listed part first, then the higher severity, then the earlier one. Those dropped for their place may be other defects, so
  * they go to `samePlaces`, which the item's history line notes.
  */
-async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[], samePlaces: string[], filedBeside: readonly IssueEffect[] = []): Promise<IssueEffect[]> {
+async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[], samePlaces: string[], filedBeside: readonly IssueEffect[] = [], unfiled: string[] = []): Promise<IssueEffect[]> {
   if (!effects.length) return effects;
   const before = await filedFor(db, item);
   const places: { key: string | null; at: { file: string; line: number | null } }[] = [];
@@ -121,7 +116,9 @@ async function notFiled(db: Db, item: ItemKey, effects: IssueEffect[], samePlace
     const at = placeOf(e);
     if (at) places.push({ key: e.key, at });
   }
-  const fresh = await newTitles(db, item, effects, before);
+  const titled: IssueEffect[] = [];
+  const fresh = await newTitles(db, item, effects, before, titled);
+  for (const e of titled) unfiled.push(`${unfiledNote(e.title, e.file ?? null, e.line ?? null)} (an open issue has this title)`);
   const order = fresh.map((e, i) => ({ e, i })).sort((a, b) => Number(a.e.part === undefined) - Number(b.e.part === undefined) || severityRank(a.e) - severityRank(b.e) || a.i - b.i);
   const kept = new Set<IssueEffect>();
   for (const { e } of order) {
@@ -171,22 +168,32 @@ async function placementRepos(db: Db, item: ItemKey, parts: readonly Part[]): Pr
  * part or follow-up is not filed: it goes to `lows` (lowNotes), and one dropped for its place to `samePlaces`; the item's
  * history line notes both.
  */
-export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = [], samePlaces: string[] = []): Promise<Effect[]> {
+export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: string[] = [], samePlaces: string[] = [], unfiled: string[] = []): Promise<Effect[]> {
   const row = await loadItemRow(db, item);
   if (!row || await quiet(db, item)) return [];
   const login = await pipelineLogin(db);
   const byFinding = new Map<string, IssueEffect>();
   const low = new Map<string, IssueEffect>();
-  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, severity: Severity | undefined, part?: number, repo?: string): void => {
-    const t = issueTitle(title);
-    const owner = repo ? knownOwner(item.repo) : null;
-    const from = repo ? (owner ? `${owner}/${item.repo}#${item.number}` : `pull request ${item.number} of ${item.repo}`) : undefined;
-    const body = issueBody({ number: item.number, body: bodyText, file, line, ...(from && { from }) });
-    if (!t || refusal([title, bodyText, t, body], login)) return;
-    const k = findingKey(t);
+  // `cls`: a listed part's class, which its issue names as a post-merge finding's is (a security or data-loss one in its title and its
+  // first line). A regression part's issue is `regression` as a post-merge one is: its automatic fix starts and the daily cap does not
+  // hold it back (only one filed in the item's own repo: the fix targets that repo's issue number). Other classes are not, so no automatic fix starts for them.
+  const add = (key: string, title: string, bodyText: string, file: string | null, line: number | null, severity: Severity | undefined, part?: number, repo?: string, cls?: FindingClass): void => {
+    const from = repo ? upstreamSource(item.repo, item.number, knownOwner(item.repo)) : undefined;
+    const f = followUpOf({ number: item.number, title, text: bodyText, file, line, login, ...(from && { from }), ...(cls && { cls }) });
+    const t = f.title, body = f.body;
+    if (f.refused) {
+      // A listed part that is not filed is said, not dropped silently: the item's history line notes it (as the post-merge path logs).
+      if (part !== undefined) {
+        console.log(`core: listed part ${part} of ${itemId(item)} is not filed: ${f.refused}`);
+        unfiled.push(`${unfiledNote(f.title || "(no title)", file, line)} (${f.refused})`);
+      }
+      return;
+    }
+    const k = followUpKey(title);
     if (byFinding.get(k)?.part !== undefined) return;
     const e: IssueEffect = {
       item, as: null, key, kind: "open-issue", title: t, body, ...(part === undefined ? {} : { part }), ...(repo && { repo }),
+      ...(cls && { class: cls }), ...(cls === "regression" && (!repo || repo === item.repo) && { regression: true as const }),
       ...(file && { file }), ...(file && line && { line }), ...(severity && { severity }),
     };
     if (severity !== "low") byFinding.set(k, e);
@@ -197,11 +204,10 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
     const listed = row.parts.filter((p) => p.state === "listed" && p.filedAs === undefined);
     const { filed, named } = await placementRepos(db, item, listed);
     for (const p of listed) {
-      const text = p.detail || p.title;
       const up = p.placement?.upstream;
-      const body = up ? `${text}\n\nThis code belongs ${named.has(up) ? `in ${up}` : "in an upstream repository"}, following the guidance of ${item.repo}.` : text;
+      const body = listedPartText(p.detail || p.title, { ...(up && { upstream: up }), named: !!up && named.has(up), repo: item.repo });
       // A blocking part left listed (a merge a person made without its fix) is filed whatever its severity.
-      add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.blocking ? "high" : p.severity, p.n, filed.get(p.n));
+      add(`followup:${itemId(item)}:part:${p.n}`, p.title, body, p.file ?? null, p.line ?? null, p.blocking ? "high" : p.severity, p.n, filed.get(p.n), p.class);
     }
   }
   const tasks = await tasksOf(db, item);
@@ -224,7 +230,7 @@ export async function followUpEffects(db: Db, item: ItemKey, at: string, lows: s
   }
   void at;
   lows.push(...await lowNotes(db, item, low, byFinding));
-  return await notFiled(db, item, [...byFinding.values()], samePlaces);
+  return await notFiled(db, item, [...byFinding.values()], samePlaces, [], unfiled);
 }
 
 /**

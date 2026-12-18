@@ -57,11 +57,11 @@ const hunk = (path: string, n: number, line = "let x = 1;"): string =>
   `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1,0 +1,${n} @@\n${`+${line}\n`.repeat(n)}`;
 const lensesOf = (plan: ReturnType<typeof reviewPlan>): string[] => plan.areas.flatMap((a) => a.lenses);
 
-test("the auto plan picks its tier by size, trims lenses with nothing to read, and splits a large change into areas within the pass cap", () => {
-  assert.equal((variantOf("") as Variant).name, "auto", "the plan is what an empty setting runs");
+test("the passes plan picks its tier by size, trims lenses with nothing to read, and splits a large change into areas within the pass cap", () => {
+  assert.ok("session" in (variantOf("") as Variant), "an empty setting runs the one-session review");
   const small = reviewPlan(hunk("src/a.rs", 40) + hunk("src/b.rs", 30) + hunk("Cargo.lock", 900), "", PLAN_LENSES);
   assert.equal(small.tier, "small", "lockfiles do not count towards the size");
-  assert.equal(runSpecOf(variantOf("auto") as Variant, { diff: hunk("src/a.rs", 40), item: { title: "t", body: "", comments: [] } })!.passes.length, 0, "a small change runs no specialist passes");
+  assert.equal(runSpecOf(variantOf("passes") as Variant, { diff: hunk("src/a.rs", 40), item: { title: "t", body: "", comments: [] } })!.passes.length, 0, "a small change runs no specialist passes");
 
   const code = hunk("src/a.rs", 300) + hunk("src/b.rs", 300);
   const normal = reviewPlan(code, "short", PLAN_LENSES);
@@ -72,7 +72,7 @@ test("the auto plan picks its tier by size, trims lenses with nothing to read, a
   assert.ok(lensesOf(reviewPlan(code + hunk("Cargo.toml", 3, 'serde = "1"'), "short", PLAN_LENSES)).includes("build"), "a manifest change brings the build lens");
   assert.ok(lensesOf(reviewPlan(code, "x".repeat(2000), PLAN_LENSES)).includes("specs"), "a long body has claims for the specs lens");
   assert.ok(lensesOf(reviewPlan(hunk("src/a.rs", 300, "/// Returns the row.") + hunk("src/b.rs", 300), "", PLAN_LENSES)).includes("specs"), "doc comments bring the specs lens");
-  const mixed = runSpecOf(variantOf("auto") as Variant, { diff: code, item: { title: "t", body: "", comments: [] } })!;
+  const mixed = runSpecOf(variantOf("passes") as Variant, { diff: code, item: { title: "t", body: "", comments: [] } })!;
   assert.ok(mixed.passes.some((p) => p.lens === "correctness" && p.model === "sonnet") && mixed.passes.filter((p) => p.model === "haiku").length > mixed.passes.length / 2, "arm M: correctness on Sonnet, the rest on Haiku");
 
   const large = hunk("crates/a/src/lib.rs", 700) + hunk("crates/a/src/x.rs", 600) + hunk("crates/b/src/lib.rs", 1200) + hunk("crates/c/src/lib.rs", 900) + hunk("docs/guide.md", 40, "Some text.");
@@ -85,7 +85,7 @@ test("the auto plan picks its tier by size, trims lenses with nothing to read, a
   assert.equal(reviewPlan(hunk("src/a.rs", 1400) + hunk("src/b.rs", 200), "", PLAN_LENSES).tier, "normal", "a few lines past the area size get no area of their own");
   assert.ok(plan.areas.find((a) => a.files.includes("crates/b/src/lib.rs"))!.files.every((f) => f.startsWith("crates/b/") || !f.startsWith("crates/")), "an area keeps to its crate where the size allows");
   assert.ok(plan.areas.some((a) => a.lenses.includes("specs")) && plan.areas.some((a) => !a.lenses.includes("specs")), "lenses are trimmed per area");
-  const run = runSpecOf(variantOf("auto") as Variant, { diff: large, item: { title: "t", body: "", comments: [] } })!;
+  const run = runSpecOf(variantOf("passes") as Variant, { diff: large, item: { title: "t", body: "", comments: [] } })!;
   assert.ok(run.passes.every((p) => p.area), "each pass of a large change names its area");
   assert.equal(run.files.length, plan.areas.length, "each area's diff is placed");
   for (const [k, a] of plan.areas.entries()) {
@@ -107,7 +107,7 @@ test("the auto plan picks its tier by size, trims lenses with nothing to read, a
 
 test("the plan runs two correctness passes on Sonnet that read the files differently, and the second is the first cut under the pass cap", () => {
   const code = hunk("src/a.rs", 200) + hunk("src/b.rs", 200) + hunk("src/c.rs", 200);
-  const run = runSpecOf(variantOf("auto") as Variant, { diff: code, item: { title: "t", body: "", comments: [] } })!;
+  const run = runSpecOf(variantOf("passes") as Variant, { diff: code, item: { title: "t", body: "", comments: [] } })!;
   const correctness = run.passes.filter((p) => p.lens === "correctness");
   assert.equal(correctness.length, 2, "two correctness passes");
   assert.ok(correctness.every((p) => p.model === "sonnet"), "both on Sonnet");

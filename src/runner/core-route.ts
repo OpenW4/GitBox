@@ -13,7 +13,7 @@
 // each login does or does not take a queued task.
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, automatic, itemId, mergeApproved, onMergePath, personOf, type ItemKey, type ItemRow, type RouteRow, type RunnerFacts, type RunnerWhy, type Talk } from "../item/contract.ts";
-import { HARNESS_KINDS, pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
+import { harnessTask, pushesOf, type Task, type TaskKind, type TaskScope } from "../task/contract.ts";
 import { taskPromptId } from "../task/kinds/prompt-text.ts";
 import { runnerDenialsOf } from "../data/access/index.ts";
 import { countQueuedInteractive, loadRunnerSnapshot, readRouteRows, snapshotFrom, type RouteNeeds, noteDrops, noteRoomSeen, STATUS_FRESH_MS, type CoolRunner, type UserSettings } from "../data/runners/index.ts";
@@ -942,7 +942,7 @@ export function queuedCandsOf(queued: readonly QueuedRouteCand[], now: string, t
 
 /** The queued model tasks out of their backoff. */
 const routable = (queued: readonly QueuedRouteCand[], now: string): QueuedRouteCand[] =>
-  queued.filter(({ task }) => !HARNESS_KINDS.includes(task.kind) && !(task.notBefore !== null && task.notBefore > now));
+  queued.filter(({ task }) => !harnessTask(task) && !(task.notBefore !== null && task.notBefore > now));
 
 /**
  * Of `queued`, those no switch pauses and whose pushing task's item works or waits for a runner, or asks while a person asked for

@@ -10,8 +10,8 @@ import { insertTask } from "../src/data/task/index.ts";
 import { loadFacts, type FactsDeps } from "../src/item/facts.ts";
 import { next } from "../src/item/next.ts";
 import type { GateInput, GateResult, SessionReport, Task, TaskRun } from "../src/task/contract.ts";
-import { doKind, prepareDo } from "../src/task/kinds/do.ts";
-import type { RepinDeps } from "../src/task/kinds/autorepin.ts";
+import { doKind } from "../src/task/kinds/do.ts";
+import { repinPin, repinTarget, type RepinDeps } from "../src/task/kinds/autorepin.ts";
 import { runTask, type SessionDeps, type TurnRequest } from "../src/task/session.ts";
 import type { WorkspaceDeps } from "../src/task/workspace.ts";
 import { testDatabase } from "./test-db.ts";
@@ -132,16 +132,15 @@ test("autorepin waits for the merge to reach its via branch, then pins to the fi
     onBranch: async (_dep, branch) => (branch === "main" ? { on: true, first: MERGE } : onNext ? { on: true, first: ON_NEXT } : { on: false, first: MERGE }),
     now: () => Date.parse("2026-01-02T00:00:00Z"),
   };
-  const repin = task(4, { instruction: "craft-libs#12 via next", trigger: { preset: "autorepin", replyTo: { via: "github" } } });
-  const waiting = await prepareDo(null as never, repin, deps);
-  assert.ok("end" in waiting && waiting.end.end === "outcome" && waiting.end.outcome === "replied" && /not on next yet/.test(waiting.end.result.reply ?? ""), "the maintainer is told why nothing was repinned");
+  const target = repinTarget("craft-libs#12 via next");
+  assert.ok(target && target !== "off");
+  const waiting = await repinPin(null as never, target, deps);
+  assert.ok(waiting.state === "wait" && /not on next yet/.test(waiting.why), "the maintainer is told why nothing was repinned");
 
   onNext = true;
-  const ready = await prepareDo(null as never, repin, deps);
-  assert.ok("task" in ready);
-  assert.match(ready.task.instruction ?? "", new RegExp(`pin to is ${ON_NEXT}`));
-  assert.equal(doKind.scopeSentence(ready.task), ready.task.instruction, "the push check holds the exact instruction");
+  const ready = await repinPin(null as never, target, deps);
+  assert.ok(ready.state === "ready" && ready.commit === ON_NEXT);
 
-  const late = await prepareDo(null as never, repin, { ...deps, onBranch: async (_d, b) => ({ on: b === "main", first: MERGE }), now: () => Date.parse("2026-01-20T00:00:00Z") });
-  assert.ok("end" in late && late.end.end === "outcome" && late.end.outcome === "replied", "past the via limit it ends with a reply");
+  const late = await repinPin(null as never, target, { ...deps, onBranch: async (_d, b) => ({ on: b === "main", first: MERGE }), now: () => Date.parse("2026-01-20T00:00:00Z") });
+  assert.equal(late.state, "ended", "past the via limit it ends");
 });

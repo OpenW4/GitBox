@@ -427,7 +427,7 @@ const CLAUDE_USAGE = {
   ],
 };
 
-test("readiness from plan usage: claims only above the reserve in every window, holds on anything unknown or stale, and a local reserve only raises", () => {
+test("readiness from plan usage: claims only above the reserve in every window, holds on anything unknown or stale, and the server's reserve is the only one", () => {
   const now = Date.parse("2026-11-19T20:00:00Z");
   const r20 = { fiveHour: 20, weekly: 20 };
   const claude = helper.parseClaudeUsage(CLAUDE_USAGE, ["opus", "sonnet", "haiku"], now);
@@ -452,9 +452,9 @@ test("readiness from plan usage: claims only above the reserve in every window, 
   assert.equal(!cv.ok && cv.until, 1796000000 * 1000);
   assert.match(held(helper.quotaVerdict(helper.parseCodexRateLimits({ ...codex, ordinaryUsageAllowed: false }, [], now), { fiveHour: 0, weekly: 0 }, now)), /used up/);
   assert.match(held(helper.quotaVerdict(helper.parseCodexRateLimits({ rateLimits: { primary: { usedPercent: 1, windowDurationMins: 60 } } }, [], now), r20, now)), /60-minute/);
-  // The local reserve only raises the server's; before the server answers, the default holds.
-  assert.deepEqual(helper.effectiveReserve({ fiveHour: 30, weekly: 10 }, { fiveHour: 5, weekly: 40 }), { fiveHour: 30, weekly: 40 });
-  assert.deepEqual(helper.effectiveReserve(undefined, { fiveHour: 0, weekly: 0 }), { fiveHour: 20, weekly: 20 });
+  // The server's reserve applies as sent; before the server answers, the default holds.
+  assert.deepEqual(helper.effectiveReserve({ fiveHour: 30, weekly: 10 }), { fiveHour: 30, weekly: 10 });
+  assert.deepEqual(helper.effectiveReserve(undefined), { fiveHour: 20, weekly: 20 });
   // A pause outranks recovered headroom; a park without a trusted time ends with a passing reading taken after it.
   const ok = { ok: true } as const;
   assert.equal(helper.quotaReadiness({ pause: { until: now + 60_000, at: now }, verdict: ok, readingAt: now, now }).readiness, "paused");

@@ -2580,7 +2580,8 @@ CREATE TABLE IF NOT EXISTS stage_trips (
   reason TEXT NOT NULL,
   evidence TEXT NOT NULL,
   tripped_at TEXT NOT NULL,
-  cleared_at TEXT, cleared_by TEXT
+  cleared_at TEXT, cleared_by TEXT,
+  expires_at TEXT                     -- a manual break's end (src/data/control/trips.ts pullBreak); NULL until released
 );
 
 -- Item links: records that attach to a GitHub item. plan_history gets a row each time the planner (src/core/plan-cache.ts)
@@ -3023,7 +3024,13 @@ CREATE TABLE IF NOT EXISTS discord_channels (
   panel_message TEXT,                 -- the bot's issue panel message in this channel (src/discord/panel.ts), edited in place on re-post
   viewable INTEGER NOT NULL DEFAULT 1, -- 0 when the bot lacks View Channel there (src/discord/perms.ts); the admin page omits such channels unless watched or a review channel
   review INTEGER NOT NULL DEFAULT 0,  -- 1: a review channel (src/discord/review-channel.ts): people without write access post their own items there to have them reviewed
-  runner INTEGER NOT NULL DEFAULT 0   -- 1: `/autocraft runner setup` and `connect` are allowed here (src/discord/runner-connect.ts)
+  runner INTEGER NOT NULL DEFAULT 0,  -- 1: `/autocraft runner setup` and `connect` are allowed here (src/discord/runner-connect.ts)
+  command INTEGER NOT NULL DEFAULT 0, -- 1: the operators' control panel is pinned here (src/discord/command-panel.ts)
+  command_message TEXT,               -- that panel's message id, edited in place
+  alerts INTEGER NOT NULL DEFAULT 0,  -- 1: the status board of health checks is kept here, and failures and recoveries are posted (src/discord/channel-alerts.ts)
+  alerts_message TEXT,                -- the status board's message id (channel-alerts.ts), edited in place; NULL until it is posted
+  forum INTEGER NOT NULL DEFAULT 0,   -- 1: a forum parent (type 15), which takes posts and no plain message, so it cannot be an alert channel
+  alerts_epoch INTEGER NOT NULL DEFAULT 0 -- counts the times the status board was switched off, so a pass sees an off and on within one interval
 );
 -- Channel categories (type 4), for ordering the admin list like Discord's sidebar.
 CREATE TABLE IF NOT EXISTS discord_categories (
@@ -3097,6 +3104,14 @@ CREATE TABLE IF NOT EXISTS discord_follow_posts (
   sealed TEXT NOT NULL DEFAULT '',
   at TEXT NOT NULL,
   PRIMARY KEY (target_hash, repo, number)
+) WITHOUT ROWID;
+-- The last state of each health check in an alert channel (src/discord/channel-alerts.ts): a row only while the check is not ok. A
+-- check that turns to fail is posted once, and its recovery once; the rows go when the channel is switched off. No message text.
+CREATE TABLE IF NOT EXISTS discord_channel_check_state (
+  channel_id TEXT NOT NULL,
+  check_id TEXT NOT NULL,
+  state TEXT NOT NULL,
+  PRIMARY KEY (channel_id, check_id)
 ) WITHOUT ROWID;
 -- The one status message of each follow target (src/discord/results.ts): a line per followed item, edited in place as they change.
 -- `sealed` is the message id sealed with the target (keys.ts), `content_hash` a hash of what it shows, `at` its last post or edit. No

@@ -32,6 +32,12 @@ export const redeemLinkCode = async (db: Db, keys: DiscordKeys, code: string, di
 export const loginOf = async (db: Db, keys: DiscordKeys, discordUserId: string): Promise<string | null> =>
   (await access.loginsOfLinks(db, [userHash(keys, discordUserId)])).get(userHash(keys, discordUserId)) ?? null;
 
+/** The login of a Discord account whose link was made with a dashboard code (a verify link proves only the GitHub account), or null. */
+export async function codeLoginOf(db: Db, keys: DiscordKeys, discordUserId: string): Promise<string | null> {
+  const [code, login] = await Promise.all([access.hasCodeLink(db, userHash(keys, discordUserId)), loginOf(db, keys, discordUserId)]);
+  return code ? login : null;
+}
+
 /**
  * GitHub actors need an AutoCraft login as well as write access to run commands: the Discord account's link must have been made
  * with a dashboard code (a link from the /verify pages proves only the GitHub account), and the login must have an access row.

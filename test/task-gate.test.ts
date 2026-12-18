@@ -606,3 +606,26 @@ test("a person's pushing task pushes beside an open question; AutoCraft's own wa
     }
   }
 });
+
+test("a repin that only moves a tracked repo's pins passes the protected-path check; only lock packages it adds or changes need a licence", async () => {
+  const OLD = "1".repeat(40), NEW = "2".repeat(40);
+  const pinOf = (rev: string) => (rev.length === 40 ? `rev = "${rev}"` : `branch = "${rev}"`);
+  const man = (rev: string) => `[package]\nname = "app"\n\n[dependencies]\ncraft-core = { git = "https://github.com/acme/craft-libs", ${pinOf(rev)} }\n`;
+  const lock = (rev: string, more = "") => `version = 4\n\n[[package]]\nname = "craft-core"\nversion = "0.1.0"\nsource = "git+https://github.com/acme/craft-libs?rev=${rev}#${rev}"\n${more}`;
+  const ADDED = `\n[[package]]\nname = "left-pad"\nversion = "1.0.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n`;
+  const diff: GateInput["diff"] = [
+    { path: "Cargo.toml", status: "modified", patch: `@@ -5 +5 @@\n-craft-core = { git = "https://github.com/acme/craft-libs", rev = "${OLD}" }\n+craft-core = { git = "https://github.com/acme/craft-libs", rev = "${NEW}" }` },
+    { path: "Cargo.lock", status: "modified", patch: `@@ -6 +6 @@\n-source = "git+https://github.com/acme/craft-libs?rev=${OLD}#${OLD}"\n+source = "git+https://github.com/acme/craft-libs?rev=${NEW}#${NEW}"` },
+  ];
+  const run = async (after: Record<string, string>, o: { from?: string; tracked?: string[] } = {}) => {
+    const i = input(taskOf("do", "craft-libs#3", MIRA), diff);
+    const asked: string[] = [];
+    const d = { ...deps([]), licences: async (_i: GateInput, crates: string[]) => { asked.push(...crates); return new Map(crates.map((c) => [c, "MIT"])); } };
+    const ctx = await changeContext(tree(after, { "Cargo.toml": man(o.from ?? OLD), "Cargo.lock": lock(OLD) }), i, { tracked: new Set(o.tracked ?? ["acme/craft-libs"]) });
+    return { found: codes([...mechanical(i, ctx), ...await dependencies(i, d, ctx, {} as Db)]), asked };
+  };
+  assert.deepEqual(await run({ "Cargo.toml": man(NEW), "Cargo.lock": lock(NEW) }), { found: [], asked: [] }, "only the pin and its lock source moved");
+  assert.deepEqual(await run({ "Cargo.toml": man(NEW), "Cargo.lock": lock(NEW) }, { from: "feature" }), { found: [], asked: [] }, "a branch pin made a rev is a repin too");
+  assert.deepEqual(await run({ "Cargo.toml": man(NEW), "Cargo.lock": lock(NEW, ADDED) }), { found: [], asked: ["left-pad"] }, "a package the rebuilt lock adds is looked up");
+  assert.ok((await run({ "Cargo.toml": man(NEW), "Cargo.lock": lock(NEW) }, { tracked: ["acme/other"] })).found.includes("protected-path Cargo.toml"), "a pin on a repo AutoCraft does not track stays protected");
+});

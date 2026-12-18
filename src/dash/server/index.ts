@@ -65,7 +65,7 @@ import { addressKey, parseLoginStart, pollLogin, startLogin } from "../../remote
 import { ENCODINGS, LIVE_BATCH_MAX, ROUTES, toolContent, TRANSCRIPT_MAX, type ClaimReply, type LoginPollReply, type LoginStartReply, type StatusReply, type ToolReply } from "../../remote/protocol.ts";
 import { userReserve } from "../../remote/reserve.ts";
 import { startLiveness } from "../../remote/liveness.ts";
-import { WORKSPACE_SERVER } from "../../build/workspace-tools.ts";
+import { SUBAGENT_SCALE, WORKSPACE_SERVER } from "../../build/workspace-tools.ts";
 import { STDIN_MAX_BYTES } from "../../build/workspace-tool-specs.ts";
 import { archiveOf, callTaskTool, LeaseGone, runnerUrl, TASK_TOOLS, taskLease, type TaskLease, type ToolResult } from "../../remote/tools.ts";
 import { useRunnerClient } from "../../remote/runner-client.ts";
@@ -355,8 +355,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   const remoteLeaseLimit = new RateLimiter(share(120), 60_000);
   // Live event batches of one lease: one every LIVE_FLUSH_S at most, sooner in bursts.
   const remoteLiveLimit = new RateLimiter(share(120), 60_000);
-  // Tool calls of one remote call (item, reference and check tools together).
+  // Tool calls of one remote call (item, reference and check tools together); a call whose subagents make tool calls on its lease
+  // (a full review's reviewers) gets SUBAGENT_SCALE times as many, as its run gets more workspace tool calls.
   const remoteToolLimit = new RateLimiter(share(300), 60_000);
+  const remoteToolLimitWide = new RateLimiter(share(300 * SUBAGENT_SCALE), 60_000);
+  const toolLimitOf = (lease: TaskLease): RateLimiter => (lease.subagents ? remoteToolLimitWide : remoteToolLimit);
   const remoteArchiveLimit = new RateLimiter(share(20), 60_000); // tarball fetches per lease
   // Task Runner device logins: starts per client address, polls per credential (one every 5 seconds, with slack).
   const loginStartLimit = new RateLimiter(share(10), 10 * 60_000);
@@ -1092,7 +1095,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       }
       const [, server, name] = tool!;
       if (!TASK_TOOLS[server!] || !lease.servers.includes(server!)) return reply(403, { error: `this call has no ${server} tools` });
-      if (!remoteToolLimit.allow(String(lease.id))) return tooMany();
+      if (!toolLimitOf(lease).allow(String(lease.id))) return tooMany();
       const args = await readRemoteJson(req, toolBodyLimit(server!));
       const w = waitingJson(res);
       const r = await callTaskTool(db, lease, bearer!, server!, name, args, w.opts);
@@ -1134,7 +1137,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const server = url.pathname.slice(ROUTES.mcp.length + 1);
     const tools = TASK_TOOLS[server];
     if (!tools || !lease.servers.includes(server)) return reply(403, rpcError(-32001, `this call has no ${server} tools`));
-    if (!remoteToolLimit.allow(String(lease.id))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
+    if (!toolLimitOf(lease).allow(String(lease.id))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
     let msg: unknown;
     try {
       msg = await readJson(req, toolBodyLimit(server));

@@ -42,7 +42,7 @@ const ref = (keys: DiscordKeys, channelId: string, aadText: string): string =>
   keys.seal({ guildId: "dm", channelId, messageId: "-", at: new Date().toISOString() }, aadText);
 
 /** Text from GitHub or a model goes into a message: no links, mentions or formatting. */
-const soft = (s: string, n: number): string => {
+export const soft = (s: string, n: number): string => {
   const x = s.replace(/[[\]<>@`*_~|\\]/g, " ").replace(/\s+/g, " ").trim();
   return x.length > n ? `${x.slice(0, n - 1)}…` : x;
 };

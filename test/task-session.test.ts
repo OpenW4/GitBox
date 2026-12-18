@@ -29,6 +29,7 @@ import { DEPENDENCY_FETCH_DOWN, logsFirst, runTask, sessionDeps, sessionInput, s
 import type { InputFile, Seed, WorkspaceDeps } from "../src/task/workspace.ts";
 import { putRepos } from "./helpers/repos.ts";
 import { testDatabase } from "./test-db.ts";
+import { ITEM_PATH } from "../src/task/review/reviewers.ts";
 
 const item = { repo: "demo", number: 7 };
 const HEAD1 = "1".repeat(40), HEAD2 = "2".repeat(40), PUSHED = "3".repeat(40);
@@ -355,7 +356,10 @@ test("a review reads the discussion maintainers first, gets the default branch's
   assert.match(first.prompt, /comment by mira \(maintainer\)/);
   assert.match(first.prompt, /1\. demo#3/);
   assert.equal(first.reference, true, "the review's calls get the reference tools");
-  const docs = placed.map((files) => files.filter((f) => f.path === "/work/inputs/repo-docs/AGENTS.txt").length);
+  // The review session also places the item file for its reviewers (src/task/review/reviewers.ts), as a placement of its own.
+  const own = placed.filter((files) => files.some((f) => f.path === ITEM_PATH));
+  assert.ok(own.length === 1 && own[0]!.every((f) => f.path === ITEM_PATH), "the review session places its item file once");
+  const docs = placed.filter((files) => !own.includes(files)).map((files) => files.filter((f) => f.path === "/work/inputs/repo-docs/AGENTS.txt").length);
   assert.ok(docs[0] === 1 && docs.length === 2 && docs[1] === 1, "the default branch's rules are placed, and written again before the next turn");
   assert.equal(turns.length, 2);
   assert.match(turns[1]!.prompt, /cannot be posted[\s\S]*summary/, "the leak goes back to the session as one fix turn");

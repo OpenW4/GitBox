@@ -13,6 +13,7 @@ export const GITHUB_ACTIONS: Record<string, string> = {
   "act-transfer": "Moved issue",
   "act-request-reviewers": "Requested review",
   "batch-pr-close": "Closed PR",
+  "batch-pr-edit": "Edited PR",
   "merge": "Merged",
   "main-fast-forward": "Merged",
   "merge-check": "Posted the merge check",

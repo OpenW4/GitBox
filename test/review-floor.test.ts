@@ -1,4 +1,4 @@
-// The auto plan past its small tier (src/task/review/variant.ts AUTO): its passes are told to mark style-only points minor, those
+// The passes plan past its small tier (review_variant `passes`, src/task/review/variant.ts AUTO): its passes are told to mark style-only points minor, those
 // candidates are dropped and counted before the merge so the integrator never reads them, and the integrator only checks the
 // candidates, without a review of its own.
 import assert from "node:assert/strict";
@@ -54,11 +54,12 @@ function context(task: Task, diff: string, opts: { styleOnly?: boolean } = {}) {
 async function setup() {
   const t = await testDatabase();
   const db = await t.open({ app: true });
+  await writeSetting(db, "review_variant", "passes");
   const task = await insertTask(db, { item: { repo: "demo", number: 9 }, kind: "review", scope: "full", pushes: false, instruction: null, trigger: {}, requestedBy: null, headAtStart: HEAD }, "2026-01-01T00:00:00Z");
   return { db, task, close: async () => await t.close() };
 }
 
-test("under the auto plan minor candidates are dropped before the merge and the integrator only checks the rest", async () => {
+test("under the passes plan minor candidates are dropped before the merge and the integrator only checks the rest", async () => {
   const { db, task, close } = await setup();
   try {
     const { c, prompts } = context(task, NORMAL);
@@ -114,7 +115,7 @@ test("an integrator with its own pass keeps the full session's turns", async () 
   }
 });
 
-test("a small change under the auto plan stays one review without passes", async () => {
+test("a small change under the passes plan stays one review without passes", async () => {
   const { db, task, close } = await setup();
   try {
     const { c, prompts } = context(task, SMALL);

@@ -687,7 +687,7 @@ export const ACCESS_LIMIT_TOOLS = [
 export const DISCORD_TOOLS = [
   {
     name: "set_discord_channel",
-    description: "Operators only. Sets a Discord channel's switches, as the Discord page's channel list does: watched (mentions, signals, pings and maintainers' @-commands), review (a review channel: people without write access post their own pull requests and issues there to have them reviewed, and nothing else runs for them) and runner (members with an allowed role connect their own restricted Task Runner there with /autocraft runner; see set_discord_runner_roles). A thread or forum post counts under its parent channel. Audited, with via mcp.",
+    description: "Operators only. Sets a Discord channel's switches, as the Discord page's channel list does: watched (mentions, signals, pings and maintainers' @-commands), review (a review channel: people without write access post their own pull requests and issues there to have them reviewed, and nothing else runs for them), runner (members with an allowed role connect their own restricted Task Runner there with /autocraft runner; see set_discord_runner_roles), command (the operators' control panel is pinned there: repos needing attention, open decisions per maintainer, and per-repo break and AutoCraft switch controls) and alerts (the channel keeps one status board of the health checks that are not ok, and gets a post when a check starts failing and when it recovers; staff-visible, so no pings and no repo or error detail). A thread or forum post counts under its parent channel. Audited, with via mcp.",
     inputSchema: {
       type: "object", additionalProperties: false, required: ["channel_id"],
       properties: {
@@ -695,6 +695,8 @@ export const DISCORD_TOOLS = [
         watched: { type: "boolean", description: "Watch the channel (true) or stop (false); left out, it stays." },
         review: { type: "boolean", description: "Make it a review channel (true) or not (false); left out, it stays." },
         runner: { type: "boolean", description: "Allow connecting restricted Task Runners there (true) or not (false); left out, it stays." },
+        command: { type: "boolean", description: "Pin the operators' control panel there (true) or take it down (false); left out, it stays." },
+        alerts: { type: "boolean", description: "Keep the health-check status board there and post failures and recoveries (true) or not (false); left out, it stays." },
       },
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -2235,16 +2237,16 @@ async function setAgentLimitsTool(env: McpEnv, raw: unknown): Promise<ToolResult
 /** set_discord_channel: PUT /api/admin/discord/channel, audited with via mcp. */
 async function setDiscordChannel(env: McpEnv, raw: unknown): Promise<ToolResult> {
   requireCommands(env);
-  const o = objectArgs(raw, ["channel_id", "watched", "review", "runner"]);
+  const o = objectArgs(raw, ["channel_id", "watched", "review", "runner", "command", "alerts"]);
   if (typeof o.channel_id !== "string" || !o.channel_id.trim()) throw new BadArgs(`missing argument "channel_id"`);
-  if (o.watched === undefined && o.review === undefined && o.runner === undefined) throw new BadArgs(`give watched, review or runner`);
-  for (const k of ["watched", "review", "runner"] as const) if (o[k] !== undefined && typeof o[k] !== "boolean") throw new BadArgs(`${k} must be true or false`);
+  if (o.watched === undefined && o.review === undefined && o.runner === undefined && o.command === undefined && o.alerts === undefined) throw new BadArgs(`give watched, review, runner, command or alerts`);
+  for (const k of ["watched", "review", "runner", "command", "alerts"] as const) if (o[k] !== undefined && typeof o[k] !== "boolean") throw new BadArgs(`${k} must be true or false`);
   const user = await env.user(true);
   if (user.role !== "operator") throw new HttpError(403, "only operators change the Discord settings");
   const id = o.channel_id.trim();
-  const setup = await discordApi.putChannel(env.db, reqOf(user, { method: "PUT", json: { channelId: id, ...(o.watched !== undefined && { watched: o.watched }), ...(o.review !== undefined && { review: o.review }), ...(o.runner !== undefined && { runner: o.runner }) } }), { via: "mcp" });
+  const setup = await discordApi.putChannel(env.db, reqOf(user, { method: "PUT", json: { channelId: id, ...(o.watched !== undefined && { watched: o.watched }), ...(o.review !== undefined && { review: o.review }), ...(o.runner !== undefined && { runner: o.runner }), ...(o.command !== undefined && { command: o.command }), ...(o.alerts !== undefined && { alerts: o.alerts }) } }), { via: "mcp" });
   const c = setup.channels.find((x) => x.channelId === id);
-  return { text: c ? `#${c.name ?? id}: ${c.watched ? "watched" : "not watched"}, ${c.review ? "a review channel" : "not a review channel"}, ${!c.runner ? "no Task Runner may be connected" : setup.runnerRoles.some((g) => g.guildId === c.guildId && g.allowed.length > 0) ? "Task Runners may be connected" : "the Task Runner switch is on, but no role of its server is allowed: nobody can connect one yet"}.` : `Set: ${id}.` };
+  return { text: c ? `#${c.name ?? id}: ${c.watched ? "watched" : "not watched"}, ${c.review ? "a review channel" : "not a review channel"}, ${!c.runner ? "no Task Runner may be connected" : setup.runnerRoles.some((g) => g.guildId === c.guildId && g.allowed.length > 0) ? "Task Runners may be connected" : "the Task Runner switch is on, but no role of its server is allowed: nobody can connect one yet"}; ${c.command ? "the control panel is pinned here" : "no control panel here"}; ${c.alerts ? "the health-check status board is kept there" : "no health-check status board"}.` : `Set: ${id}.` };
 }
 
 /** set_discord_runner_roles: PUT /api/admin/discord/runner-roles, audited with via mcp. */

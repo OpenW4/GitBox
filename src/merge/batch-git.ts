@@ -1,6 +1,6 @@
 // Git side of an integration batch, in the same locked-down bare cache repository as the fix-up step: merges
 // are computed in memory with `git merge-tree`, so no working tree exists and no hook, filter or repo code runs.
-import { failReason, Git } from "../github/git.ts";
+import { failReason, Git, GitKilledError } from "../github/git.ts";
 
 export class BatchGit extends Git {
   /** Fetches the default branch and returns its head commit. */
@@ -13,8 +13,20 @@ export class BatchGit extends Git {
   /** The tree of merging commit `b` into `a`, or null when they conflict. */
   async mergeTree(a: string, b: string): Promise<string | null> {
     const r = await this.git(["merge-tree", "--write-tree", "--no-messages", a, b]);
+    // A kill also exits 1 (exec.ts), so the signal is read before code 1 counts as a conflict.
+    if (r.signal) {
+      const lines = r.stderr.split("\n").map((l) => l.trim()).filter(Boolean);
+      // failReason names the kill and the run time; git's stderr lines come first, and failReason gets none so the last is not repeated.
+      const note = failReason({ ...r, stderr: "" });
+      throw new GitKilledError(`git merge-tree failed: ${lines.length === 0 ? note : `${lines.join("; ")}; ${note}`}`);
+    }
     if (r.code === 1) return null;
-    if (r.code !== 0) throw new Error(`git merge-tree failed: ${failReason(r)}`);
+    // The whole of git's stderr, not its last line: a missing object is named on an earlier line ("error: Could not read <id>")
+    // than the fatal one git 2.43 ends on ("refusing to merge unrelated histories"), and the caller tells a read error by it.
+    if (r.code !== 0) {
+      const lines = r.stderr.split("\n").map((l) => l.trim()).filter(Boolean);
+      throw new Error(`git merge-tree failed: ${lines.length === 0 ? failReason(r) : lines.join("; ")}`);
+    }
     return r.stdout.split("\n")[0]!.trim();
   }
 

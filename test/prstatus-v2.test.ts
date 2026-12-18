@@ -6,6 +6,7 @@ import type { ItemRow, View } from "../src/item/contract.ts";
 import { publicLine, stateSaid } from "../src/item/line.ts";
 import { labelOf } from "../src/item/view.ts";
 import { MARKER, partsShown, QUEUE_EXACT, statusText } from "../src/prstatus/status.ts";
+import { classVariants, followUpKey, followUpOf } from "../src/effects/followup-template.ts";
 import type { Task } from "../src/task/contract.ts";
 
 const base: View = {
@@ -13,6 +14,23 @@ const base: View = {
   weight: 5, reviewed: false, people: { startedBy: "ann", approvedBy: "ann", heldBy: null, answeredBy: null }, question: null, parts: [], task: null, queue: null, wait: null, link: null, plan: null, planned: false, history: [],
 };
 const o = { slug: "bot", base: null };
+
+test("follow-up title cleaning preserves the issue text before adding a classification", () => {
+  const title = `https://example.invalid/${"x".repeat(150)} Export omits notes`;
+  const filed = followUpOf({ number: 7, title, text: "Review finding", file: null, line: null, cls: "data-loss", login: "builder" });
+  assert.equal(filed.refused, null);
+  assert.match(filed.title, /: Export omits notes$/);
+  assert.ok(classVariants(filed.title).includes("Export omits notes"));
+  assert.equal(followUpKey(filed.title), followUpKey("Export omits notes"));
+});
+
+test("status tags only the first filed title, including a duplicate at a different file", () => {
+  const parts: View["parts"] = [
+    { n: 1, title: "Export omits notes", class: "data-loss", state: "listed", source: "review", blocking: true, file: "src/export.ts" },
+    { n: 2, title: "Export omits notes", state: "listed", source: "review", blocking: false, file: "src/writer.ts" },
+  ];
+  assert.deepEqual(partsShown({ ...base, parts }).unfiled, [2]);
+});
 
 test("a place past the exact range does not change the comment, a place inside it does", () => {
   const at = (place: number): string => statusText({ ...base, queue: { place, of: 99, batch: null } }, o).line;
@@ -140,4 +158,15 @@ test("a question whose yes carries the pull request says so in the comment, not 
   const s = statusText(v, o);
   assert.match(s.body, /@bot yes` to carry it to a pull request/);
   assert.doesNotMatch(s.body, /with what to do/);
+});
+
+test("a listed part the filing does not file carries no follow-up tag: a low-severity one, and one whose text names the product; a normal one does", () => {
+  const listed = (n: number, title: string, severity: "medium" | "low") => ({ n, title, source: "review" as const, blocking: false, state: "listed" as const, severity });
+  const parts = [listed(1, "Normal finding", "medium"), listed(2, "Low finding", "low"), listed(3, "AutoCraft retries forever", "medium")];
+  const v: View = { ...base, parts, people: { startedBy: "ann", approvedBy: "mira", heldBy: null, answeredBy: null } };
+  const text = statusText(v, { ...o, login: "pipeline-bot" }).line;
+  const tagged = (n: number): boolean => new RegExp(`\\*\\*${n}\\*\\* \\S[^\\n]* \\(follow-up\\)`).test(text);
+  assert.ok(tagged(1), text);
+  assert.ok(!tagged(2), text);
+  assert.ok(!tagged(3), text);
 });

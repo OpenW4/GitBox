@@ -972,7 +972,7 @@ async function checkItem(db: Db, req: Request, by: By, s: RequestStore, o: Reque
   // head in the facts.
   const seen = facts.kind === "pr" ? headOn(req, key) : null;
   const applied = applyCommands(row, commands, by, {
-    question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null,
+    question, head, seenHead: seen, live: facts.live, author: facts.github.author, linked, offDefault, tracked: [...(await s.tracked(db))], reviewed: reviewedOf(facts), asker: facts.asker ?? null, reason: req.text,
     holds: holdsOf(facts), implementationPr: implementationPrOf(facts), ...(req.replyTo ? { replyRef: req.replyTo } : {}),
   });
   return { ok: true, applied, question, seen, commands, again: taskAgain(question, facts.asker) !== null };

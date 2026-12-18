@@ -753,6 +753,12 @@ export interface DiscordCategories {
   position: number | null;
 }
 
+export interface DiscordChannelCheckState {
+  channel_id: string;
+  check_id: string;
+  state: string;
+}
+
 export interface DiscordChannels {
   channel_id: string;
   guild_id: string;
@@ -767,6 +773,12 @@ export interface DiscordChannels {
   viewable: Generated<number>;
   review: Generated<number>;
   runner: Generated<number>;
+  command: Generated<number>;
+  command_message: string | null;
+  alerts: Generated<number>;
+  alerts_message: string | null;
+  forum: Generated<number>;
+  alerts_epoch: Generated<number>;
 }
 
 export interface DiscordEvents {
@@ -2106,7 +2118,9 @@ export interface MergeRepoState {
   outside_sha: string | null;
   outside_at: string | null;
   outside_first: string | null;
+  outside_history: string | null;
   train_marks: string | null;
+  outside_state: string | null;
 }
 
 export interface MergeState {
@@ -3222,6 +3236,7 @@ export interface StageTrips {
   tripped_at: string;
   cleared_at: string | null;
   cleared_by: string | null;
+  expires_at: string | null;
 }
 
 export interface Stages {
@@ -3654,6 +3669,7 @@ export interface DB {
   discord_alert_msgs: DiscordAlertMsgs;
   discord_alerts: DiscordAlerts;
   discord_categories: DiscordCategories;
+  discord_channel_check_state: DiscordChannelCheckState;
   discord_channels: DiscordChannels;
   discord_events: DiscordEvents;
   discord_filed: DiscordFiled;
@@ -3928,6 +3944,7 @@ export interface DB {
   "main.discord_alert_msgs": DiscordAlertMsgs;
   "main.discord_alerts": DiscordAlerts;
   "main.discord_categories": DiscordCategories;
+  "main.discord_channel_check_state": DiscordChannelCheckState;
   "main.discord_channels": DiscordChannels;
   "main.discord_events": DiscordEvents;
   "main.discord_filed": DiscordFiled;
@@ -4206,7 +4223,8 @@ export const COLUMNS = {
   discord_alert_msgs: ["decision_id", "user_hash", "sealed", "choices_id", "sent_at", "workflow_id", "rec_at"],
   discord_alerts: ["user_hash", "sealed", "created_at"],
   discord_categories: ["category_id", "guild_id", "name", "position"],
-  discord_channels: ["channel_id", "guild_id", "guild_name", "name", "watched", "parent_id", "default_repo", "position", "category_id", "panel_message", "viewable", "review", "runner"],
+  discord_channel_check_state: ["channel_id", "check_id", "state"],
+  discord_channels: ["channel_id", "guild_id", "guild_name", "name", "watched", "parent_id", "default_repo", "position", "category_id", "panel_message", "viewable", "review", "runner", "command", "command_message", "alerts", "alerts_message", "forum", "alerts_epoch"],
   discord_events: ["at", "kind"],
   discord_filed: ["repo", "number", "login", "reporter", "at"],
   discord_filing_repos: ["name", "owner", "added_by", "added_at"],
@@ -4307,7 +4325,7 @@ export const COLUMNS = {
   merge_holds: ["repo", "number", "held_by", "held_at"],
   merge_lanes: ["repo", "due_at", "waited_from", "holder_job", "holder_epoch", "lease_until", "claimed_at", "passed_at", "pass_ms"],
   merge_odds: ["stage", "n", "merged", "computed_at"],
-  merge_repo_state: ["repo", "batch_size", "updated_at", "train_depth", "train_note", "main_sha", "main_by", "main_at", "outside_sha", "outside_at", "outside_first", "train_marks"],
+  merge_repo_state: ["repo", "batch_size", "updated_at", "train_depth", "train_note", "main_sha", "main_by", "main_at", "outside_sha", "outside_at", "outside_first", "outside_history", "train_marks", "outside_state"],
   merge_state: ["repo", "number", "head", "since", "reads", "rereads", "stuck"],
   merges: ["repo", "number", "head_oid", "run_id", "at", "path", "method", "outcome", "reason", "ci", "mergeable"],
   model_checks: ["id", "run_id", "step", "repo", "number", "head", "command", "crate", "test_name", "task_id", "outcome", "started_at", "ended_at"],
@@ -4395,7 +4413,7 @@ export const COLUMNS = {
   sessions: ["id_hash", "login", "csrf", "token_enc", "created_at", "last_seen", "expires_at", "user_agent"],
   settings: ["key", "value"],
   stage_limits: ["step", "per_day", "updated_by", "updated_at", "reset_at", "limit_set"],
-  stage_trips: ["stage", "active", "reason", "evidence", "tripped_at", "cleared_at", "cleared_by"],
+  stage_trips: ["stage", "active", "reason", "evidence", "tripped_at", "cleared_at", "cleared_by", "expires_at"],
   stages: ["repo", "number", "stage", "at", "actor", "note", "docket"],
   star_samples: ["repo", "t", "stars"],
   sync_repo_errors: ["repo", "kind", "message", "moved_to", "since", "at"],

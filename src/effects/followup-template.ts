@@ -2,6 +2,7 @@
 // own text (untrusted model output, cleaned) and the model name (shown in the note line). No Node imports: the Prompts page lists the template.
 import { cleanLine, outsideCode } from "../task/review/post-format.ts";
 import { dropMarkup, scrubMarkdown, settle } from "../task/review/public-text.ts";
+import type { FindingClass } from "../task/contract.ts";
 
 /** The label of every follow-up issue AutoCraft files, by which grooming and the comparison of new follow-ups find them. */
 export const FOLLOWUP_LABEL = { name: "autocraft-followup", color: "c5def5", description: "Follow-up work AutoCraft found in a pull request" };
@@ -26,7 +27,10 @@ export const classless = (title: string): string => {
   return title;
 };
 /** `title` as filed under each class prefix, and as it is. */
-export const classVariants = (title: string): string[] => [title, ...Object.keys(CLASS_PREFIX).map((c) => classTitle(c as NamedClass, title))];
+export function classVariants(title: string): string[] {
+  const base = classless(title);
+  return [...new Set([title, base, ...Object.keys(CLASS_PREFIX).map((c) => classTitle(c as NamedClass, base))])];
+}
 
 /** `title` with the class's prefix (unless it starts with it already), cut to `max`. */
 export function classTitle(cls: NamedClass, title: string, max = ISSUE_TITLE_MAX): string {
@@ -66,6 +70,49 @@ export function refusal(texts: string[], login: string): string | null {
   if (login && new RegExp(`(?<![\\w-])${login.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w-])`, "i").test(all)) return "the text names the pipeline's account";
   return null;
 }
+
+/**
+ * A follow-up as it is filed: its title and body, and why it must not be filed (`refused`: a refusal of `refusal`, or an empty
+ * title once cleaned), null when it may. `from` names the pull request as another repo's issue does (issueBody). `cls`: a security
+ * or data-loss class names the title (its prefix); the body's first line names a post-merge finding's class only, which a pre-merge
+ * part is not. The filer and the status line that says which parts are filed both build it here.
+ */
+export function followUpOf(o: { number: number; title: string; text: string; file: string | null; line: number | null; from?: string; cls?: FindingClass; login: string }):
+  { title: string; body: string; refused: string | null; named: NamedClass | undefined } {
+  // A security or data-loss class names the follow-up in its title and first line, as a post-merge finding's is (no class: no name).
+  const cleaned = issueTitle(o.title);
+  const named = isNamedClass(o.cls) && cleaned ? o.cls : undefined;
+  const title = named ? classTitle(named, cleaned) : cleaned;
+  const body = issueBody({ number: o.number, body: o.text, file: o.file, line: o.line, ...(o.from && { from: o.from }) });
+  const refused = !title ? "its title is empty once cleaned" : refusal([o.title, o.text, title, body], o.login);
+  return { title, body, refused, named };
+}
+
+/**
+ * A listed part's text as its follow-up says it: the part's detail (or title), and where the code belongs upstream, the line that
+ * says so. `named`: the upstream's name is public and is named; else it is "an upstream repository". Shared by the filer and the status
+ * line, which decide what is filed.
+ */
+export function listedPartText(text: string, o: { upstream?: string; named: boolean; repo: string }): string {
+  return o.upstream ? `${text}\n\nThis code belongs ${o.named ? `in ${o.upstream}` : "in an upstream repository"}, following the guidance of ${o.repo}.` : text;
+}
+
+/** The source PR as named in an upstream filing. A same-repo filing uses the bare number instead. */
+export const upstreamSource = (repo: string, number: number, owner: string | null): string =>
+  owner ? `${owner}/${repo}#${number}` : `pull request ${number} of ${repo}`;
+
+/** Words that change no finding's meaning; negations stay. */
+const FILLER = new Set(["a", "an", "the", "is", "are", "was", "be", "it", "its", "of", "by", "in", "on", "to", "for", "and", "from", "with", "at", "this", "that"]);
+
+/** One finding's identity within an item: case, punctuation and filler words are not significant. */
+export function findingKey(title: string): string {
+  const words = title.normalize("NFKC").toLowerCase().split(/[^\p{L}\p{N}_]+/u).filter(Boolean);
+  const kept = words.filter((w) => !FILLER.has(w));
+  return (kept.length ? kept : words).join(" ");
+}
+
+/** Match pre-merge follow-ups whether or not their filed title will get a class prefix. */
+export const followUpKey = (title: string): string => findingKey(classless(issueTitle(title)));
 
 /** The file and line of a follow-up body's Location line (issueBody), or null when it has none. */
 export function locationOf(body: string): { file: string; line: number | null } | null {

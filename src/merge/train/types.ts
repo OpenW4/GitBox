@@ -199,6 +199,8 @@ export type NewCar = {
   ciRerunAt?: string | null;
   firstFailedAt?: string | null;
   failedJob?: string | null;
+  /** The integration branch of an ended car whose PR this car takes over (outside.ts rebuildFrom); absent: a new branch. */
+  branch?: string;
 };
 
 // ---- parameters and metrics -----------------------------------------------------

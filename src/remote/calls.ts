@@ -737,7 +737,8 @@ async function leaseOne(db: Db, caller: Caller, claim: Claim, r: Cand, timeoutMs
   if (workspace && olderVersion(claim.helperVersion, WORKSPACE_HELPER)) return "old";
   // Its prompt tells a session after a lost lease that the workspace keeps the earlier session's work; stored with the lease.
   const base = source.baseStdin ?? bundle.stdin;
-  const stdin = workspace ? await resumePrompt(db, r.id, base) : bundle.stdin;
+  // A session with no shell (a review's) is told to read again rather than to run git.
+  const stdin = workspace ? await resumePrompt(db, r.id, base, bundle.workspaceTools !== undefined && !bundle.workspaceTools.includes("shell")) : bundle.stdin;
   const rewritten = stdin !== bundle.stdin;
   bundle.stdin = stdin;
   const prompt = packPrompt(joinParts(forHarness(bundle, claim.harness, claim.root ?? "", claim.harnessVersion)));
@@ -805,7 +806,7 @@ export async function bundleOf(db: Db, secret: string | undefined): Promise<Task
   const l = secret ? await runners.loadLeaseBundle(db, secret, Date.now()) : null;
   // A claim always records its harness.
   if (!l || l.harness === null) return null;
-  const { itemSession: _stored, ...b } = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
+  const { itemSession: _stored, workspaceTools: _enforced, ...b } = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
   const room = l.lease.leaseTimeoutMs === null ? null : Math.floor(l.lease.leaseTimeoutMs / 1000);
   // The cut applies to the limit each helper runs to: the fixed one, and the cap of the progress limits.
   const cut = room === null ? {} : { timeoutSeconds: Math.min(b.timeoutSeconds, room), ...(b.capSeconds !== undefined && { capSeconds: Math.min(b.capSeconds, room) }) };

@@ -10,7 +10,8 @@ export type RepinState = "pending" | "done" | "failed";
  * One pin target of a repin: tracked repo `upstream` (`slug`, `owner/name` lower case) moves to `commit` in the manifests of the
  * reader of `ecosystem`; `crates` are the dependencies that use it.
  */
-export type RepinTarget = { ecosystem: string; upstream: string; slug: string; commit: string; crates: string[] };
+/** `branch`: a branch of the upstream whose sources get the commit too (a PR's own repin, never a car's). */
+export type RepinTarget = { ecosystem: string; upstream: string; slug: string; commit: string; crates: string[]; branch?: string };
 
 /** What a repin moves (`targets`), and the car members that change a moved pin (`movers`). */
 export type RepinPlan = { targets: RepinTarget[]; movers: number[] };

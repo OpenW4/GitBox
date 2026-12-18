@@ -301,6 +301,11 @@ export type TaskBundle = {
    * room, so the server ends the call with a `stop` instead of failing it or returning it to the queue.
    */
   itemSession?: true;
+  /**
+   * Stored with the call only, never sent (bundleOf leaves it out): the workspace tools the session may call (WorkspaceCallRequest.tools),
+   * which the dashboard enforces on each tool call (src/remote/tools.ts callTaskTool); absent, every workspace tool.
+   */
+  workspaceTools?: string[];
   maxTurns: number | null;
   /** The task budget of a call retried after it used every turn (src/remote/turn-limit.ts), in place of its prompt's; the `claude` hints carry it as they would the prompt's. */
   taskBudget?: number;
@@ -328,7 +333,7 @@ export type TaskBundle = {
   /** Exact arguments for adapters that can use them; an adapter without hints builds its own from the fields above. */
   hints: {
     /** `claude` arguments as the server would run them (src/prompts `claudeArgs`), for the fixed sandbox paths or below the claim's `root`, with the prompt's `--task-budget` added at lease time only when the claim's Claude Code is at least the first that takes it. The model name is replaced by the claim's model for the tier. */
-    claude?: { args: string[]; /** The `--agents` file content when the call has the explorer. */ agents?: string };
+    claude?: { args: string[]; /** The `--agents` file content when the call has subagents: the explorer, or a workspace session's (WorkspaceCallRequest.agents). */ agents?: string };
   };
 };
 

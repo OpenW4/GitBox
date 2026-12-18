@@ -124,7 +124,7 @@ export type RepinEnv = {
 // ---- planning -----------------------------------------------------------------------
 
 /** The pins of the reader's files and of the manifests at `paths` (those that exist at `sha`), read together. */
-async function pinsAt(git: BatchGit, sha: string, reader: DepReader, paths: ReadonlySet<string>): Promise<DepPin[]> {
+export async function pinsAt(git: BatchGit, sha: string, reader: DepReader, paths: ReadonlySet<string>): Promise<DepPin[]> {
   const files = new Map<string, string>();
   for (const path of new Set([...reader.files, ...paths])) {
     const f = await git.file(sha, path);
@@ -207,7 +207,7 @@ export async function planRepin(git: BatchGit, car: { base: string; tip: string;
  * patch's rev, the lockfile's entry no longer matches its source and `cargo update -p` refuses the name ("did not match any
  * packages"), while the update re-resolves the patched crate on its new source anyway.
  */
-function targetOf(reader: DepReader, upstream: string, slug: string, commit: string, pins: readonly DepPin[]): RepinTarget {
+export function targetOf(reader: DepReader, upstream: string, slug: string, commit: string, pins: readonly DepPin[]): RepinTarget {
   const patched = new Set(pins.flatMap((p) => p.patched ?? []));
   return { ecosystem: reader.ecosystem, upstream, slug, commit, crates: [...new Set(pins.flatMap((p) => p.crates))].filter((c) => !patched.has(c)).sort() };
 }
@@ -215,7 +215,7 @@ function targetOf(reader: DepReader, upstream: string, slug: string, commit: str
 // ---- the repin commit -----------------------------------------------------------------
 
 /** The tree of `tip` with every manifest's pins on each target's upstream set to the target. */
-async function pinnedTree(git: BatchGit, tip: string, targets: readonly RepinTarget[], extra: { path: string; content: string }[] = []): Promise<string> {
+export async function pinnedTree(git: BatchGit, tip: string, targets: readonly RepinTarget[], extra: { path: string; content: string }[] = []): Promise<string> {
   const paths = (await git.must(["ls-tree", "-r", "-z", "--name-only", tip])).split("\0").filter(Boolean);
   const files: { path: string; mode: string; content: string }[] = [];
   for (const reader of movers()) {
@@ -225,7 +225,7 @@ async function pinnedTree(git: BatchGit, tip: string, targets: readonly RepinTar
       if (!reader.repin!.manifest(path)) continue;
       const f = await git.file(tip, path);
       if (!f.ok) continue;
-      const text = mine.reduce((acc, t) => reader.repin!.setPin(acc, t.slug, t.commit), f.content);
+      const text = mine.reduce((acc, t) => reader.repin!.setPin(acc, t.slug, t.commit, t.branch), f.content);
       if (text !== f.content) files.push({ path, mode: f.mode, content: text });
     }
   }
@@ -250,10 +250,10 @@ async function repinCommit(git: BatchGit, tip: string, plan: RepinPlan, locks: R
 }
 
 /** The lockfile paths a plan's lock commands rebuild. */
-const locksOf = (plan: RepinPlan): string[] => [...new Set(plan.targets.map((t) => READERS.find((r) => r.ecosystem === t.ecosystem)!.repin!.lock))];
+export const locksOf = (plan: Pick<RepinPlan, "targets">): string[] => [...new Set(plan.targets.map((t) => READERS.find((r) => r.ecosystem === t.ecosystem)!.repin!.lock))];
 
 /** The build task input: the car's tip with the pins set, as a patch on `root`; a tree too large for one is cut to its manifests. */
-async function jobInput(env: RepinEnv, tip: string, plan: RepinPlan): Promise<{ steps: TaskStep[]; patch: string; toolchain: string } | { why: string }> {
+export async function jobInput(env: Pick<RepinEnv, "git" | "root" | "toolchain">, tip: string, plan: Pick<RepinPlan, "targets">): Promise<{ steps: TaskStep[]; patch: string; toolchain: string } | { why: string }> {
   const steps: TaskStep[] = [];
   let toolchain = env.toolchain;
   for (const reader of movers()) {
@@ -277,7 +277,7 @@ async function jobInput(env: RepinEnv, tip: string, plan: RepinPlan): Promise<{ 
     const dirs = added.filter((p) => movers().some((r) => r.repin!.manifest(p))).map((p) => (p.includes("/") ? p.slice(0, p.lastIndexOf("/")) : ""));
     const keep = all.filter((p) => locks.includes(p) || movers().some((r) => r.repin!.manifest(p)) || dirs.some((d) => d !== "" && p.startsWith(`${d}/`)));
     patch = await diff(keep);
-    if (Buffer.byteLength(patch) > MAX_PATCH_BYTES) return { why: "the car's manifests and new crates are larger than a build task's 1 MiB patch" };
+    if (Buffer.byteLength(patch) > MAX_PATCH_BYTES) return { why: "the manifests and new crates are larger than a build task's 1 MiB patch" };
   }
   return { steps, patch, toolchain };
 }
@@ -586,6 +586,35 @@ async function mergeFile(git: Git, dir: string, base: string, a: string, b: stri
 
 // ---- the real seams --------------------------------------------------------------------------
 
+/** A lockfile rebuild's build task as the train reads it: still running, the rebuilt lockfiles by path, or why it failed. */
+export async function readLockTask(db: Db, taskId: number, locks: readonly string[], log: (line: string) => void): ReturnType<LockJobs["read"]> {
+  const task = await getTask(db, taskId);
+  if (!task) return { state: "failed", why: "the build task is gone" };
+  if (!TERMINAL.includes(task.state)) return { state: "running", queuedAt: task.queuedAt };
+  const out = outcomeOf(task);
+  // A step that ran and failed is named with its own exit status (outcomeOf words the networked step as a download failure).
+  if (out.kind !== "pass" && (task.state === "failed" || task.state === "lost")) {
+    const bad = task.results.find((r) => r.exitCode !== 0 || r.timedOut);
+    const tail = bad ? await failureTail(db, taskId, bad.step).catch((e: unknown) => {
+      log(`  the log of build task #${taskId} could not be read, so its repin's reason has none of it: ${oneLine(String((e as Error).message ?? e), 160)}`);
+      return "";
+    }) : "";
+    const why = lockFailure(task.results, tail);
+    if (why) return { state: "failed", why };
+  }
+  if (out.kind === "fail") return { state: "failed", why: `step ${out.step} ${out.timedOut ? "timed out" : `exited ${out.exitCode ?? "without a code"}`}` };
+  if (out.kind === "error") return { state: "failed", why: out.reason };
+  const files = await loadArtifactFiles(db, locks.map((l) => ({ taskId, name: artifactOf(l) })));
+  const got = new Map<string, string>();
+  for (const l of locks) {
+    const file = files.get(`${taskId}/${artifactOf(l)}`);
+    const path = file ? absolute(file) : null;
+    if (!path) return { state: "failed", why: `the build task returned no ${artifactOf(l)}` };
+    got.set(l, readFileSync(path, "utf8"));
+  }
+  return { state: "passed", locks: got };
+}
+
 /** The train's repin seams on the server: tracked repos, upstream caches beside the repo's, build tasks and their artifacts. */
 export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: string; email: string }): Promise<RepinEnv> {
   const tracked = new Map<string, string>();
@@ -614,33 +643,7 @@ export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: s
   const db = ctx.db;
   const jobs: LockJobs = {
     queue: async (i) => await createTask(db, { step: REPIN_STEP, repo: i.repo, headSha: i.root, baseSha: i.root, requires: { os: "linux", toolchains: [i.toolchain] }, plan: i.steps, patch: i.patch }),
-    async read(taskId, locks) {
-      const task = await getTask(db, taskId);
-      if (!task) return { state: "failed", why: "the build task is gone" };
-      if (!TERMINAL.includes(task.state)) return { state: "running", queuedAt: task.queuedAt };
-      const out = outcomeOf(task);
-      // A step that ran and failed is named with its own exit status (outcomeOf words the networked step as a download failure).
-      if (out.kind !== "pass" && (task.state === "failed" || task.state === "lost")) {
-        const bad = task.results.find((r) => r.exitCode !== 0 || r.timedOut);
-        const tail = bad ? await failureTail(db, taskId, bad.step).catch((e: unknown) => {
-          ctx.log(`  the log of build task #${taskId} could not be read, so its repin's reason has none of it: ${oneLine(String((e as Error).message ?? e), 160)}`);
-          return "";
-        }) : "";
-        const why = lockFailure(task.results, tail);
-        if (why) return { state: "failed", why };
-      }
-      if (out.kind === "fail") return { state: "failed", why: `step ${out.step} ${out.timedOut ? "timed out" : `exited ${out.exitCode ?? "without a code"}`}` };
-      if (out.kind === "error") return { state: "failed", why: out.reason };
-      const files = await loadArtifactFiles(db, locks.map((l) => ({ taskId, name: artifactOf(l) })));
-      const got = new Map<string, string>();
-      for (const l of locks) {
-        const file = files.get(`${taskId}/${artifactOf(l)}`);
-        const path = file ? absolute(file) : null;
-        if (!path) return { state: "failed", why: `the build task returned no ${artifactOf(l)}` };
-        got.set(l, readFileSync(path, "utf8"));
-      }
-      return { state: "passed", locks: got };
-    },
+    read: (taskId, locks) => readLockTask(db, taskId, locks, ctx.log),
     cancel: async (taskId) => { await cancelTasks(db, { ids: [taskId] }, "batch"); },
   };
   const tc = await repoToolchain(ctx.db, ctx.repo);

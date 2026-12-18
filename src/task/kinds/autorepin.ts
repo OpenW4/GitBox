@@ -1,8 +1,7 @@
 // The autorepin preset of `do` (design 7.1). A pull request that pins another tracked repository's crates to a commit of an
 // unmerged pull request is repinned, once that pull request is merged, to its merge commit; with `via <branch>`, to the first
-// commit of that branch's first-parent history that holds the merge, so nothing else of the branch comes along. The harness
-// finds the commit (the pod has no GitHub access); the session sets the revs and rebuilds Cargo.lock in its pod, and the push
-// goes through the gate like any other `do` push.
+// commit of that branch's first-parent history that holds the merge, so nothing else of the branch comes along. Here the
+// harness finds the commit; src/task/kinds/repin-run.ts sets the pins, rebuilds the lockfile and pushes, with no model.
 import { createHash } from "node:crypto";
 import type { Db } from "../../db/index.ts";
 import type { ItemKey } from "../../item/contract.ts";
@@ -14,20 +13,18 @@ import { ownerOf, slugOf } from "../../owners.ts";
 import { gh } from "../review/diff.ts";
 import { firstHolding } from "../../deps/history.ts";
 import { integrationBranches, MERGED_PRS_FIELD, mergedOf } from "../../deps/on-default.ts";
-import { repinSteps, type PrRef, type RepinTarget } from "./repin-manifest.ts";
+import type { PrRef, RepinTarget } from "./repin-manifest.ts";
 import { trackedDep } from "../../owners.ts";
 
 export { repinTarget, type RepinTarget } from "./repin-manifest.ts";
 
-/** The preset's fixed instruction (design 7.1); the harness adds the commit it found. */
-export const AUTOREPIN_INSTRUCTION = "Update the pins and rebuild the lockfile in the pod.";
 /** How long a merge may take to reach the `via` branch before the autorepin ends. */
 export const VIA_MAX_MS = 7 * 86_400_000;
 
 /** The pin: the commit to set, a wait on the upstream pull request, or why nothing is repinned. */
 export type RepinPin =
   /** `branch`: the upstream pull request's own branch in its repo; a source pinned to it is the pull request, so it is repinned too. */
-  | { state: "ready"; dep: ItemKey; commit: string; what: string; branch?: string }
+  | { state: "ready"; dep: ItemKey; commit: string; what: string; branch?: string; /** The upstream's default branch. */ main: string }
   | { state: "wait"; on: ItemKey; why: string }
   | { state: "ended"; why: string };
 
@@ -128,7 +125,7 @@ export async function repinPin(db: Db, target: RepinTarget, deps: RepinDeps = re
     return { state: "ended", why: t("The merge commit of {ref} is no longer on {base}.", { ref, base: m.base }) };
   }
   const branch = m.headRef && m.headRef !== main && m.headRef !== via && m.headRef !== m.base ? { branch: m.headRef } : {};
-  if (!via) return { state: "ready", dep, commit: sha, what: integration ? t("the merge commit of {ref}, on {base}", { ref, base: m.base }) : t("the merge commit of {ref}", { ref }), ...branch };
+  if (!via) return { state: "ready", dep, main, commit: sha, what: integration ? t("the merge commit of {ref}, on {base}", { ref, base: m.base }) : t("the merge commit of {ref}", { ref }), ...branch };
   const b = await deps.onBranch(dep, via, sha);
   if (!b.on) {
     if (m.base === via) return { state: "ended", why: t("The merge commit of {ref} is no longer on {via}.", { ref, via }) };
@@ -139,18 +136,7 @@ export async function repinPin(db: Db, target: RepinTarget, deps: RepinDeps = re
     return { state: "wait", on: dep, why: t("{ref} is merged but not on {via} yet.", { ref, via }) };
   }
   return {
-    state: "ready", dep, commit: b.first, ...branch,
+    state: "ready", dep, main, commit: b.first, ...branch,
     what: b.first === sha ? t("the merge commit of {ref}, on {via}", { ref, via }) : t("the first {via} commit that holds {ref}", { ref, via }),
   };
-}
-
-/** The instruction an autorepin's session gets once its commit is known: the fixed instruction, made exact. */
-export function autorepinInstruction(pin: Extract<RepinPin, { state: "ready" }>): string {
-  const dep = slugOf(pin.dep.repo);
-  return [
-    `Autorepin: ${AUTOREPIN_INSTRUCTION}`,
-    `The commit to pin to is ${pin.commit} (${pin.what}).`,
-    ...repinSteps(dep, pin.commit, pin.branch),
-    `Change nothing else. If the pull request pins nothing on that repository with a \`rev\`${pin.branch ? " or that branch" : ""}, change nothing and report failed, saying so.`,
-  ].join("\n");
 }

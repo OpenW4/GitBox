@@ -20,7 +20,7 @@ export type RepoGuard = { on: boolean; pipelineOn: boolean; /** The repo has the
 /** `on`: the repo's switch, with who flipped it last and when. */
 export type TrackedRepo = { name: string; on: boolean; switchedBy: string | null; switchedAt: string | null; addedBy: string | null; addedAt: string | null };
 
-export type TripRow = { stage: string; active: boolean; reason: string; evidence: string[]; trippedAt: string; clearedAt: string | null; clearedBy: string | null };
+export type TripRow = { stage: string; active: boolean; reason: string; evidence: string[]; trippedAt: string; clearedAt: string | null; clearedBy: string | null; expiresAt: string | null };
 export type LimitRow = { step: string; perDay: number | null; updatedBy: string | null; updatedAt: string | null; resetAt: string | null };
 export type AuditRow = { rowid: number; at: string; login: string; action: string; target: string | null; details: Record<string, unknown> | null };
 export type NewAudit = { login: string; action: string; target?: string | null; details?: unknown; at?: string };

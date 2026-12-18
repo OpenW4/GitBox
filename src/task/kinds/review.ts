@@ -317,7 +317,8 @@ function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], dif
     const names = (f: Finding): boolean => f.part !== undefined && targeted.has(f.part);
     return findings.filter((f) => f.blocking || names(f)).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
   }
-  return findings.map(({ part: _p, ...f }) => f);
+  const verifying = scope === "final" ? task.trigger.verify : undefined;
+  return findings.map(({ part, ...f }) => (f.blocking && part !== undefined && verifying?.includes(part) ? { ...f, part } : f));
 }
 
 function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {
@@ -416,9 +417,11 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
   const uncovered = ofIssue ? [] : uncoveredOf(raw.uncovered);
   const breaks = scope === "full" ? breaksOf(raw.breaks, input?.consumers ?? []) : [];
+  const clear = scope === "final" && Array.isArray(raw.verified_clear) ? new Set(raw.verified_clear) : new Set();
+  const verifiedClear = (task.trigger.verify ?? []).filter((n) => clear.has(n));
   const result: TaskResult = {
     summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
-    ...(breaks.length && { breaks }), ...(TYPED_SCOPES.includes(scope) && { change: changeOf(raw.change) }),
+    ...(breaks.length && { breaks }), ...(verifiedClear.length && { verifiedClear }), ...(TYPED_SCOPES.includes(scope) && { change: changeOf(raw.change) }),
   };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);

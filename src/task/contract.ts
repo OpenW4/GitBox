@@ -41,6 +41,8 @@ export function pushesOf(kind: TaskKind, scope: TaskScope | null): boolean {
 
 /** The kinds that run without a model: the harness does the work (a clean merge of the default branch). */
 export const HARNESS_KINDS: readonly TaskKind[] = ["update"];
+/** A task the harness runs without a model or a Task Runner: a harness kind, or an autorepin (src/task/kinds/repin-run.ts). */
+export const harnessTask = (t: { kind: TaskKind; trigger: { preset?: string } }): boolean => HARNESS_KINDS.includes(t.kind) || (t.kind === "do" && t.trigger.preset === "autorepin");
 
 /**
  * What a task's stage holds while it runs (the resource-aware scheduler): a workspace pod, Task Runner inference, a build pod,
@@ -79,6 +81,11 @@ export const SCOPE_SENTENCES: Partial<Record<TaskKind, string>> = {
 
 /** What started a task, kept with it (tasks.trigger). */
 export type TaskTrigger = {
+  /**
+   * `review` (final) of a fresh check (Part.verify): the parts the check reads at the head. A finding that names a target confirms
+   * it; a separate, explicit clearance can clear it (src/item/reduce.ts verifyEnds).
+   */
+  verify?: number[];
   /**
    * `fix`: the parts to make. A push `do` that answers a review's recommendation (src/commands/apply.ts): the open parts that
    * recommendation's `fix` names, which its fix-check judges (src/item/facts.ts owesCheck); `questionId` is that question.
@@ -245,7 +252,7 @@ export type FindingClass = (typeof FINDING_CLASSES)[number];
  * What stops the automatic merge rule's merge for a person's decision, whatever the finding's class: existing behaviour breaks or
  * gets worse (`regression`), a public API change the title and body do not declare (`breaking-api`), a title or body that
  * materially mismatch the code as it will merge (`pr-text`), or a possible regression the review could not settle (`unsure`). On
- * a PR a person approved it changes nothing.
+ * a PR a person approved only a `regression` stops the merge for a person's decision (Part.stop).
  */
 export const STOP_CLASSES = ["regression", "breaking-api", "pr-text", "unsure"] as const;
 export type StopClass = (typeof STOP_CLASSES)[number];
@@ -265,7 +272,7 @@ export type Placement = { upstream: string; issueIn: "upstream" | "here" };
 /**
  * `n`: the number the review's commands name it by, from the first new number its prompt gave and its place in the review's list.
  * `inPr`: a pre-merge review's finding in a file the PR's diff changes (src/task/kinds/review.ts reviewEnd). `part`: a fix-check's
- * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the automatic merge rule's merge.
+ * finding that names a part the fix targeted and did not actually make. `stop`: why it stops the merge for a person's decision (StopClass).
  */
 export type Finding = { title: string; detail: string; blocking: boolean; class?: FindingClass; why?: string; file?: string; line?: number; n?: number; placement?: Placement; inPr?: true; part?: number; severity?: Severity; stop?: StopClass };
 /**
@@ -383,6 +390,8 @@ export type TaskResult = {
    * take the head until a later review reads every file; on a PR a person approved they are filed as a follow-up at the merge.
    */
   uncovered?: string[];
+  /** Verification review: targeted parts explicitly found absent after checking the current source. */
+  verifiedClear?: number[];
   /**
    * Reviews of a pull request: what the code does by type, whatever its label says (ChangeType). The automatic merge rule merges
    * only a head whose reviews state it and find none of the three.

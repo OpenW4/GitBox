@@ -42,6 +42,7 @@ import { t } from "../i18n/index.ts";
 import { itemId, type View } from "../item/contract.ts";
 import { views as loadViews } from "../item/view.ts";
 import { partLine, partsShown, type PartsShown } from "../prstatus/status.ts";
+import { pipelineLogin } from "../github/pipeline-account.ts";
 import { commentStatuses } from "../public/status.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { DISCORD_TAKE_WAIT_MS } from "./limits.ts";
@@ -121,13 +122,13 @@ export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<str
   const out = new Map<string, Glance>();
   if (!refs.length) return out;
   const keys = refs.map((r) => ({ repo: r.repo.split("/").pop()!, number: r.number }));
-  const [shown, detail, commentIds] = await db.together(() => Promise.all([loadViews(db, keys), discordDetail(db, refs), loadStatusCommentIds(db, keys.map(itemId))]));
+  const [shown, detail, commentIds, login] = await db.together(() => Promise.all([loadViews(db, keys), discordDetail(db, refs), loadStatusCommentIds(db, keys.map(itemId)), pipelineLogin(db)]));
   for (const k of keys) {
     const key = itemId(k);
     const v = shown.get(key);
     const d = detail.get(key) ?? "status", commentId = commentIds.get(key);
     // What is posted: the public form, and the state line only as a question's recommendation.
-    const seen = v ? `${v.state}|${hash(v.question ? v.line : v.public)}|${hash(JSON.stringify([v.parts, partsShown(v)]))}|${v.question?.id ?? ""}` : "-";
+    const seen = v ? `${v.state}|${hash(v.question ? v.line : v.public)}|${hash(JSON.stringify([v.parts, partsShown(v, { login })]))}|${v.question?.id ?? ""}` : "-";
     out.set(key, { v, detail: d, commentId, sig: `${seen}|${d}|${commentId ?? ""}` });
   }
   return out;
@@ -138,7 +139,7 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
   const out = new Map<string, ItemView>();
   if (!refs.length) return out;
   const keys = refs.map((r) => ({ repo: r.repo.split("/").pop()!, number: r.number }));
-  const [g, statuses, mirror] = await Promise.all([seen ?? glances(db, refs), commentStatuses(db, refs), loadItems(db, keys, "pr")]);
+  const [g, statuses, mirror, login] = await Promise.all([seen ?? glances(db, refs), commentStatuses(db, refs), loadItems(db, keys, "pr"), pipelineLogin(db)]);
   for (const ref of refs) {
     const key = shortKey(ref);
     const status = statuses.get(key), at = g.get(key);
@@ -149,7 +150,7 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
     const view: ItemView = {
       ref, key, url: at.commentId ? `${status.url}#issuecomment-${at.commentId}` : status.url, status: statusOf(v), detail, state: v.state,
       head: v.kind === "pr" ? mirror.get(key)?.head_oid ?? "" : "",
-      result: asking && detail === "full" ? { key: "", asked: v.question!.id, parts, rec: v.line, shown: partsShown(v) } : null,
+      result: asking && detail === "full" ? { key: "", asked: v.question!.id, parts, rec: v.line, shown: partsShown(v, { login }) } : null,
     };
     // Keyed by the text the post shows: the same question asked again posts nothing, a changed one posts anew.
     if (view.result) view.result.key = `q:${hash(shortResult(view))}`;

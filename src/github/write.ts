@@ -1109,14 +1109,41 @@ export async function ghEditOwnPr(w: Writer, g: GuardedItem, exec: Exec, o: { re
   return edited.skipped.length ? { ...sent, left: edited.skipped } : sent;
 }
 
-/** Opens a PR from the pipeline's own branch; `draft` opens it as a draft. */
-export async function ghOpenPr(w: Writer, g: Grant, exec: Exec, action: string, o: { repo: string; target: string; base: string; head: string; title: string; body: string; draft?: boolean }, note: Note, details: Details = {}): Promise<ExecResult> {
+/**
+ * Opens a PR from the pipeline's own branch; `draft` opens it as a draft. `once` tells this PR apart from an earlier one on the same
+ * head branch (a reused integration branch: the car's tip).
+ */
+export async function ghOpenPr(w: Writer, g: Grant, exec: Exec, action: string, o: { repo: string; target: string; base: string; head: string; title: string; body: string; draft?: boolean; once?: string }, note: Note, details: Details = {}): Promise<ExecResult> {
   opensOwnPr(g, o.repo);
   exec = await laneExec(w, g, exec);
   const body = posted(note, o.body);
   // GitHub keeps one open PR per head and base: a resumed job's PR is the one its earlier run opened, whatever the text.
   return viaGh(w, idOf(w, g), exec, action, o.target, { ...details, text: body, ...(o.draft && { draft: true }) },
-    ["pr", "create", "--repo", `${slugOf(o.repo)}`, "--base", o.base, "--head", o.head, "--title", scrub(o.title), "--body-file", "-", ...(o.draft ? ["--draft"] : [])], body, onceKey(o.repo, o.base, o.head));
+    ["pr", "create", "--repo", `${slugOf(o.repo)}`, "--base", o.base, "--head", o.head, "--title", scrub(o.title), "--body-file", "-", ...(o.draft ? ["--draft"] : [])], body, onceKey(o.repo, o.base, o.head, ...(o.once ? [o.once] : [])));
+}
+
+/**
+ * Replaces the title and body of an integration batch PR the merge train reuses: a rebuilt car takes over the PR of the car it
+ * replaces (src/merge/train/outside.ts rebuildFrom), so the text names the car's PRs. The PR is read live first: one that is not
+ * open, whose head is not `branch` (an integration branch) on the pipeline's `fork`, or whose author is not AutoCraft is refused, so
+ * only AutoCraft's own integration PR is rewritten. Under the grant of the car's push.
+ */
+export async function ghEditBatchPr(w: Writer, g: Grant, exec: Exec, o: { repo: string; number: number; branch: string; fork: string; title: string; body: string }, note: Note, details: Details = {}): Promise<ExecResult> {
+  opensOwnPr(g, o.repo);
+  exec = await laneExec(w, g, exec);
+  const ref = refOf(o.repo, o.number);
+  const refuse = (why: string): ExecResult => ({ code: 1, stdout: "", stderr: `${ref}: ${why}, so its text is not rewritten`, sent: false });
+  if (!/^integration-[A-Za-z0-9._-]+$/.test(o.branch)) return refuse(`${o.branch} is not an integration branch`);
+  const read = await exec("gh", ["api", `repos/${slugOf(o.repo)}/pulls/${o.number}`]);
+  if (read.code !== 0) return read;
+  let pr: { state?: string; user?: { login?: string } | null; head?: { ref?: string; repo?: { full_name?: string } | null } | null };
+  try { pr = JSON.parse(read.stdout) as typeof pr; } catch { return refuse("GitHub's answer for the pull request is not JSON"); }
+  if (pr.state !== "open") return refuse("it is not open");
+  if (pr.head?.ref !== o.branch || pr.head.repo?.full_name?.toLowerCase() !== o.fork.toLowerCase()) return refuse(`its head is not ${o.fork}:${o.branch}`);
+  if (!(await ownLoginTest(w.db, o.repo))(pr.user?.login ?? null)) return refuse(`its author ${pr.user?.login ?? "(unknown)"} is not AutoCraft`);
+  const body = posted(note, o.body), title = scrub(o.title);
+  return viaGh(w, idOf(w, g), exec, "batch-pr-edit", ref, { ...details, title, text: body },
+    ["pr", "edit", String(o.number), "--repo", `${slugOf(o.repo)}`, "--title", title, "--body-file", "-"], body);
 }
 
 export async function ghClosePr(w: Writer, g: Grant, exec: Exec, o: { repo: string; number: number }, note: Note, text: string, details: Details = {}): Promise<ExecResult> {

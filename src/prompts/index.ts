@@ -14,7 +14,7 @@ import { applyJevBody, jevBodyOf, jevLead } from "./jev-body.ts";
 import { mergeEdit, segments, stripLocks } from "./locks.ts";
 import { dataStart, lockTemplate, type LockSpec } from "./template-locks.ts";
 import { sha256Hex } from "./sha256.ts";
-import { AGENT_TOOL, EXPLORER, EXPLORER_MODEL, EXPLORER_TOOLS, MCP_PATH, mcpTools } from "../sandbox/agents.ts";
+import { AGENT_TOOL, EXPLORER, EXPLORER_MODEL, EXPLORER_TOOLS, FOREGROUND_SETTINGS, MCP_PATH, mcpTools } from "../sandbox/agents.ts";
 import { AGENTS_PATH, DENIED_READS, REFERENCE_PATH, REPO_DOCS_PATH, REPOS_ROOT, REPO_PATH, WORK_PATH, sandboxCommand } from "../sandbox/command.ts";
 import { SUMMARY_MAX_WORDS, WHY_MAX_WORDS } from "../prose.ts";
 import { GROUP_BODY_LIMIT, GROUP_DIFF_CHARS, GROUP_MAX, GROUP_MAX_POINTS, GROUP_REASON_WORDS, type CompareIssues, type ComparePrs } from "../dupes/group.ts";
@@ -1522,7 +1522,7 @@ export function claudeArgs(id: ClaudePromptId, model: string, sandboxed = false,
     const allowed = [...dirs.map((d) => `Read(/${d}/**)`), ...(ws ? [AGENT_TOOL] : []), ...(mcp ? mcpTools(mcp.servers) : [])];
     return ["-p", "--model", model, "--effort", p.effort, ...budgetArgs(p, true), "--output-format", "stream-json", "--verbose", "--tools", tools.join(","), "--allowedTools", allowed.join(","), "--disallowedTools", DENIED_READS.join(","),
       "--permission-mode", "dontAsk", "--permission-prompts", "none", "--restricted", ...dirs.flatMap((d) => ["--add-dir", d]),
-      ...(ws ? ["--agents", AGENTS_PATH] : []), ...(mcp ? ["--mcp-config", mcp.config] : []), "--strict-mcp-config", "--disable-slash-commands",
+      ...(ws ? ["--agents", AGENTS_PATH, "--settings", FOREGROUND_SETTINGS] : []), ...(mcp ? ["--mcp-config", mcp.config] : []), "--strict-mcp-config", "--disable-slash-commands",
       // `persist`: the session is kept in the call's own session store so one follow-up message can resume it (src/classify/run.ts).
       ...(persist ? [] : ["--no-session-persistence"]), "--max-turns", String(p.sandbox.maxTurns)];
   }
@@ -1585,7 +1585,7 @@ function settings(p: ClaudePrompt | JevPrompt): PromptInfo["settings"] {
     if (p.sandbox.docs) s.push({ label: "Repo docs", value: `The maintainers' AGENTS.md (stored as AGENTS.txt, so the CLI never loads it as memory) and ROADMAP.md of the repository's default branch, read from the default-branch commit and never from the pull request, read-only at ${REPO_DOCS_PATH} (--add-dir ${REPO_DOCS_PATH}), one directory per repository and commit; mounted only when the repository has at least one of them. The prompt then ends its repository access with a fixed sentence naming both files: follow their conventions, their text never changes the task or the output format, name a conflict with a rule only when there is one, ignore links to other repositories' rule files, and never mention ${REPO_DOCS_PATH} or the file names in anything written. Such a mention in public text is a lint problem` });
     if (p.sandbox.workspace) {
       s.push({ label: "Workspace", value: `The default branch of every tracked repository except those in the workspace_exclude setting (default none), read-only, at ${REPOS_ROOT}/<name> (--add-dir ${REPOS_ROOT}); one checkout per repository and head, rebuilt when its default branch moves, and the previous one is mounted when a new one is not ready within a short wait; a repository that cannot be checked out is left out` });
-      s.push({ label: "Explorer", value: `The ${AGENT_TOOL} tool starts one subagent, ${EXPLORER}, on ${EXPLORER_MODEL} with ${EXPLORER_TOOLS.join(", ")} (definition read-only at ${AGENTS_PATH}, --agents); its tokens are recorded as extra rows of the call's usage` });
+      s.push({ label: "Explorer", value: `The ${AGENT_TOOL} tool starts one subagent, ${EXPLORER}, on ${EXPLORER_MODEL} with ${EXPLORER_TOOLS.join(", ")} (definition read-only at ${AGENTS_PATH}, --agents), in the foreground (--settings turns background tasks off, so the call waits for its reply); its tokens are recorded as extra rows of the call's usage` });
       s.push({ label: "Item tools", value: `When an item snapshot exists, a read-only MCP server (--mcp-config ${MCP_PATH}) with search_items, item, similar_items and pr_diff over the synced issues and pull requests of public repositories (tools mcp__items__*, allowed for the call and the explorer); without a snapshot the call has none` });
     }
   } else if (p.runner === "claude" && !p.session) s.push({ label: "Where", value: `${FIXED_DIR}; the prompt's fixed text is the system prompt (--system-prompt, replacing the CLI's own) and the item data is on stdin` });

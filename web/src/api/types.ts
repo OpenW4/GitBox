@@ -318,6 +318,10 @@ export interface DiscordChannel {
   review: boolean;
   /** `/autocraft runner setup` and `connect` are allowed here: members with an allowed role connect their own restricted Task Runner (threads count under it). */
   runner: boolean;
+  /** The operators' control panel is pinned here: repos needing attention, open decisions per maintainer, and per-repo break and AutoCraft controls. */
+  command: boolean;
+  /** The health-check status board is kept here: one message lists the checks that are not ok, and failures and recoveries are posted. Staff see it; nothing pings. */
+  alerts: boolean;
   /** Tracked repo whose new-issue page the bot's "File a new issue" button opens; null uses the top search result's repo. */
   defaultRepo: string | null;
   /** Name of the category the channel sits in; null when it has none. The list arrives in Discord's sidebar order. */

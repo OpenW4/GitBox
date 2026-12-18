@@ -17,6 +17,7 @@ import type { FindingClass, TaskSpec } from "../../task/contract.ts";
 
 export { ciMedianMsOf, ciTimesMsOf, medianMs, p95Ms } from "./ci-duration.ts";
 export { ciReadRows, type CiReadRow } from "./ci-read.ts";
+export { openDecisions, type DecisionLogin, type DecisionRepo, type OpenDecisions } from "./decisions.ts";
 export { CONTEXT_PARTS, readFactsContext, type ContextPart, type ContextRows, type ExtraRead, type PartRead } from "./facts-context.ts";
 export { addFactsRows, emptyFactsRows, factsColumns, FACTS_CHUNK, loadFactsRows, type FactsRows } from "./facts-query.ts";
 /** A query another statement reads as one of its columns (kx.readColumns, readFactsContext `carry`). */

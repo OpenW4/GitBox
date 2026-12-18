@@ -50,7 +50,7 @@ export function DiscordView(_: ViewProps) {
   const api = useApi();
   const write = useWrite();
   const [showAll, setShowAll] = useRememberedOpen("discord-channels");
-  const inUse = data ? data.channels.filter((c) => c.watched || c.review || c.runner || c.defaultRepo !== null) : [];
+  const inUse = data ? data.channels.filter((c) => c.watched || c.review || c.runner || c.command || c.alerts || c.defaultRepo !== null) : [];
   const shown = data ? (showAll ? data.channels : inUse) : [];
   const guilds = [...new Set(shown.map((c) => c.guildId))];
   return (
@@ -70,7 +70,7 @@ export function DiscordView(_: ViewProps) {
           </Block>
           <Block className="mt-4" title="Channels" aside={t("{watched} watched, {review} review", { watched: data.channels.filter((c) => c.watched).length, review: data.channels.filter((c) => c.review).length })} flush>
             {data.channels.length === 0 && <div className="px-4 py-3 text-sm text-ink/55">The bot has reported no channels.</div>}
-            {data.channels.length > 0 && !showAll && inUse.length === 0 && <div className="px-4 py-3 text-sm text-ink/55">{t("No channel is watched, a review channel, allows Task Runners or has a default repo.")}</div>}
+            {data.channels.length > 0 && !showAll && inUse.length === 0 && <div className="px-4 py-3 text-sm text-ink/55">{t("No channel is watched, a review channel, allows Task Runners, keeps a status board or has a default repo.")}</div>}
             <div id="discord-channel-list">
             {guilds.map((g) => (
               <GuildSection key={`${g}:${showAll}`} guildId={g} name={data.channels.find((c) => c.guildId === g)?.guildName ?? "Server"} count={data.channels.filter((c) => c.guildId === g).length} defaultOpen={!showAll}>
@@ -107,6 +107,14 @@ export function DiscordView(_: ViewProps) {
                       <span className="inline-flex items-center gap-x-5">
                         <span className="text-2xs text-ink/70" aria-hidden="true">{t("Task Runner")}</span>
                         <Switch on={c.runner} label={t("Task Runners connect in #{name}", { name: c.name ?? c.channelId })} busy={write.busy === `runner:${c.channelId}`} onChange={(on) => void write.run(`runner:${c.channelId}`, () => api.discord.setChannelRunner(c.channelId, on)).then(() => refetch())} />
+                      </span>
+                      <span className="inline-flex items-center gap-x-5">
+                        <span className="text-2xs text-ink/70" aria-hidden="true">{t("Control panel")}</span>
+                        <Switch on={c.command} label={t("Control panel in #{name}", { name: c.name ?? c.channelId })} busy={write.busy === `command:${c.channelId}`} onChange={(on) => void write.run(`command:${c.channelId}`, () => api.discord.setChannelCommand(c.channelId, on)).then(() => refetch())} />
+                      </span>
+                      <span className="inline-flex items-center gap-x-5">
+                        <span className="text-2xs text-ink/70" aria-hidden="true">{t("Status board")}</span>
+                        <Switch on={c.alerts} label={t("Status board in #{name}", { name: c.name ?? c.channelId })} busy={write.busy === `alerts:${c.channelId}`} onChange={(on) => void write.run(`alerts:${c.channelId}`, () => api.discord.setChannelAlerts(c.channelId, on)).then(() => refetch())} />
                       </span>
                     </li>
                     </Fragment>

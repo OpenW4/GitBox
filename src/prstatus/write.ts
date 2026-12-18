@@ -17,6 +17,7 @@ import { ghComment, ghEditComment, type Writer } from "../github/write.ts";
 import { envVar } from "../env.ts";
 import { isCounted } from "../github/counted.ts";
 import { isFenced } from "../db/fence.ts";
+import { pipelineLogin } from "../github/pipeline-account.ts";
 import { applyLocal, type CommentInsert } from "../data/mirror/index.ts";
 import { AUTO_RULE, itemId, type ItemKey, type View } from "../item/contract.ts";
 import { view, views } from "../item/view.ts";
@@ -40,7 +41,7 @@ export async function statusFor(db: Db, item: ItemKey, now?: string): Promise<Re
 }
 
 async function statusOf(db: Db, v: View, _now?: string): Promise<ReturnType<typeof statusText>> {
-  return statusWith(v, await shownSlug(db));
+  return statusWith(v, await shownSlug(db), await pipelineLogin(db));
 }
 
 /** The name the comment tells people to type: one read for a whole pass. */
@@ -48,8 +49,8 @@ async function shownSlug(db: Db): Promise<string | null> {
   return shownMention(appSlug(), await mentionName(db));
 }
 
-const statusWith = (v: View, slug: string | null): ReturnType<typeof statusText> =>
-  statusText(v, { slug, base: envVar("BASE_URL")?.replace(/\/+$/, "") || null });
+const statusWith = (v: View, slug: string | null, login: string): ReturnType<typeof statusText> =>
+  statusText(v, { slug, login, base: envVar("BASE_URL")?.replace(/\/+$/, "") || null });
 
 /** Candidates whose views one call of `views` builds. */
 const STATUS_CHUNK = 200;
@@ -69,6 +70,7 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
   const room = all.some((c) => c.line === null) ? await firstPostRoom(db, at) : 0;
   const candidates = room > 0 ? all : all.filter((c) => c.line !== null);
   const slug = candidates.length ? await shownSlug(db) : null;
+  const login = candidates.length ? await pipelineLogin(db) : "";
   for (let i = 0; i < candidates.length; i += STATUS_CHUNK) {
     const part = candidates.slice(i, i + STATUS_CHUNK);
     const shown = await views(db, part.map((c) => c.item), { now: at });
@@ -82,7 +84,7 @@ export async function queueStatusEffects(db: Db, at: string, o: { changedSince?:
         const g = guards.get(v.item.repo);
         if (!g?.on || !g.pipelineOn) continue;
       }
-      const s = statusWith(v, slug);
+      const s = statusWith(v, slug, login);
       if (line === s.line) continue;
       const person = byPerson(v.people.startedBy) || byPerson(v.people.approvedBy);
       // What the writer needs of the item goes with the comment, so the send reads no item state.

@@ -45,6 +45,11 @@ export type ApplyContext = {
   replyRef?: string;
   /** The event key of the command or answer being applied: kept in the trigger of each task it asks for (TaskTrigger.said). */
   said?: string;
+  /**
+   * The written reason a merge gives over a blocker a fresh check confirmed (Part.verify): the person's message text, which must
+   * say more than the command (reasonGiven). Absent: no reason.
+   */
+  reason?: string;
   /** The links the item waits on (LinkFacts.waitsOn), with the head a pin was read at: what an `ignore` names. */
   linked?: readonly Linked[];
   /** The pins not on their repo's default branch (LinkFacts.offDefault): what an `ignore <repo>@<commit>` names. */
@@ -251,6 +256,11 @@ function repinOf(target: string | null, tracked: readonly string[] | undefined):
 const isRepin = (s: Pick<TaskSpec, "kind" | "trigger">): boolean => s.kind === "do" && s.trigger.preset === "autorepin";
 const listOf = (ns: readonly number[]): string => (ns.length === 1 ? String(ns[0]) : `${ns.slice(0, -1).join(", ")} and ${ns.at(-1)}`);
 const isOpen = (p: Part): boolean => p.state === "planned" || p.state === "listed";
+/** A blocker with a class a fresh check decides before a person may merge it as is or drop it (Part.verify). */
+export const verifiedClass = (p: Pick<Part, "blocking" | "class">): boolean => p.blocking && (p.class === "regression" || p.class === "security" || p.class === "data-loss");
+/** The fewest words a written reason has: a bare `merge` gives none. */
+const REASON_WORDS = 5;
+export const reasonGiven = (text: string | undefined): boolean => !!text && text.trim().split(/\s+/).length >= REASON_WORDS;
 
 /** The parts a part reference names: its number, or words of its title among the open parts. */
 function partNamed(row: ItemRow, part: number | string): Part[] {
@@ -309,6 +319,7 @@ export function applicable(row: ItemRow, commands: Command[], linked: readonly L
         if (!found.length) return no(typeof c.part === "number" ? t("{ref} has no part {n}.", { ref, n: c.part }) : t("No open part of {ref} matches “{words}”.", { ref, words: c.part }));
         if (found.length > 1) return no(t("“{words}” names parts {parts} of {ref}: drop them by number.", { ref, words: String(c.part), parts: listOf(found.map((p) => p.n)) }));
         if (found[0]!.state === "fixed") return no(t("Part {n} of {ref} is fixed already.", { ref, n: found[0]!.n }));
+        if (found[0]!.verify?.verdict === "confirmed") return no(t("Part {n} of {ref} is confirmed by a fresh check: fix it, or merge with a written reason.", { ref, n: found[0]!.n }));
         break;
       }
       case "resume":
@@ -663,6 +674,20 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
       case "drop": {
         const [p] = partNamed(r, c.part);
         if (!p || p.state === "fixed") break;
+        // A classed blocker is dropped only once a fresh review of the head has read it (Part.verify): that review drops it, or confirms it.
+        if (verifiedClass(p) && p.verify === undefined) {
+          p.verify = { want: "drop", head: o.head ?? r.acceptedHead ?? "", by: by.login, at: by.at };
+          lines.push(t("Part {n} is a {class} blocker: a fresh review of the head decides before it is dropped.", { n: p.n, class: p.class! }));
+          break;
+        }
+        if (p.verify?.verdict === "confirmed") {
+          lines.push(t("Part {n} is confirmed by a fresh check: it is fixed, or merged with a written reason, not dropped.", { n: p.n }));
+          break;
+        }
+        if (p.verify && p.state !== "dropped") {
+          lines.push(t("Part {n} is a {class} blocker: a fresh review of the head decides before it is dropped.", { n: p.n, class: p.class! }));
+          break;
+        }
         p.state = "dropped";
         p.droppedBy = by.login;
         p.droppedAt = by.at;
@@ -838,6 +863,30 @@ export function applyCommands(row: ItemRow, commands: Command[], sender: By, o: 
   if (r.droppedWork?.length && by.login !== AUTO_RULE && (answersDropped || list.some(endsDropped))) {
     r.droppedWork = null;
     lines.push(t("The merge no longer waits for the work that did not run."));
+  }
+  // A merge in answer to a stop's question accepts the stopping parts it leaves listed (Part.accepted), so the question does not come
+  // back for them; a later review's new stop asks again. A part the answer plans for fixing is not accepted.
+  const stopRule = o.question?.cause.kind === "decision" ? o.question.cause.rule : undefined;
+  if ((stopRule === "auto-stop" || stopRule === "regression") && by.login !== AUTO_RULE && answersQuestion(commands) && list.some((c) => c.word === "merge")) {
+    for (const p of r.parts) {
+      if (p.stop === undefined || p.state !== "listed" || p.accepted || p.verify) continue;
+      // A classed blocker a person merges as is is checked afresh first (Part.verify); the others are accepted now.
+      if (verifiedClass(p)) p.verify = { want: "accept", head: o.head ?? r.acceptedHead ?? "", by: by.login, at: by.at };
+      else p.accepted = { login: by.login, at: by.at };
+    }
+  }
+  // A merge over a blocker a fresh check confirmed (Part.verify) needs a written reason: with one, the merge goes on and the reason is
+  // kept on the part; without one the part still holds the merge, and the line says so.
+  const confirmed = r.parts.filter((p) => p.verify?.verdict === "confirmed" && p.accepted === undefined && p.state === "listed");
+  if (confirmed.length && by.login !== AUTO_RULE && list.some((c) => c.word === "merge")) {
+    // The reason is the words after the command: a leading mention and `merge` or `yes` are not part of it.
+    const reason = (o.reason ?? "").trim().replace(/^(?:@\S+\s+)?(?:merge|yes)\b[:,.\s-]*/i, "");
+    if (reasonGiven(reason)) {
+      for (const p of confirmed) p.accepted = { login: by.login, at: by.at, reason };
+      lines.push(t("Merged over the fresh check's finding in part {parts} with {login}'s written reason.", { parts: listOf(confirmed.map((p) => p.n)), login: by.login }));
+    } else {
+      lines.push(t("Part {n} is confirmed by a fresh check: the merge waits for a person with write access to merge it with a written reason on this pull request.", { n: confirmed[0]!.n }));
+    }
   }
   // Set after the loop: a merge in the same message ("fix-up and merge") starts its goal after the fix-up. An item approved for
   // merge plans the review's blocking and recommended findings anyway (reduce.ts addFindings), and the rest are follow-ups.

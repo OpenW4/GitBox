@@ -68,6 +68,8 @@ export type Call = {
   showModal(modal: { custom_id: string; title: string; components: unknown[] }): Promise<void>;
   /** For handlers added with `immediate`: answers with a message only the caller sees. */
   reply(body: { content: string; components?: unknown[] }): Promise<void>;
+  /** For handlers added with `immediate` on a button or select: replaces the message it is on (an ephemeral view updates in place). */
+  update(body: { content: string; components?: unknown[] }): Promise<void>;
   /** For handlers added with `immediate`: shows "thinking" so `edit` can answer later. */
   defer(): Promise<void>;
 };
@@ -177,7 +179,7 @@ export class Interactions {
     const find = this.#completers.get(key);
     if (!find) return;
     try {
-      const call = { interaction: i, userId: i.member?.user?.id ?? i.user?.id ?? null, userName: null, option: () => undefined, targetText: () => undefined, edit: async () => {}, fields: () => ({}), files: () => ({}), values: () => [], ack: async () => {}, showModal: async () => {}, reply: async () => {}, defer: async () => {},
+      const call = { interaction: i, userId: i.member?.user?.id ?? i.user?.id ?? null, userName: null, option: () => undefined, targetText: () => undefined, edit: async () => {}, fields: () => ({}), files: () => ({}), values: () => [], ack: async () => {}, showModal: async () => {}, reply: async () => {}, update: async () => {}, defer: async () => {},
         focused: () => { const o = opts.find((x) => x.focused); return o ? { name: o.name, value: typeof o.value === "string" ? o.value : "" } : undefined; } } as Call;
       await this.#rest.interactionCallback(i.id, i.token, 8, { choices: (await find(call)).slice(0, 25) });
     } catch (e) {
@@ -222,6 +224,7 @@ export class Interactions {
         ack: async () => { answered = true; await this.#rest.interactionCallback(i.id, i.token, 6); },
         showModal: async (m) => { answered = true; await this.#rest.interactionCallback(i.id, i.token, 9, m); },
         reply: async (b) => { answered = true; await this.#rest.interactionCallback(i.id, i.token, 4, { ...b, ephemeral: true }); },
+        update: async (b) => { answered = true; await this.#rest.interactionCallback(i.id, i.token, 7, b); },
         defer: async () => { answered = true; await this.#rest.interactionCallback(i.id, i.token, 5, { ephemeral: true }); },
       };
       try {

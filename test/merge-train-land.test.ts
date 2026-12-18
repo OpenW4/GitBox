@@ -10,16 +10,16 @@ import { Transient } from "../src/mirror.ts";
 import { exec as realExec, type Exec } from "../src/github/exec.ts";
 import { EMPTY_TREE } from "../src/github/git.ts";
 import { BatchGit } from "../src/merge/batch-git.ts";
-import { loadOutsideSeen, loadTrain, openBurst, recordEjections, saveMainMark, saveOutsideSeen, updateCars } from "../src/data/merge/train.ts";
+import { loadOutsideHistory, loadOutsideSeen, loadTrain, openBurst, recordEjections, saveMainMark, saveOutsideSeen, updateCars, type OutsidePush } from "../src/data/merge/train.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { land, landedAlready, planLanding } from "../src/merge/train/land.ts";
 import { loadMergeCheck, saveMergeCheck } from "../src/data/merge/checks.ts";
-import { handleOutside, isOutsidePush, outsideSettle, stranded } from "../src/merge/train/outside.ts";
+import { handleOutside, isOutsidePush, outsideCap, outsideSettle, stranded, withOutsidePush } from "../src/merge/train/outside.ts";
 import { newFailures, outsideFailures } from "../src/merge/train/redmain.ts";
 import { leftQueue, repinFailed, startPending, trainPass } from "../src/merge/train/pass.ts";
 import { CAR_FIX_NOTE, NOT_GRANTED, TIP_MISSING } from "../src/merge/train/ci.ts";
 import { startLayers } from "../src/merge/train/failure.ts";
-import { CAR_PUBLISH_TRIES, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../src/stages/registry.ts";
+import { CAR_PUBLISH_TRIES, OUTSIDE_HISTORY_MAX, OUTSIDE_HOLD_MAX_MS, OUTSIDE_QUIET_MIN_MS, OUTSIDE_REBUILD_WINDOW_MS, OUTSIDE_REBUILDS_MAX, OUTSIDE_SETTLE_MAX_MS, OUTSIDE_SETTLE_MS } from "../src/stages/registry.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import type { BuildInput } from "../src/merge/train/build.ts";
 import type { Car, CarCi, PassCtx, Train, Waiting } from "../src/merge/train/types.ts";
@@ -72,7 +72,7 @@ async function world() {
   const commit = async (msg: string, ...parents: string[]) => (await git.must(["commit-tree", EMPTY_TREE, ...parents.flatMap((p) => ["-p", p]), "-m", msg], { env: who })).trim();
   const remoteMain = async () => (await realExec("git", ["--git-dir", remote, "rev-parse", "refs/heads/main"])).stdout.trim();
   const pushMain = async (sha: string) => { const r = await exec("git", ["-c", `safe.bareRepository=explicit`, "push", "--quiet", "--force", "https://github.com/storytold/app.git", `${sha}:refs/heads/main`], { env: { GIT_DIR: git.dir } }); assert.equal(r.code, 0, r.stderr); };
-  return { db, git, exec, commit, remoteMain, pushMain };
+  return { db, dbPath: join(dir, "db.sqlite"), git, exec, commit, remoteMain, pushMain };
 }
 
 /** PRs queued at their heads, as the item core keeps them while they ride in a car. */
@@ -491,15 +491,25 @@ test("a held PR leaves its built car on the next pass: the car and those above a
   const { m0, cars, waiting, heads } = await twoCars(w);
   await hold(w.db, 1);
   const { ci, calls } = fakeCi();
+  // GitHub's open PR of a reused branch is the old car's: the start adopts it.
+  const start = ci.start;
+  ci.start = async (car) => {
+    const i = cars.findIndex((c) => c.branch === car.branch);
+    return i < 0 ? await start(car) : { ok: true, pr: { number: 901 + i, url: `https://github.com/storytold/app/pull/${901 + i}` }, fork: "storytold/app", at: T0 };
+  };
   const events: MergeEvent[] = [];
   const built: BuildInput[] = [];
   // The pass's queue: the held PR is no longer in it.
   const ctx = { ...ctxOf(w, waiting.filter((x) => x.item.number !== 1), heads, ci, events), params: { layer: 4, runs: 4 } as PassCtx["params"] };
   const after = await leftQueue(ctx, await loadTrain(w.db, REPO), { build: buildOf(w, built) as never, who: { name: "t", email: "t@example.com" } });
 
-  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car).sort(), cars.map((c) => c.id).sort(), "both old cars are closed");
-  const old = await w.db.k.selectFrom("merge_batches").select(["state", "rebuild_reason"]).where("id", "in", cars.map((c) => c.id)).execute();
+  // The rebuilt car of PR 2 takes over its old car's branch and PR: only the car that disappears has its PR closed.
+  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [cars[0]!.id], "only the held PR's car is closed");
+  assert.ok(calls.some((c) => c.op === "cancel" && c.car === cars[1]!.id), "the taken-over car's runs are cancelled");
+  assert.equal(after.cars[0]!.branch, cars[1]!.branch, "the rebuilt car pushes to the old car's branch");
+  const old = await w.db.k.selectFrom("merge_batches").select(["state", "rebuild_reason", "branch_gone"]).where("id", "in", cars.map((c) => c.id)).orderBy("id").execute();
   assert.ok(old.every((r) => r.state === "superseded" && r.rebuild_reason === "left"), "they are superseded as rebuilt because a PR left");
+  assert.deepEqual(old.map((r) => r.branch_gone), [0, 1], "the taken-over car handed its branch over, so the sweep leaves its PR; the other is swept");
   assert.deepEqual(after.cars.map((c) => c.members.map((m) => m.number)), [[2]], "the PR above rides on without the held one");
   assert.equal(after.cars[0]!.base, m0, "rebuilt from the held PR's car");
   assert.equal(after.cars[0]!.state, "open", "its CI started");
@@ -707,7 +717,7 @@ test("a paused PR that is then held still leaves its car, and the cars above are
   assert.equal(paused.size, 0, "the hold cleared the pause mark");
   const ctx = { ...ctxOf(w, waiting.filter((x) => x.item.number !== 1), heads, ci, events), params: { layer: 4, runs: 4 } as PassCtx["params"], paused };
   const after = await leftQueue(ctx, await loadTrain(w.db, REPO), { build: buildOf(w) as never, who: { name: "t", email: "t@example.com" } });
-  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car).sort(), cars.map((c) => c.id).sort(), "both old cars are closed");
+  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [cars[0]!.id], "the held PR's car is closed; the rebuilt car takes over the other's PR");
   const old = await w.db.k.selectFrom("merge_batches").select(["state", "rebuild_reason"]).where("id", "in", cars.map((c) => c.id)).execute();
   assert.ok(old.every((r) => r.state === "superseded" && r.rebuild_reason === "left"));
   assert.deepEqual(after.cars.map((c) => c.members.map((m) => m.number)), [[2]], "the PR above rides on without the held one");
@@ -1083,7 +1093,7 @@ test("an outside push whose head cannot be fetched keeps the old mark, and a tra
   await w.db.close();
 });
 
-test("an outside push cancels the cars and rebuilds every queued PR on the new head as one layered batch, started at once", async () => {
+test("an outside push cancels the cars and rebuilds every queued PR on the new head as one layered batch on the old cars' PRs, started at once", async () => {
   const w = await world();
   const { m0, cars, waiting, heads } = await twoCars(w);
   const outside = await w.commit("someone else's push", m0);
@@ -1103,13 +1113,14 @@ test("an outside push cancels the cars and rebuilds every queued PR on the new h
   assert.equal(await isOutsidePush(ctx, train, cars[0]!.tip), false, "a car's own tip is the train's landing, not an outside push");
   const after = await handleOutside(ctx, train, outside, { build: build as never, who: { name: "t", email: "t@example.com" } });
 
-  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car).sort(), cars.map((c) => c.id).sort(), "both old cars are closed");
+  assert.deepEqual(calls.filter((c) => c.op === "close").map((c) => c.car), [cars[1]!.id], "the car that disappears is closed; the rebuilt car takes over the other");
   const old = await w.db.k.selectFrom("merge_batches").select(["id", "state", "rebuild_reason"]).where("id", "in", cars.map((c) => c.id)).execute();
   assert.ok(old.every((r) => r.state === "superseded"));
   assert.ok(old.every((r) => r.rebuild_reason === "outside"), "the Overview counts them as rebuilt for a push outside the queue");
   assert.equal(built[0]!.base, outside, "the rebuild starts on the new head");
   assert.deepEqual(after.cars.map((c) => c.members.map((m) => m.number)), [[1]]);
   assert.equal(after.cars[0]!.base, outside);
+  assert.equal(after.cars[0]!.branch, cars[0]!.branch, "on the old car's branch and PR");
   assert.equal(after.cars[0]!.state, "open", "its CI started at once");
   assert.ok(calls.some((c) => c.op === "start" && c.car === after.cars[0]!.id));
   assert.deepEqual(events.filter((e) => e.kind === "left-car").map((e) => e.item.number), [2]);
@@ -1149,6 +1160,175 @@ test("a burst of outside pushes is rebuilt on once, after the default branch sto
   }
   assert.ok(rebuiltAt !== null && rebuiltAt > start, "a push after an accepted head waits its own quiet time");
   assert.ok(rebuiltAt - start <= OUTSIDE_SETTLE_MAX_MS + 2 * min, "a stream of pushes is not waited on much past the bound");
+  await w.db.close();
+});
+
+test("after the cap's rebuilds within its window, an outside push waits until its head has been quiet, and the wait lifts then", () => {
+  const t0 = Date.parse(T0);
+  const at = (ms: number) => new Date(t0 + ms);
+  const ciMs = 40 * 60_000;
+  const rebuilds = (n: number, ago: number) => Array.from({ length: n }, (_, i) => at(-ago - i * 60_000).toISOString());
+  assert.equal(outsideCap({ rebuilds: rebuilds(OUTSIDE_REBUILDS_MAX - 1, 0) }, T0, ciMs, at(0)), null, "under the cap: no wait");
+  assert.equal(outsideCap({ rebuilds: rebuilds(OUTSIDE_REBUILDS_MAX, OUTSIDE_REBUILD_WINDOW_MS) }, T0, ciMs, at(0)), null, "rebuilds past the window do not count");
+  const capped = { rebuilds: rebuilds(OUTSIDE_REBUILDS_MAX, 0) };
+  const until = outsideCap(capped, T0, ciMs, at(60_000));
+  assert.ok(until !== null && Date.parse(until) >= t0 + OUTSIDE_QUIET_MIN_MS, "capped: waits at least the quiet minimum from when the head was first seen");
+  assert.equal(outsideCap(capped, T0, ciMs, new Date(until!)), null, "lifts once the head has been quiet that long");
+});
+
+/**
+ * The outside push settle as a pass runs it, in a job of its own: the pass records the head first, then settles the series, and both
+ * are stored in merge_repo_state.
+ */
+async function settleAt(db: Db, head: string, at: Date, ciMs: number) {
+  const history = withOutsidePush(await loadOutsideHistory(db, REPO), head, at);
+  const r = outsideSettle(await loadOutsideSeen(db, REPO), head, at, ciMs, history);
+  await saveOutsideSeen(db, REPO, r.seen, at.toISOString(), history);
+  return r;
+}
+
+test("while the default branch moves faster than its CI, a push is not rebuilt on at the usual quiet time, and the hold is longer than usual", async () => {
+  const at = (ms: number) => new Date(Date.parse(T0) + ms);
+  const min = 60_000;
+  const ciMs = 30 * min;
+  const w = await world();
+  // Pushes ten minutes apart: the gap is known from the third push on, so the third is held longer than the usual quiet time.
+  await settleAt(w.db, "h1", at(10 * min), ciMs);
+  await settleAt(w.db, "h2", at(20 * min), ciMs);
+  const third = await settleAt(w.db, "h3", at(30 * min), ciMs);
+  assert.ok(third.until, "the third push waits");
+  assert.ok(third.fast !== null, "the hold adapts to the gap");
+  assert.equal((await settleAt(w.db, "h3", at(33 * min), ciMs)).until, third.until, "still held at the usual quiet time after the push");
+  const usual = outsideSettle(null, "h3", at(30 * min));
+  assert.ok(Date.parse(third.until!) > Date.parse(usual.until!), "held longer than the usual quiet time");
+  assert.equal((await settleAt(w.db, "h3", new Date(Date.parse(third.until!)), ciMs)).until, null, "rebuilt once the quiet time passes with no new push");
+  await w.db.close();
+});
+
+test("an eligible outside rebuild stays eligible on its own head, and a new head waits its own quiet time within the bound", async () => {
+  const at = (ms: number) => new Date(Date.parse(T0) + ms);
+  const min = 60_000;
+  const ciMs = 30 * min;
+  const w = await world();
+  await settleAt(w.db, "h1", at(0), ciMs);
+  await settleAt(w.db, "h2", at(10 * min), ciMs);
+  const eligible = await settleAt(w.db, "h2", at(10 * min + OUTSIDE_SETTLE_MS), ciMs);
+  assert.equal(eligible.until, null, "the old head became eligible");
+  // No saveMainMark: the eligible pass could not finish its rebuild.
+  assert.equal((await loadOutsideSeen(w.db, REPO))?.ready, true, "eligibility survives the next pass");
+  const again = await settleAt(w.db, "h2", at(12 * min + OUTSIDE_SETTLE_MS), ciMs);
+  assert.equal(again.until, null, "a failed rebuild retries at once on the same head");
+  const retry = await settleAt(w.db, "h3", at(16 * min), ciMs);
+  assert.ok(retry.fast !== null, "the newer head starts an adaptive wait");
+  assert.ok(retry.until, "the new head waits its own quiet time");
+  assert.ok(Date.parse(retry.until!) <= Date.parse(at(0).toISOString()) + 60 * min, "within the series' bound");
+  assert.equal(retry.seen.head, "h3");
+  assert.equal(retry.seen.ready, undefined, "the readiness of the old head is not carried over");
+  await saveMainMark(w.db, REPO, { sha: "h3", by: "train", at: at(16 * min).toISOString() });
+  const next = await settleAt(w.db, "h4", at(18 * min), ciMs);
+  assert.ok(next.until, "the accepted rebuild ends the eligible series");
+  await w.db.close();
+});
+
+test("a stream of pushes ten minutes apart, with cars in flight, is rebuilt on far less often than once per push, and no series is held past the bound", async () => {
+  const at = (ms: number) => new Date(Date.parse(T0) + ms);
+  const min = 60_000;
+  const ciMs = 30 * min;
+  const w = await world();
+  await saveMainMark(w.db, REPO, { sha: "h0", by: "train", at: T0 });
+  let accepted = "h0";
+  let started: number | null = null;
+  const rebuilds: { wait: number }[] = [];
+  const pushes = 12;
+  // A pass every minute for two hours; the branch moves to a new head every ten minutes, and a rebuild accepts the head it runs on.
+  for (let t = 1; t <= 2 * 60; t++) {
+    const head = `h${Math.floor(t / 10)}`;
+    if (head === accepted) continue;
+    started ??= t;
+    const r = await settleAt(w.db, head, at(t * min), ciMs);
+    if (r.until === null) {
+      rebuilds.push({ wait: t - started });
+      await saveMainMark(w.db, REPO, { sha: head, by: "train", at: at(t * min).toISOString() });
+      accepted = head;
+      started = null;
+    }
+  }
+  assert.ok(rebuilds.length * 3 <= pushes, `rebuilt ${rebuilds.length} times for ${pushes} pushes`);
+  assert.ok(rebuilds.some((r) => r.wait * min === OUTSIDE_HOLD_MAX_MS), "the steady adaptive series actually reaches the maximum hold and rebuilds");
+  assert.ok(rebuilds.every((r) => r.wait * min <= OUTSIDE_HOLD_MAX_MS), "no series is held past the bound from its first push");
+  await w.db.close();
+});
+
+test("a slow stream, whose gaps are at least the CI time, settles exactly as it did before the hold adapted", async () => {
+  const at = (ms: number) => new Date(Date.parse(T0) + ms);
+  const min = 60_000;
+  const ciMs = 30 * min;
+  const w = await world();
+  await saveMainMark(w.db, REPO, { sha: "h0", by: "train", at: T0 });
+  // Pushes forty minutes apart, each rebuilt on at once after its settle: four gaps in the history, none shorter than the CI time.
+  for (let k = 1; k <= 4; k++) {
+    const t = at(k * 40 * min);
+    const r = await settleAt(w.db, `h${k}`, t, ciMs);
+    assert.equal(r.fast, null, "the hold does not adapt");
+    assert.equal(r.until, outsideSettle(null, `h${k}`, t).until, "the settle is the one with no history");
+    await saveMainMark(w.db, REPO, { sha: `h${k}`, by: "train", at: t.toISOString() });
+  }
+  await w.db.close();
+});
+
+test("the pushes seen survive an accepted rebuild and a restart, so a series after them is still held longer", async () => {
+  const at = (ms: number) => new Date(Date.parse(T0) + ms);
+  const min = 60_000;
+  const ciMs = 30 * min;
+  const w = await world();
+  for (let k = 1; k <= 3; k++) await settleAt(w.db, `h${k}`, at(k * 10 * min), ciMs);
+  await saveMainMark(w.db, REPO, { sha: "h3", by: "train", at: at(30 * min).toISOString() });
+  assert.equal(await loadOutsideSeen(w.db, REPO), null, "the series ended with the accepted head");
+  await w.db.close();
+  // A restart: the next job reads the same file.
+  const db = await connectDb(w.dbPath);
+  assert.equal((await loadOutsideHistory(db, REPO)).length, 3, "the pushes seen are still stored");
+  const r = await settleAt(db, "h4", at(40 * min), ciMs);
+  assert.ok(r.fast !== null, "a new series after the restart knows the branch moves fast");
+  assert.ok(Date.parse(r.until!) > Date.parse(outsideSettle(null, "h4", at(40 * min)).until!), "and holds longer than the usual quiet time");
+  await db.close();
+});
+
+test("the outside pushes kept are each head once, those of the last two hours, and the newest of up to the most kept", () => {
+  const at = (ms: number) => new Date(Date.parse(T0) + ms);
+  const min = 60_000;
+  const once = withOutsidePush([], "a", at(0));
+  assert.equal(withOutsidePush(once, "a", at(5 * min)), once, "a head already seen is not recorded again");
+  assert.deepEqual(withOutsidePush(once, "b", at(3 * 60 * min)).map((p) => p.head), ["b"], "pushes older than two hours are dropped");
+  let many: readonly OutsidePush[] = [];
+  for (let i = 0; i < 2 * OUTSIDE_HISTORY_MAX; i++) many = withOutsidePush(many, `x${i}`, at(i * min));
+  assert.equal(many.length, OUTSIDE_HISTORY_MAX);
+  assert.equal(many.at(-1)!.head, `x${2 * OUTSIDE_HISTORY_MAX - 1}`, "the newest are kept");
+});
+
+test("a pass records each outside push it sees, and says so in the log when the hold is longer, without rebuilding the cars in flight", async () => {
+  const at = (ms: number) => new Date(Date.parse(T0) + ms);
+  const min = 60_000;
+  const w = await world();
+  const { m0, cars, waiting, heads } = await twoCars(w);
+  const logs: string[] = [];
+  const { ci, calls } = fakeCi();
+  let main = m0;
+  const pass = (t: number) => trainPass(w.db, REPO, waiting, { log: (s) => logs.push(s) }, {
+    exec: w.exec, querier: querier(heads) as never, afterLanding: querier(heads) as never, now: () => at(t), root: dirname(w.git.dir), mainHead: async () => main, ci,
+  });
+  // Three pushes outside the queue, ten minutes apart; the cars (CI time: the fallback, 30 minutes) stand on m0 through them.
+  for (let k = 1; k <= 3; k++) {
+    main = await w.commit(`someone else's push ${k}`, m0);
+    await pass(k * 10 * min);
+  }
+  assert.equal((await loadOutsideHistory(w.db, REPO)).length, 3, "each push is recorded once");
+  assert.ok(!logs[0]!.includes("faster than its CI"), "the first push is held on the usual quiet time");
+  assert.ok(logs.at(-1)!.includes("faster than its CI"), "the third says the hold is longer");
+  const train = await loadTrain(w.db, REPO);
+  assert.deepEqual(train.cars.map((c) => c.id).sort(), cars.map((c) => c.id).sort(), "the same two cars stand meanwhile");
+  assert.equal(train.cars.find((c) => c.id === cars[0]!.id)!.base, m0, "the bottom car is still on the accepted head");
+  assert.ok(!calls.some((c) => c.op === "close"), "no car is closed");
   await w.db.close();
 });
 

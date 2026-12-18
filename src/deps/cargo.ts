@@ -147,7 +147,21 @@ export function cargoTreePins(manifests: readonly string[], lock: string | undef
  */
 export function setCargoRev(text: string, slug: string, commit: string): string {
   const want = slug.toLowerCase();
-  return rewriteRevs(text, (repo) => (repo === want ? commit : null));
+  return rewritePins(text, (repo, f) => (f.rev !== undefined && repo === want ? commit : null));
+}
+
+/** `text` (a Cargo.toml) with every git dependency on `slug` that follows `branch` set to `rev = commit` in its place. */
+export function setCargoBranchRev(text: string, slug: string, branch: string, commit: string): string {
+  const want = slug.toLowerCase();
+  return rewritePins(text, (repo, f) => (f.rev === undefined && f.branch === branch && repo === want ? commit : null));
+}
+
+/**
+ * `text` (a Cargo.toml) with every `rev` or `branch` of a git dependency on one of `slugs` (`owner/name`, lower case) written
+ * as `rev = "_"`: two manifests that blank the same differ only in where they pin those repos.
+ */
+export function blankTrackedPins(text: string, slugs: ReadonlySet<string>): string {
+  return rewritePins(text, (repo, f) => ((f.rev !== undefined || f.branch !== undefined) && slugs.has(repo) ? "_" : null));
 }
 
 /**
@@ -155,20 +169,24 @@ export function setCargoRev(text: string, slug: string, commit: string): string 
  * (another table, a source not on GitHub) is kept. Only the inside of lines changes: the blanked text has the same lines.
  */
 export function blankCargoRevs(text: string): string {
-  return rewriteRevs(text, () => "_");
+  return rewritePins(text, (_repo, f) => (f.rev !== undefined ? "_" : null));
 }
 
 /**
- * `text` with the `rev` of every GitHub git dependency in dependency tables of every kind and target, [workspace.dependencies]
- * and [patch] set to `pick(repo)` (`owner/name`, lower case), or kept where it gives null. Only `rev` values change, each within
- * its line; the rest of the text is kept byte for byte.
+ * `text` with the pin of every GitHub git dependency in dependency tables of every kind and target, [workspace.dependencies]
+ * and [patch] set to `rev = pick(repo, fields)` (`owner/name`, lower case), or kept where it gives null: its `rev` value, or a
+ * `branch` key and value where it has no `rev`. Only those change, each within its line; the rest of the text is kept byte for byte.
  */
-function rewriteRevs(text: string, pick: (repo: string) => string | null): string {
+function rewritePins(text: string, pick: (repo: string, f: Fields) => string | null): string {
   const lines = text.split("\n");
-  const setRev = (line: string, to: string): string => line.replace(/(^|[{,\s])(rev\s*=\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*')/, (_m, pre: string, key: string) => `${pre}${key}"${to}"`);
+  // The source's `rev`, or where it has none, its `branch`, becomes `rev = "<to>"`.
+  const setRev = (line: string, to: string): string => {
+    const rev = line.replace(/(^|[{,\s])(rev\s*=\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*')/, (_m, pre: string, key: string) => `${pre}${key}"${to}"`);
+    return rev !== line ? rev : line.replace(/(^|[{,\s])branch(\s*=\s*)(?:"(?:[^"\\]|\\.)*"|'[^']*')/, (_m, pre: string, eq: string) => `${pre}rev${eq}"${to}"`);
+  };
   const target = (f: Fields): string | null => {
-    const repo = f.git && f.rev !== undefined ? repoOfUrl(f.git) : null;
-    return repo ? pick(repo) : null;
+    const repo = f.git ? repoOfUrl(f.git) : null;
+    return repo ? pick(repo, f) : null;
   };
   // A crate table (`[dependencies.foo]`, `[patch.x.foo]`) is read whole before its `rev` line is set: `git` may come after it.
   let table: number[] | null = null;
@@ -176,7 +194,8 @@ function rewriteRevs(text: string, pick: (repo: string) => string | null): strin
     if (!table) return;
     const to = target(fieldsOf(table.map((i) => stripComment(lines[i]!)).join(" ")));
     if (to !== null) {
-      for (const i of table) if (/^\s*rev\s*=/.test(stripComment(lines[i]!))) lines[i] = setRev(lines[i]!, to);
+      const key = table.some((i) => /^\s*rev\s*=/.test(stripComment(lines[i]!))) ? /^\s*rev\s*=/ : /^\s*branch\s*=/;
+      for (const i of table) if (key.test(stripComment(lines[i]!))) lines[i] = setRev(lines[i]!, to);
     }
     table = null;
   };
@@ -206,6 +225,22 @@ function rewriteRevs(text: string, pick: (repo: string) => string | null): strin
   return lines.join("\n");
 }
 
+/**
+ * Every package of a Cargo.lock as `name\0version\0source`; the source of a GitHub git package on one of `slugs` (`owner/name`,
+ * lower case) is the repo alone, without the rev or commit it resolved to, so a lock that only moved those pins keys the same.
+ */
+export function lockPackageKeys(text: string, slugs: ReadonlySet<string>): string[] {
+  const out: string[] = [];
+  for (const block of text.split(/^\[\[package\]\]\s*$/m).slice(1)) {
+    const name = /^name\s*=\s*"([^"]+)"/m.exec(block)?.[1] ?? "";
+    const version = /^version\s*=\s*"([^"]+)"/m.exec(block)?.[1] ?? "";
+    const source = /^source\s*=\s*"([^"]+)"/m.exec(block)?.[1] ?? "";
+    const repo = source.startsWith("git+") ? repoOfUrl(source) : null;
+    out.push(`${name}\0${version}\0${repo && slugs.has(repo) ? `git+${repo}` : source}`);
+  }
+  return out;
+}
+
 const isManifest = (path: string): boolean => path === "Cargo.toml" || path.endsWith("/Cargo.toml");
 
 export const cargoReader: DepReader = {
@@ -220,7 +255,7 @@ export const cargoReader: DepReader = {
     lock: "Cargo.lock",
     manifest: isManifest,
     pins: (files) => cargoTreePins([...files].filter(([path]) => isManifest(path)).map(([, text]) => text), files.get("Cargo.lock")),
-    setPin: setCargoRev,
+    setPin: (text, slug, commit, branch) => (branch ? setCargoBranchRev(setCargoRev(text, slug, commit), slug, branch, commit) : setCargoRev(text, slug, commit)),
     // Only the moved packages are updated; cargo adds what the new commit brings with them. With none named (every moved crate
     // comes through [patch]), `--workspace` re-resolves the moved sources without updating every other package.
     lockCommand: (names) => (names.length ? ["cargo", "update", ...[...new Set(names)].sort().flatMap((n) => ["-p", n])] : ["cargo", "update", "--workspace"]),

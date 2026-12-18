@@ -1,4 +1,5 @@
 export * from "./alerts.ts";
+export * from "./channel-alerts.ts";
 export * from "./channels.ts";
 export * from "./events.ts";
 export * from "./filing.ts";

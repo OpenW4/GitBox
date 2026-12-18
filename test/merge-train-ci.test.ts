@@ -13,9 +13,10 @@ import { BatchGit } from "../src/merge/batch-git.ts";
 import { insertCiRun, loadCiRunsAt, updateCiRun } from "../src/data/build/index.ts";
 import { CI_CHECK_NAME } from "../src/autoci/index.ts";
 import { decideFailure, RERUN_START_GRACE_MS } from "../src/merge/train/failure.ts";
-import { githubCarCi, judgeTip, MEMBER_LEFT, RERUN_REFUSED_MAX_MS, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
+import { approvalText, githubCarCi, judgeTip, MEMBER_LEFT, RERUN_REFUSED_MAX_MS, SILENT_NOTE, TIP_MISSING, type TipFacts } from "../src/merge/train/ci.ts";
 import { recordRuns, STALE_RUNS_NOTE } from "../src/merge/ci-approval.ts";
 import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { AUTO_RULE } from "../src/item/contract.ts";
 import { coreOn } from "./helpers/core.ts";
 import { carLines } from "../src/merge/queue-view.ts";
 import { newAgainst } from "../src/mainci/no-new.ts";
@@ -427,4 +428,14 @@ test("a fork run GitHub answered 'not waiting' for is not approved again at the 
     mock.timers.reset();
     await db.close();
   }
+});
+
+test("an integration PR's member line names who approved the PR for merge, how and when, without mentioning anyone", () => {
+  const person = approvalText({ login: "maintainer-1", at: "2026-12-16T09:30:00.000Z", via: "agent" });
+  for (const part of ["maintainer-1", "agent", "2026-12-16"]) assert.ok(person.includes(part), `${part} in ${person}`);
+  assert.ok(!person.includes("@"), "no mention");
+  const rule = approvalText({ login: AUTO_RULE, at: "2026-12-16T09:30:00.000Z", via: "auto" });
+  assert.ok(rule.includes(AUTO_RULE) && rule.includes("2026-12-16"));
+  assert.ok(!approvalText({ login: "not a login](https://example.com)", at: "2026-12-16T09:30:00.000Z", via: "dashboard" }).includes("example.com"), "only a login is named");
+  assert.equal(approvalText(null), "");
 });

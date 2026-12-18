@@ -24,6 +24,9 @@ import { SCRATCH } from "./scratch.ts";
 import { claimQueuedCalls, loadWorkspacePass } from "../src/data/build/index.ts";
 import { insertSession } from "../src/data/task/index.ts";
 import { endItemSessions } from "../src/task/stop.ts";
+import { turnTools } from "../src/task/session.ts";
+import { bundleOf } from "../src/remote/calls.ts";
+import { callTaskTool, taskLease } from "../src/remote/tools.ts";
 import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -52,11 +55,12 @@ describe("workspace relay", async () => {
   const ok = { ok: true as const, text: "done", model: "claude-opus-4-5", usage: { inputTokens: 1, outputTokens: 1 }, durationMs: 1 };
   const request = (workspaceId: number) => ({ workspaceId, promptId: "workspace.try", promptVersion: "1", model: "opus", tier: "top" as const, effort: "medium" as const, stdin: "x", timeoutSeconds: 600, maxTurns: 50, items: [{ repo: "photocraft", number: 7 }], servers: ["items"] });
 
-  /** A ready workspace with a leased session call bound to it. */
-  const session = async (): Promise<{ ws: number; id: number; secret: string; runId: number | null }> => {
+  /** A ready workspace with a leased session call bound to it; `promptId`: a task turn's, whose workspace tools it gets (turnTools). */
+  const session = async (promptId?: string): Promise<{ ws: number; id: number; secret: string; runId: number | null }> => {
     const now = new Date().toISOString();
     const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: "photocraft", base_sha: "a".repeat(40), env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
-    await queueWorkspaceCall(db, request(ws));
+    const tools = promptId === undefined ? undefined : turnTools(promptId, true);
+    await queueWorkspaceCall(db, { ...request(ws), ...(promptId !== undefined && { promptId }), ...(tools && { tools }) });
     const r = await claimCall(db, caller, { requestId: `ws-relay-claim-${++claims}`, protocol: PROTOCOL_VERSION, helperVersion: "1.3.7", harness: "claude", harnessVersion: "2", tiers: { top: "opus" } }, async () => true);
     assert.ok(r.lease, JSON.stringify(r));
     const lease = r.lease;
@@ -103,6 +107,19 @@ describe("workspace relay", async () => {
 
     const mcp = await mcpReply({ name: "t", title: "t", tools: [], call: async () => c }, { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "screenshot" } });
     assert.deepEqual((mcp!.result as { content: unknown[] }).content.map((x) => (x as { type: string }).type), ["text", "image"]);
+  });
+
+  test("a review session's build, test and run tools are refused at the dashboard, whatever its harness sends", { timeout: 20_000 }, async () => {
+    const s = await session("task.review.find");
+    const lease = await taskLease(db, s.secret);
+    assert.ok(lease);
+    for (const [name, args] of [["shell", { command: "cargo test" }], ["fetch_dependencies", {}], ["app_start", { binary: "target/debug/app" }], ["write", { path: "x", content: "" }]] as const) {
+      const r = await callTaskTool(db, lease, s.secret, "work", name, args);
+      assert.ok(r.isError && r.text.startsWith("refused:"), `${name}: ${r.text}`);
+    }
+    assert.equal(await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws)), undefined, "a refused call never reaches the workspace");
+    assert.equal((await bundleOf(db, s.secret))?.workspaceTools, undefined, "the helper is not sent the list; the harness gets it as --allowedTools");
+    await submitCall(db, s.secret, ok);
   });
 
   test("a session's screenshots serve whole from the Workspaces page up to its image limit, until their workspace has long ended", { timeout: 20_000 }, async () => {

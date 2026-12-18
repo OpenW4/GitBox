@@ -33,7 +33,7 @@ import { liveTasks, queuedRouteCands } from "../data/task/index.ts";
 import { loadItemRow, loadItemRows } from "../data/item/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { itemId, type ItemKey, type ItemRow } from "../item/contract.ts";
-import { HARNESS_KINDS, type Task, type TaskKind } from "../task/contract.ts";
+import { harnessTask, type Task, type TaskKind } from "../task/contract.ts";
 
 /** One queued job or model call about an item: `title` its stage (or step) as the item page names it, `since` when it was queued; `why` one short line, or null when no rule holds it back. */
 export type QueuedWork = { kind: "job" | "call"; id: number; step: string; title: string; since: string; why: string | null; /** A call's tier. */ tier?: Tier };
@@ -159,7 +159,7 @@ const sinceOf = (task: Task, row: ItemRow): string =>
  * queued model task. The answers name logins: staff only.
  */
 export async function taskRunnerReasons(db: Db, item: ItemKey, nowMs: number = Date.now()): Promise<TaskRunnerReasons[]> {
-  const tasks = (await liveTasks(db, item)).filter((x) => x.state === "queued" && !HARNESS_KINDS.includes(x.kind));
+  const tasks = (await liveTasks(db, item)).filter((x) => x.state === "queued" && !harnessTask(x));
   if (!tasks.length) return [];
   const id = itemId(item);
   const [row, quiet, ahead] = await Promise.all([loadItemRow(db, item), loadQuiet(db, [id]), aheadFor(db, nowMs)]);
@@ -173,7 +173,7 @@ export async function taskRunnerReasons(db: Db, item: ItemKey, nowMs: number = D
  * the self-evaluation's runner-wait detector reads it (src/eval/detect.ts).
  */
 export async function runnerWaitsNow(db: Db, nowMs: number = Date.now()): Promise<TaskRunnerReasons[]> {
-  const cands = (await queuedRouteCands(db)).filter(({ task, row }) => row.wait?.kind === "runner" && !HARNESS_KINDS.includes(task.kind));
+  const cands = (await queuedRouteCands(db)).filter(({ task, row }) => row.wait?.kind === "runner" && !harnessTask(task));
   if (!cands.length) return [];
   const keys = [...new Map(cands.map(({ task }) => [itemId(task.item), task.item])).values()];
   const [rows, quiet, ahead] = await Promise.all([loadItemRows(db, keys), loadQuiet(db, keys.map(itemId)), aheadFor(db, nowMs)]);

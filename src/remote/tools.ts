@@ -75,15 +75,20 @@ const CONSUMER_TOOLS = [
 /** The tool definitions of each task server, as tools/list returns them. */
 export const TASK_TOOLS: Record<string, readonly unknown[]> = { [ITEM_SERVER]: ITEM_TOOLS, [REFERENCE_SERVER]: REFERENCE_TOOLS, [CONSUMERS_SERVER]: CONSUMER_TOOLS, [WORKSPACE_SERVER]: WORKSPACE_TOOLS };
 
-/** `repo`: the repo of the call's first item, whose consumers its consumer tools read; null for a call without items. */
-export type TaskLease = { id: number; runId: number | null; login: string; servers: string[]; mounts: Mount[]; referenceRepo: string | null; repo: string | null };
+/**
+ * `repo`: the repo of the call's first item, whose consumers its consumer tools read; null for a call without items. `workspaceTools`:
+ * the only workspace tools the call may use (TaskBundle.workspaceTools); absent, all of them. `subagents`: the call starts
+ * subagents of its own (its `claude` hints carry `--agents` definitions), whose tool calls come on the same lease.
+ */
+export type TaskLease = { id: number; runId: number | null; login: string; servers: string[]; mounts: Mount[]; referenceRepo: string | null; repo: string | null; workspaceTools?: readonly string[]; subagents?: true };
 
 /** The live lease of a secret with what its tools need from the call, or null. */
 export async function taskLease(db: Db, secret: string | undefined): Promise<TaskLease | null> {
   const f = secret ? await loadLeaseBundle(db, secret, Date.now()) : null;
   if (!f) return null;
   const b = JSON.parse(f.bundle) as Omit<TaskBundle, "callId">;
-  return { id: f.lease.id, runId: f.lease.runId, login: f.lease.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: f.referenceRepo, repo: f.lease.items[0]?.repo ?? null };
+  return { id: f.lease.id, runId: f.lease.runId, login: f.lease.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: f.referenceRepo, repo: f.lease.items[0]?.repo ?? null, ...(b.workspaceTools && { workspaceTools: b.workspaceTools }),
+    ...(b.hints.claude?.agents !== undefined && { subagents: true as const }) };
 }
 
 /** How the consumer tools check out a consumer's default branch (tests point it at fixed trees). */
@@ -192,6 +197,10 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
   const tools = TASK_TOOLS[server] as { name: string }[] | undefined;
   if (!tools || !lease.servers.includes(server)) return { text: `this call has no ${server} tools`, isError: true };
   if (typeof name !== "string" || !tools.some((t) => t.name === name)) return { text: `unknown tool ${JSON.stringify(name)}`, isError: true };
+  // The harness is told the same list; this holds whatever the session sends (a review never builds or runs code: REVIEW_TOOLS).
+  if (server === WORKSPACE_SERVER && lease.workspaceTools && !lease.workspaceTools.includes(name)) {
+    return { text: `refused: this session may not use ${name}; its workspace tools are ${lease.workspaceTools.join(", ") || "none"}`, isError: true };
+  }
   try {
     const runner = opts.local ? null : runnerUrl();
     if (runner && (server === ITEM_SERVER || server === REFERENCE_SERVER || server === CONSUMERS_SERVER)) return await runnerTool(runner, secret, server, name, raw, opts.signal);

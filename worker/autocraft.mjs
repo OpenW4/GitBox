@@ -42,7 +42,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
-export const HELPER_VERSION = "1.16.7";
+export const HELPER_VERSION = "1.16.8";
 
 // ---------------------------------------------------------------------------
 // Wire format: a copy of src/remote/protocol.ts (the helper is served alone, so it keeps its own).
@@ -589,7 +589,7 @@ export function toolLine(name, input) {
     case "Read": return `Reading ${rel(i.file_path)}`;
     case "Grep": return `Searching for "${clean(i.pattern, 50)}"${i.path ? ` in ${rel(i.path)}` : ""}`;
     case "Glob": return `Listing ${clean(i.pattern, 60)}${i.path ? ` in ${rel(i.path)}` : ""}`;
-    case "Agent": return `Asking the explorer: ${clean(i.description, 80)}`;
+    case "Agent": return i.subagent_type === undefined || i.subagent_type === "workspace-search" ? `Asking the explorer: ${clean(i.description, 80)}` : `Starting ${clean(i.subagent_type, 40)}: ${clean(i.description, 80)}`;
     case "mcp__items__item": return `Looking up ${itemRef(i)}`;
     case "mcp__items__similar_items": return `Looking for items similar to ${itemRef(i)}`;
     case "mcp__items__search_items": return `Searching items for "${clean(i.query, 50)}"`;
@@ -2052,7 +2052,6 @@ const ADAPTERS = { claude: claudeAdapter, codex: codexAdapter };
  * @property {string} [codexBin]
  * @property {Partial<Record<Tier, string>>} [tiers]  model per tier; defaults are the adapter's
  * @property {string[]} [repos]  not read: the dashboard's My repos decide which repos the runner takes (`work` says so once)
- * @property {Reserve} [reserve]  the local usage reserve: it only raises the server's, window by window
  * @property {number} [treeCacheGb]  the cap of the cached trees in GB (default TREE_CACHE_GB)
  * @property {boolean} [autoUpdate]  false: `work` never replaces this file by itself (default true)
  */
@@ -2506,7 +2505,7 @@ function heartbeats(lease) {
 
 // ---------------------------------------------------------------------------
 // Plan usage and readiness. Before every claim the helper reads its harness's plan usage and claims only while every
-// window keeps more than the reserve free (the user's, from the server, raised by the local `config reserve`). Anything
+// window keeps more than the reserve free (the user's, from the server). Anything
 // it cannot read for sure holds: no reading, a failed or unparseable one, one older than USAGE_STALE_MS, or a window kind
 // this helper does not know. A user's pause outranks recovered headroom; a run the provider refused for its limit parks
 // the helper until the reset the provider named. The helper reports its readiness to the server (ROUTES.status) on every
@@ -2551,10 +2550,9 @@ const RESERVE_OF = /** @type {const} */ ({ five_hour: "fiveHour", weekly: "weekl
 /** @typedef {{ until: number | null, at: number }} Pause  until: the reset it was taken at; null: until `resume` */
 /** @typedef {{ until: number | null, at: number, reason: string }} Park  until null: the provider named no trusted time; a passing reading taken after `at` ends it */
 
-/** The reserve the helper enforces: per window the larger of the server's (the default before it has sent one) and the local one. @param {Reserve | undefined} server @param {Reserve | undefined} local @returns {Reserve} */
-export function effectiveReserve(server, local) {
-  const s = server ?? DEFAULT_RESERVE;
-  return { fiveHour: Math.max(s.fiveHour, local?.fiveHour ?? 0), weekly: Math.max(s.weekly, local?.weekly ?? 0) };
+/** The reserve the helper enforces: the server's, or the default before it has sent one. @param {Reserve | undefined} server @returns {Reserve} */
+export function effectiveReserve(server) {
+  return server ?? DEFAULT_RESERVE;
 }
 
 /** @param {number | null} t */
@@ -2962,7 +2960,7 @@ const holdNow = (s, now) => (s.hold && alive(s.hold.pid) && (s.hold.until === nu
 async function checkReady(cfg, opt = {}) {
   const now = Date.now();
   const prev = readHelperStatus();
-  const reserve = effectiveReserve(prev.serverReserve, cfg.reserve);
+  const reserve = effectiveReserve(prev.serverReserve);
   /** @type {Ready} */
   let st;
   /** @type {Adapter | undefined} */
@@ -3446,7 +3444,7 @@ async function claimOnce(cfg, slot, fastLane = false, requestId = newClaimId(), 
     }
     throw e;
   }
-  const raised = reply.reserve && JSON.stringify(effectiveReserve(reply.reserve, cfg.reserve)) !== JSON.stringify(ready.reserve);
+  const raised = reply.reserve && JSON.stringify(effectiveReserve(reply.reserve)) !== JSON.stringify(ready.reserve);
   // The served version too: a cool-off or a raised reserve returns as a hold, whose check reads it from the status file.
   updateHelperStatus((s) => withCurrentHelper(reply.reserve ? { ...s, serverReserve: reply.reserve } : s, reply.currentHelper));
   if (reply.lease) {
@@ -4903,7 +4901,7 @@ async function cmdStatus() {
   const win = (name, w) => (w ? `${name} ${Math.round(w.usedPercent)}% used${w.resetsAt ? `, resets ${clock(Date.parse(w.resetsAt))}` : ""}` : `${name} not reported`);
   if (u) console.log(`usage: ${win("5-hour", u.fiveHour)}; ${win("weekly", u.weekly)} (read ${clock(Date.parse(u.at))})`);
   const server = s.serverReserve;
-  console.log(`reserve kept free: 5-hour ${st.reserve.fiveHour}%, weekly ${st.reserve.weekly}% (server ${server ? `${server.fiveHour}%/${server.weekly}%` : "not heard yet, default 20%/20%"}${cfg.reserve ? `, local ${cfg.reserve.fiveHour}%/${cfg.reserve.weekly}%` : ""})`);
+  console.log(`reserve kept free: 5-hour ${st.reserve.fiveHour}%, weekly ${st.reserve.weekly}%${server ? "" : " (not heard from the server yet: the default)"}`);
   if (s.update) console.log(`updated from ${s.update.from} to ${s.update.to} at ${clock(s.update.at)}`);
   if (s.updateAvailable) console.log(`update to ${s.updateAvailable.version} pending: ${s.updateAvailable.reason}`);
   console.log(s.updateSource ? `${updateSourceLine(s.updateSource.path)} (checked ${clock(s.updateSource.at)})` : "update source: not checked yet (`autocraft doctor` checks it)");
@@ -4935,20 +4933,14 @@ async function cmdResume() {
   console.log(st.readiness === "ready" ? "resumed: ready" : `resumed; ${heldLine(st)}`);
 }
 
-/** @param {string[]} argv */
+/** `runner reserve <5h> <weekly>`: sets the user's reserve on the server, as `settings set --reserve` does. @param {string[]} argv */
 async function cmdConfig(argv) {
-  if (argv[0] !== "reserve") throw new UsageError("usage: autocraft runner reserve <5h> <weekly> | off");
-  const { reserve: _r, ...rest } = loadConfig();
-  if (argv[1] === "off") { saveConfig(rest); console.log("the server's reserve applies"); return; }
-  const n = argv.slice(1, 3).map((v) => (/^\d{1,3}$/.test(v ?? "") ? Number(v) : NaN));
-  if (n.length !== 2 || !n.every((v) => v >= 0 && v <= 100)) throw new UsageError("usage: autocraft runner reserve <5h> <weekly>  (percent of each window kept free, 0 to 100), or off");
-  const local = { fiveHour: /** @type {number} */ (n[0]), weekly: /** @type {number} */ (n[1]) };
-  saveConfig({ ...rest, reserve: local });
-  const server = readHelperStatus().serverReserve;
-  const eff = effectiveReserve(server, local);
-  console.log(`reserve kept free: 5-hour ${eff.fiveHour}%, weekly ${eff.weekly}%${eff.fiveHour > local.fiveHour || eff.weekly > local.weekly ? ` (the server's ${server ? `${server.fiveHour}%/${server.weekly}%` : "default 20%/20%"} is higher where the local value is lower: a local reserve only raises it)` : ""}`);
+  const usage = "usage: autocraft runner reserve <5h> <weekly>  (percent of each window kept free; the same as settings set --reserve)";
+  if (argv[0] !== "reserve") throw new UsageError(usage);
+  const n = argv.slice(1);
+  if (n.length !== 2 || !n.every((v) => /^\d{1,3}$/.test(v))) throw new UsageError(usage);
+  return await cmdServer("settings", ["set", "--reserve", ...n]);
 }
-
 /**
  * Runs a bundle from a file in the sandbox without a server and prints the reply: for testing the sandbox and a harness.
  * Its mounts must be git or files mounts and it may name no MCP servers. On macOS it runs in slot `--slot` (0), and the
@@ -5982,7 +5974,7 @@ export const CLI_COMMANDS = [
   { path: ["runners", "revoke"], tool: "revoke_runner", args: ["id"], usage: "<id>", summary: "remove one: its credential ends" },
   { path: ["limits"], tool: "list_agent_limits", usage: "[--format json]", summary: "agents' per-login limits: the instance settings for live workspaces and build pods at once, and each login an operator set its own for", why: OPERATOR_WHY, needs: N_OPERATOR },
   { path: ["limits", "set"], tool: "set_agent_limits", args: ["login"], usage: "<login> [--workspaces N] [--builds N]", summary: "set one login's own limit of live agent workspaces or agent build pods at once (0 clears it: the instance setting applies); audited", why: OPERATOR_WHY, needs: N_OPERATOR_COMMAND, example: `autocraft limits set kiri-n --workspaces 2 --builds 2` },
-  { path: ["discord", "channel"], tool: "set_discord_channel", args: ["channel_id"], usage: "<channel id> [--watched on|off] [--review on|off] [--runner on|off]", summary: "set a Discord channel's switches: watched, review (a review channel, where people without write access have their own pull requests and issues reviewed) and runner (allowed members connect their own restricted Task Runner there); audited", why: () => "only operators change the Discord settings (with a credential that sends commands)", needs: N_OPERATOR_COMMAND, example: `autocraft discord channel 1234567890 --review on` },
+  { path: ["discord", "channel"], tool: "set_discord_channel", args: ["channel_id"], usage: "<channel id> [--watched on|off] [--review on|off] [--runner on|off] [--alerts on|off]", summary: "set a Discord channel's switches: watched, review (a review channel, where people without write access have their own pull requests and issues reviewed), runner (allowed members connect their own restricted Task Runner there) and alerts (the channel keeps the health-check status board and gets failure and recovery posts); audited", why: () => "only operators change the Discord settings (with a credential that sends commands)", needs: N_OPERATOR_COMMAND, example: `autocraft discord channel 1234567890 --review on` },
   { path: ["discord", "runner-roles"], tool: "set_discord_runner_roles", args: ["guild_id"], rest: "role_ids", usage: "<guild id> <role id>... | <guild id> --role-ids \"\"", summary: "set the Discord roles that allow connecting a restricted Task Runner (exactly these; none: nobody can connect); audited", why: () => "only operators change the Discord settings (with a credential that sends commands)", needs: N_OPERATOR_COMMAND, example: `autocraft discord runner-roles 1234567890 2345678901` },
   { path: ["jobs"], tool: "list_jobs", usage: "[--state S] [--step S] [--limit N] [--cursor C]", summary: "pipeline jobs as on the Pipeline page", example: `autocraft jobs --state failed --limit 20` },
   { path: ["jobs", "cancel"], tool: "cancel_job", args: ["id"], usage: "<id>", summary: "cancel a pipeline job", why: repoWhy, needs: N_REPO, example: `autocraft jobs cancel 4711` },
@@ -6401,7 +6393,7 @@ async function cmdRunner(argv) {
     case "logs": return cmdLogs(rest);
     case "pause": await cmdPause(); return 0;
     case "resume": await cmdResume(); return 0;
-    case "reserve": await cmdConfig(["reserve", ...rest]); return 0;
+    case "reserve": return await cmdConfig(["reserve", ...rest]);
     case undefined: console.log(commandHelp(["runner"])); return 0;
     default: throw new UsageError(usageHint(`no command runner ${action}`, ["runner"]));
   }
@@ -6450,7 +6442,7 @@ const LOCAL_SETUP = [
   { topic: "runner", path: ["runner"], line: "runner status", summary: "whether the runner claims now, with plan usage, reserve and pause" },
   { topic: "runner", path: ["runner"], line: "runner logs [-n N] [-f]", summary: "the service's log (journalctl on Linux, service.log on macOS)" },
   { topic: "runner", path: ["runner"], line: "runner pause | resume", summary: "claim nothing until the plan window resets; resume ends a pause or a hold" },
-  { topic: "runner", path: ["runner"], line: "runner reserve <5h> <weekly> | off", summary: "keep more of each plan window free than the server's reserve (percent); the server's reserve is set with `settings set --reserve`", example: "autocraft runner reserve 20 10" },
+  { topic: "runner", path: ["runner"], line: "runner reserve <5h> <weekly>", summary: "set how much of each plan window is kept free (percent); the same as `settings set --reserve`", example: "autocraft runner reserve 20 10" },
 ];
 /** @type {readonly LocalCommand[]} */
 const LOCAL_TAIL = [
@@ -6464,7 +6456,7 @@ const LOCAL_TAIL = [
   { topic: "task", path: ["tool"], line: "tool <server-name> <tool> [<json>] [<lease>]", summary: "one tool call of a lease's server without MCP; prints the result" },
   { topic: "task", path: ["migrate"], line: "migrate", summary: "move an autocraft-task install over" },
   { topic: "task", path: ["status"], line: "status | pause-until-reset | resume", summary: "runner status, pause and resume (the same as runner status, pause, resume)" },
-  { topic: "task", path: ["config"], line: "config reserve <5h> <weekly> | off", summary: "runner reserve (the same as runner reserve)" },
+  { topic: "task", path: ["config"], line: "config reserve <5h> <weekly>", summary: "runner reserve (the same as runner reserve)" },
 ];
 
 /** The help topic of each server command group; groups not named here are in "admin". */
@@ -6913,7 +6905,7 @@ export async function main(argv) {
       case "status": return await cmdStatus();
       case "pause-until-reset": await cmdPause(); return 0;
       case "resume": await cmdResume(); return 0;
-      case "config": await cmdConfig(rest); return 0;
+      case "config": return await cmdConfig(rest);
       case undefined: return await cmdHelp([]);
       case "help": return await cmdHelp(rest);
       case "--help": case "-h": return await cmdHelp(rest);

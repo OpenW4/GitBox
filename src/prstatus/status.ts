@@ -4,7 +4,9 @@
 import { skillsForView } from "../skills/registry.ts";
 import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
-import type { Part, View, ViewInvestigation, ViewPlan } from "../item/contract.ts";
+import type { ItemKey, Part, View, ViewInvestigation, ViewPlan } from "../item/contract.ts";
+import { followUpKey, followUpOf, listedPartText, upstreamSource } from "../effects/followup-template.ts";
+import { knownOwner } from "../owners.ts";
 import { planLines } from "../task/plan.ts";
 import { fenceFor } from "../task/investigate.ts";
 
@@ -20,22 +22,58 @@ export type StatusText = { line: string; body: string };
  * to it merges; `approved`, the item is approved for merge (mergeApproved). Plain data,
  * so a Discord result carries it.
  */
-export type PartsShown = { fix: number[]; approved: boolean; merges: boolean };
+export type PartsShown = {
+  fix: number[];
+  approved: boolean;
+  merges: boolean;
+  /**
+   * The listed parts the follow-up filing does not file: a low-severity one (never filed), or one it refuses (its text names the
+   * product or the pipeline's account; only checked with `login`, as the filing checks it), or a duplicate title.
+   */
+  unfiled: number[];
+};
 
-export function partsShown(v: Pick<View, "kind" | "goal" | "people" | "question" | "parts">): PartsShown {
+/**
+ * Whether the filing refuses a listed part's follow-up (followUpOf, the filer's own check). A part it may file upstream is also
+ * checked as the upstream filing words it, with the item's repo named as the filed pull request's: a refusal in either is kept.
+ */
+function refusedPart(item: ItemKey, p: Pick<Part, "title" | "detail" | "file" | "line" | "placement" | "class">, login: string): boolean {
+  const up = p.placement?.upstream;
+  const elsewhere = up !== undefined && up !== item.repo && p.placement?.issueIn === "upstream"
+    ? upstreamSource(item.repo, item.number, knownOwner(item.repo)) : undefined;
+  const texts = up === undefined ? [{ named: false, from: undefined }]
+    : [true, false].flatMap((named) => [undefined, elsewhere].map((from) => ({ named, from })));
+  return texts.some(({ named, from }) => followUpOf({
+    number: item.number, title: p.title, cls: p.class, login, file: p.file ?? null, line: p.line ?? null, ...(from && { from }),
+    text: listedPartText(p.detail || p.title, { ...(up && { upstream: up }), named, repo: item.repo }),
+  }).refused !== null);
+}
+
+export function partsShown(v: Pick<View, "item" | "kind" | "goal" | "people" | "question" | "parts">, o: { login?: string } = {}): PartsShown {
   const runs = v.question?.yesRuns ?? [];
   const fixes = runs.filter((c) => c.word === "fix");
   const all = fixes.some((c) => c.parts === null);
   const fix = all ? v.parts.filter((p) => (p.state === "listed" && !p.placement) || p.state === "planned").map((p) => p.n) : [...new Set(fixes.flatMap((c) => c.parts ?? []))];
-  return { fix, approved: v.kind === "pr" && v.goal === "merge" && v.people.approvedBy !== null, merges: runs.some((c) => c.word === "merge") };
+  const unfiled: number[] = [];
+  const titles = new Set<string>();
+  for (const p of v.parts) {
+    if (p.state !== "listed" || fix.includes(p.n)) continue;
+    const key = followUpKey(p.title);
+    if ((!p.blocking && p.severity === "low") || (o.login !== undefined && refusedPart(v.item, p, o.login)) || (p.filedAs === undefined && titles.has(key))) {
+      unfiled.push(p.n);
+    } else {
+      titles.add(key);
+    }
+  }
+  return { fix, approved: v.kind === "pr" && v.goal === "merge" && v.people.approvedBy !== null, merges: runs.some((c) => c.word === "merge"), unfiled };
 }
 
 /**
- * One part's line. A listed part the open question fixes has no tag; one it leaves is tagged a follow-up only where it is one:
- * on an item approved for merge, which files it at the merge, or when a yes merges without it.
+ * One part's line. A listed part the open question fixes has no tag; one it leaves is tagged a follow-up only where the filing files
+ * it: on an item approved for merge, which files it at the merge, or when a yes merges without it, and not one it does not file (PartsShown.unfiled).
  */
 export const partLine = (p: Pick<Part, "n" | "title" | "state">, s: PartsShown): string => {
-  const followUp = p.state === "listed" && !s.fix.includes(p.n) && (s.approved || s.merges);
+  const followUp = p.state === "listed" && !s.fix.includes(p.n) && !s.unfiled.includes(p.n) && (s.approved || s.merges);
   return `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : followUp ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
 };
 
@@ -185,7 +223,7 @@ function peopleLine(p: View["people"]): string | null {
  * address. No logins are mentioned: an edit notifies nobody. `line` is what the comment says except the dashboard link and the commands line, so the comment is edited exactly when that text changes;
  * the commands line goes out with the next edit.
  */
-export function statusText(v: View, o: { slug: string | null; base: string | null }): StatusText {
+export function statusText(v: View, o: { slug: string | null; base: string | null; login?: string }): StatusText {
   // The state's public form (View.public): no runner, login, slot, quota or infrastructure detail, no counts and not what ends the
   // wait, which live on the item page, so the comment is not edited at every check that settles. A state whose public form is
   // only its label prints the label once.
@@ -194,7 +232,7 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   if (people) out.push(people);
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) {
-    const s = partsShown(v);
+    const s = partsShown(v, { login: o.login });
     out.push([t("Parts:"), ...v.parts.map((p) => partLine(p, s))].join("\n"));
   }
   if (v.breaks?.length) out.push(breaksLine(v.breaks));

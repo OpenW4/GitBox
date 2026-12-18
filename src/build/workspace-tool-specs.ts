@@ -164,6 +164,14 @@ export type WorkspaceToolName = keyof typeof SPECS;
 export const TOOL_NAMES = Object.keys(SPECS) as WorkspaceToolName[];
 export const isToolName = (n: string): n is WorkspaceToolName => Object.hasOwn(SPECS, n);
 
+/**
+ * The workspace tools of every review session (any task.review.* prompt, turnTools in src/task/session.ts): it reads the code and
+ * never builds, tests, lints or runs it; CI does that (the repository's GitHub CI, or AutoCraft's own build and test where it has none). No shell: the workspace's git holds one commit with no history, so
+ * read, grep and glob cover all a review reads (the diff included, at /work/inputs). The dashboard refuses any other workspace
+ * tool for such a call (src/remote/tools.ts callTaskTool), whatever the session sends.
+ */
+export const REVIEW_TOOLS: readonly WorkspaceToolName[] = ["read", "grep", "glob"];
+
 /** The MCP tool definitions, as tools/list returns them. */
 export const TOOL_DEFINITIONS: readonly unknown[] = TOOL_NAMES.map((name) => {
   const s: Spec = SPECS[name];

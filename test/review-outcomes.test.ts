@@ -21,6 +21,7 @@ import { loadOwners } from "../src/owners.ts";
 import { testDatabase } from "./test-db.ts";
 import { causeHolds, next, queuedHold, UNCOVERED_REASON } from "../src/item/next.ts";
 import { applyIntent } from "../src/item/reduce.ts";
+import { applyCommands } from "../src/commands/apply.ts";
 import { waitLine } from "../src/item/line.ts";
 import { AUTO_RULE, type ItemEvent, type ItemRow, type PrFacts, type Question } from "../src/item/contract.ts";
 import { HeadMovedError, type FindingClass, type RunEnd, type SessionInput, type Task, type TaskResult } from "../src/task/contract.ts";
@@ -387,6 +388,37 @@ test("a review finding that stops the automatic rule asks a person before any fi
   assert.deepEqual(person.row.parts.map((p) => p.state), ["planned"], "a person's approval plans the blocking finding");
   const fix = next(person);
   assert.ok(fix.type === "start-task" && fix.task.kind === "fix", `a person's approval fixes without asking: ${fix.type}`);
+});
+
+test("a regression a review finds on a PR a person approved asks before the merge, and merging as is ends the question for those parts", () => {
+  const pre = task({ id: 52, scope: "pre-merge", headAtStart: HEAD });
+  const approved = row({ goal: "merge", started: MIRA, approved: MIRA });
+  const reviewed = (r: ItemRow, t: Task, found: unknown[]): PrFacts => {
+    const end: RunEnd = { end: "outcome", outcome: "replied", result: { summary: "s", findings: findingsOf(found, Math.max(0, ...r.parts.map((p) => p.n)) + 1) } };
+    const it = applyIntent(r, { item: r.item, at: NOW, kind: "run-ended", taskId: t.id, runId: 1 } as ItemEvent, { facts: pr({ row: r }), task: t, end });
+    return pr({ row: it.row, review: { ...pr().review, lastReviewTaskId: t.id } });
+  };
+  const asked = (f: PrFacts): Question => {
+    const n = next(f);
+    assert.ok(n.type === "ask" && n.ask.cause.kind === "decision" && n.ask.cause.rule === "regression", `the merge waits for a person: ${n.type}`);
+    return { id: 1, item: f.item, kind: n.ask.kind, text: n.ask.text, recommendation: n.ask.recommendation, options: n.ask.options ?? [], cause: n.ask.cause, state: "open", askedAt: NOW } as Question;
+  };
+
+  const f = reviewed(approved, pre, [{ title: "Search is slower on large repos", detail: "d", class: null, file: "src/search.rs", line: 9, severity: "medium", stop: "regression" }]);
+  assert.deepEqual(f.row.parts.map((p) => p.state), ["listed"], "the regression is not fixed before a person decides");
+  const question = asked(f);
+  assert.ok(causeHolds(question, f), "the question stands while the regression does");
+  const asIs = question.options.find((o) => o.commands.length === 1 && o.commands[0]!.word === "merge");
+  assert.ok(asIs && question.options.some((o) => o.commands.some((c) => c.word === "fix")), "the person may fix first or merge as is");
+
+  const answered = applyCommands(f.row, asIs.commands, MIRA, { question, head: HEAD, live: { pushing: null, readOnly: [] } }).row;
+  const after = pr({ row: answered, review: f.review });
+  assert.ok(!causeHolds(question, after), "merging as is ends the question");
+  assert.notEqual(next(after).type, "ask", "the merge goes on without asking again");
+
+  const later = reviewed(answered, task({ id: 53, scope: "pre-merge", headAtStart: HEAD }), [{ title: "Export drops the header row", detail: "d", class: null, file: "src/export.rs", line: 4, severity: "medium", stop: "regression" }]);
+  const again = asked(later);
+  assert.ok(again.text.includes("Export drops the header row") && !again.text.includes("Search is slower"), "a new regression asks again, about that part only");
 });
 
 test("a post-merge review of a head the pre-merge review covered reads only what the merge landed beyond it, and runs no model when that is nothing", async () => {
