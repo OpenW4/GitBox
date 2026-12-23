@@ -1,6 +1,6 @@
 import { Link } from "react-router-dom";
 import type { ItemKind, ItemState } from "../../api/types";
-import { githubItemUrl, itemPath } from "../../lib/links";
+import { githubItemUrl, itemPath, repoLabel } from "../../lib/links";
 import { cn } from "../cn";
 import { GithubButton } from "../atoms/GithubButton";
 import { ItemIcon } from "../atoms/ItemIcon";
@@ -35,12 +35,12 @@ export function ItemRef({ repo, number, kind, state, draft, title, href, stretch
         <ItemIcon kind={kind} state={state} draft={draft} />
         <span className="min-w-0 break-words [overflow-wrap:anywhere]">
           <span className="code text-ink/60">
-            {repo}#{number}
+            {repoLabel(repo)}#{number}
           </span>
           {title ? <span className="text-ink"> {title}</span> : null}
         </span>
       </Link>
-      {github && <GithubButton href={githubItemUrl(repo, number, kind)} label={`Open ${repo}#${number} on GitHub`} className="mt-[calc((1lh-1.25rem)/2)]" />}
+      {github && <GithubButton href={githubItemUrl(repo, number, kind)} label={`Open ${repoLabel(repo)}#${number} on GitHub`} className="mt-[calc((1lh-1.25rem)/2)]" />}
     </span>
   );
 }

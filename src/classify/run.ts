@@ -35,7 +35,7 @@ import type { Db } from "../db/index.ts";
 import { loadItems as loadMirrorItems, loadRepos } from "../data/mirror/index.ts";
 import { loadRunsById, recordUsage, type UsageRow } from "../data/inference/index.ts";
 import { saveJevChunk, saveVerdicts as saveVerdictRows, type JevFailed, type VerdictInput } from "../data/triage/index.ts";
-import { ensurePrompts, guidanceOf } from "../data/prompts/index.ts";
+import { ensurePrompts, guidanceOf, reviewInstructionsOf } from "../data/prompts/index.ts";
 import { loadCallPrompt } from "../data/runners/index.ts";
 import { effect } from "../db/effects.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
@@ -304,11 +304,9 @@ function refsOf(input: readonly unknown[]): ItemRef[] {
     // A duplicate pair: both items.
     else if (typeof x.repo === "string" && x.a && x.b) out.push({ repo: x.repo, number: x.a.number }, { repo: x.repo, number: x.b.number });
     else if (typeof x.ref === "string") {
-      const r = parseRef(x.ref);
-      // A group of one repo's items, `repo#12+13` (duplicate comparisons): each of them.
-      const group = r ? null : /^([A-Za-z0-9._-]+)#(\d+(?:\+\d+)+)$/.exec(x.ref.trim());
-      if (r) out.push(r);
-      else if (group) out.push(...group[2]!.split("+").map((n) => ({ repo: group[1]!, number: Number(n) })));
+      // AutoCraft's own `repo#12`, or a group of one repo's items, `repo#12+13` (duplicate comparisons): each of them.
+      const group = /^([A-Za-z0-9._-]+)#(\d+(?:\+\d+)*)$/.exec(x.ref.trim());
+      if (group) out.push(...group[2]!.split("+").map((n) => ({ repo: group[1]!, number: Number(n) })));
     }
   }
   return out;
@@ -519,8 +517,8 @@ async function askRemote<K extends ClaudePromptId>(id: K, model: string, input: 
   if (reference) input = input.map((x) => ({ ...x, reference: true })) as ClaudeInput[K];
   await ensurePrompts(db);
   const gRepo = (GUIDANCE_PROMPTS as readonly string[]).includes(id) ? guidanceRepo(input) : undefined;
-  const guidance = gRepo ? guidanceOf(gRepo) : "";
-  if (guidance) input = input.map((x) => ({ ...x, repo_guidance: guidance })) as ClaudeInput[K];
+  const guidance = gRepo ? guidanceOf(gRepo) : "", review = gRepo ? reviewInstructionsOf(gRepo) : "";
+  if (guidance || review) input = input.map((x) => ({ ...x, ...(guidance && { repo_guidance: guidance }), ...(review && { repo_review: review }) })) as ClaudeInput[K];
   const parts = claudeParts(id, input, sandboxed, true);
   const items = refsOf(input);
   const resume = ses?.resume;

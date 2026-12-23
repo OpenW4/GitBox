@@ -19,7 +19,7 @@ import { basename, dirname, join } from "node:path";
 import { EXEC_TIMEOUT_MS } from "../github/exec.ts";
 import { exec, GIT_ENV, gitDirEnv, Git, HARDENING, NETWORK_GIT_TIMEOUT_MS } from "../github/git.ts";
 import { sweepLooseLeftovers } from "../github/fetch-lock.ts";
-import { ownerOf } from "../owners.ts";
+import { slugOf } from "../owners.ts";
 import { LocalInputError } from "./kube-api.ts";
 
 /** Rounds of listing and copying one repair makes at most: a missing tree hides what is under it until it is copied. */
@@ -85,7 +85,7 @@ export type RepairFetch = (dir: string, repo: string, sha: string) => Promise<vo
 /** The repair's fetch: the commit alone from GitHub, as AutoCraft's clones fetch it (src/build/workspace-launch.ts cloneWith). */
 export const githubRepairFetch: RepairFetch = async (dir, repo, sha) => {
   const g = new Git(exec, dirname(dir), basename(dir));
-  await g.must(["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${ownerOf(repo)}/${repo}.git`, `+${sha}:refs/repair/head`]);
+  await g.must(["fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", `https://github.com/${slugOf(repo)}.git`, `+${sha}:refs/repair/head`]);
 };
 
 /**

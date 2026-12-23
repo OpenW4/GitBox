@@ -63,7 +63,7 @@ export function readPushCheck(text: string): GateProblem[] | null {
  */
 export async function pushCheck(input: GateInput, db: Db): Promise<GateProblem[]> {
   const { task } = input;
-  const title = (await loadItems(db, [task.item], "text")).get(refKey(task.item.repo, task.item.number))?.title ?? "";
+  const title = (task.kind === "implement" ? input.issueTitle : (await loadItems(db, [task.item], "text")).get(refKey(task.item.repo, task.item.number))?.title) ?? "";
   const { id, text } = await askTaskRunner(db, task, PUSH_CHECK_ID, [pushCheckInput(input, title)], "push check");
   const problems = readPushCheck(text);
   if (problems === null) throw new InfraError("call", `push check call ${id} replied with no verdict`);

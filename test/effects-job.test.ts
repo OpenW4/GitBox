@@ -25,7 +25,8 @@ import { dueEffects } from "../src/data/effects/index.ts";
 import { coreWriters } from "../src/effects/writers.ts";
 import type { Effect, EffectRow } from "../src/effects/contract.ts";
 import { resumeWritesForTests, stopWrites, writeBudget } from "../src/github/write.ts";
-import { setRepoSwitches } from "../src/data/control/index.ts";
+import { setRepoSwitches, writeSetting } from "../src/data/control/index.ts";
+import { readOnlyRefusal } from "../src/github/read-only.ts";
 import { applyPlaces, type PlaceEvent } from "../src/item/place.ts";
 import { openBurst } from "../src/data/merge/train.ts";
 import { expectFlat } from "./helpers/query-count.ts";
@@ -70,10 +71,10 @@ function install(exec: Exec): void {
 
 /**
  * Statements each write may add: the item's claim, the identity the write is made as (read for its lane and its audit row), the
- * audit row added before the call, and its finish with the settle after it. The round reads the grant's switches and rows, and
- * books the write budget, once.
+ * tracked repos for the AutoCraft Enabled check (on Postgres the process's held reading serves it), the audit row added before
+ * the call, and its finish with the settle after it. The round reads the grant's switches and rows, and books the write budget, once.
  */
-const PER_WRITE = 6;
+const PER_WRITE = 7;
 
 /**
  * A status comment's writer also reads the PR's status row and item row and its repo's grant (two), saves the status row, and
@@ -115,11 +116,12 @@ test("a merge check costs a fixed number of statements, however many one run sen
 });
 
 /**
- * Statements one write sent alone may cost: the read of what was posted, the guard, the audit around the call and the save. A
+ * Statements one write sent alone may cost: the read of what was posted, the guard, the tracked repos for the AutoCraft Enabled
+ * check, the audit around the call and the save. A
  * comment's audit also reads its earlier tries and the write pace (src/github/write.ts), and a new status comment is stored in
  * the mirror (two, after three reads of the names a comment addresses the pipeline by); neither reads the item's state or view.
  */
-const ONE_WRITE = { "merge-check": 8, "status-comment": 16 } as const;
+const ONE_WRITE = { "merge-check": 9, "status-comment": 17 } as const;
 
 /** Item #1's pending row of `kind`, as the outbox reads it. */
 async function rowOf(w: World, kind: "merge-check" | "status-comment"): Promise<EffectRow> {
@@ -578,4 +580,49 @@ test("a car that forms re-checks its members, not every PR waiting in the repo's
   }, 4, 12);
   const waits = await db!.prepare("SELECT number, wait_ref FROM item_state WHERE repo = 'app' AND number <= ? ORDER BY number").all(k);
   assert.deepEqual(waits, Array.from({ length: k }, (_, i) => ({ number: i + 1, wait_ref: `batch:${cars[1]}` })), "the members wait on their car");
+});
+
+test("read-only mode: each GitHub write queued before it fails once with one history line and reaches no writer, and none goes out once it is off", async () => {
+  const w = await setup(4);
+  // Every follow-up is over the daily cap: the refusal comes first all the same.
+  await writeSetting(w.db, "followup_daily_max", "0");
+  const gh = fakeGitHub();
+  installEffectWriters(coreWriters({ exec: gh.exec }));
+  const item = (number: number) => ({ repo: "app", number });
+  await enqueue(w.db, [
+    { item: item(1), as: null, key: "ro:comment", kind: "comment", body: "hello" },
+    { item: item(2), as: null, key: "ro:status", kind: "status-comment", line: "Working", body: "Working on it" },
+    { item: item(3), as: null, key: "ro:assign", kind: "assignment", assign: true },
+    { item: item(4), as: null, key: "ro:follow-up", kind: "open-issue", title: "A follow-up", body: "Something to fix" },
+    { item: item(1), as: null, key: "ro:reply", kind: "reply", via: "dashboard", ref: null, body: "Seen" },
+  ], AT);
+  const audit = Number((await w.rows("SELECT COUNT(*) AS n FROM audit"))[0]!.n);
+  process.env.AUTOCRAFT_GITHUB_READ_ONLY = "1";
+  try {
+    await runOutbox(w.db, AT);
+    await runOutbox(w.db, new Date(Date.parse(AT) + 60 * 60_000).toISOString());
+  } finally {
+    delete process.env.AUTOCRAFT_GITHUB_READ_ONLY;
+  }
+  await runOutbox(w.db, new Date(Date.parse(AT) + 2 * 60 * 60_000).toISOString());
+  const rows = await w.rows("SELECT kind, state, tries, error FROM effects ORDER BY id");
+  for (const r of rows.filter((x) => x.kind !== "reply")) {
+    assert.deepEqual([r.state, Number(r.tries)], ["failed", 1], String(r.kind));
+    assert.match(String(r.error), /read-only evaluation/);
+  }
+  assert.equal(rows.find((x) => x.kind === "reply")!.state, "done", "a reply shown in the dashboard is not a GitHub write");
+  assert.equal(Number((await w.rows("SELECT COUNT(*) AS n FROM item_events WHERE kind = 'effect-failed'"))[0]!.n), 4, "one history line each");
+  assert.deepEqual(gh.seen, [], "GitHub is not called");
+  assert.equal(Number((await w.rows("SELECT COUNT(*) AS n FROM audit"))[0]!.n), audit, "no write was begun");
+});
+
+test("read-only mode: a writer's refusal is final, though the mode came on after the outbox looked", async () => {
+  const w = await setup(1);
+  await enqueue(w.db, comments(1), AT);
+  let sent = 0;
+  const out = await runOutbox(w.db, AT, { send: async () => { sent++; throw new Error("app#1: the comment was not posted", { cause: readOnlyRefusal("core-comment on app#1") }); } });
+  await runOutbox(w.db, new Date(Date.parse(AT) + 60 * 60_000).toISOString(), { send: async () => { sent++; return { ok: true, result: null }; } });
+  assert.deepEqual({ failed: out.failed, retried: out.retried, sent }, { failed: 1, retried: 0, sent: 1 });
+  assert.deepEqual(await w.rows("SELECT state, tries FROM effects"), [{ state: "failed", tries: 1 }]);
+  assert.equal(Number((await w.rows("SELECT COUNT(*) AS n FROM item_events WHERE kind = 'effect-failed'"))[0]!.n), 1);
 });

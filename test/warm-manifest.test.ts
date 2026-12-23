@@ -55,8 +55,10 @@ function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { 
     if (req.method === "MOVE") {
       const to = decodeURIComponent(new URL(String(req.headers.destination)).pathname).replace(/^\/+/, "");
       const f = files.get(path);
-      if (!f) return send(404);
       if (files.has(to) && req.headers.overwrite === "F") return (refused++, send(412));
+      // As the cache's server does: an existing destination goes before the rename, even when that then fails.
+      files.delete(to);
+      if (!f) return send(403);
       files.delete(path);
       files.set(to, { ...f, modified: Date.now() });
       return send(201);
@@ -71,11 +73,14 @@ function fakeDav(): Promise<{ server: Server; url: string; files: Map<string, { 
     }
     if (req.method === "DELETE") return send(files.delete(path) ? 204 : 404);
     if (req.method === "PROPFIND") {
+      const fileRow = (p: string, f: { body: Buffer; modified: number }) => `<D:response><D:href>/${p}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>${f.body.length}</D:getcontentlength><D:getlastmodified>${new Date(f.modified).toUTCString()}</D:getlastmodified></D:prop></D:propstat></D:response>`;
+      const own = files.get(path);
+      if (own) return send(207, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">${fileRow(path, own)}</D:multistatus>`, { "content-type": "application/xml" });
       if (!dirs.has(path)) return send(404);
       const under = (p: string) => (path ? p.startsWith(`${path}/`) && !p.slice(path.length + 1).includes("/") : !p.includes("/"));
       const rows = [`<D:response><D:href>/${path}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>`];
       for (const d of dirs) if (d && under(d)) rows.push(`<D:response><D:href>/${d}/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>`);
-      for (const [p, f] of files) if (under(p)) rows.push(`<D:response><D:href>/${p}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>${f.body.length}</D:getcontentlength><D:getlastmodified>${new Date(f.modified).toUTCString()}</D:getlastmodified></D:prop></D:propstat></D:response>`);
+      for (const [p, f] of files) if (under(p)) rows.push(fileRow(p, f));
       return send(207, `<?xml version="1.0"?><D:multistatus xmlns:D="DAV:">${rows.join("")}</D:multistatus>`, { "content-type": "application/xml" });
     }
     send(405);
@@ -141,7 +146,7 @@ test("warm store: publish, restore, delta publish, hard-linked restore, gc and r
   });
 
   // Round trip through the pod phases.
-  assert.equal(await podPhase("warm-publish", env({ AUTOCRAFT_WARM_TARGET: src.target, AUTOCRAFT_WARM_CARGO_HOME: src.cargoHome, AUTOCRAFT_WARM_REPO: "storytold/deckcraft", AUTOCRAFT_WARM_COMMIT: "a".repeat(40) })), 0);
+  assert.equal(await podPhase("warm-publish", env({ AUTOCRAFT_WARM_TARGET: src.target, AUTOCRAFT_WARM_CARGO_HOME: src.cargoHome, AUTOCRAFT_WARM_REPO: "home-org/deckcraft", AUTOCRAFT_WARM_COMMIT: "a".repeat(40) })), 0);
   const first = blobPuts();
   assert.ok(first > 0);
   const r1 = { target: join(tmp, "r1/target"), cargoHome: join(tmp, "r1/cargo") };
@@ -153,7 +158,7 @@ test("warm store: publish, restore, delta publish, hard-linked restore, gc and r
   assert.ok(!want.some((e) => e.path.includes("incremental") || e.path.startsWith("cargo/bin")), "exclusions and the CARGO_HOME subset hold");
 
   // Republishing the same tree uploads no blob.
-  const pub = (commit: string) => store.publish({ key: "deckcraft", repo: "storytold/deckcraft", commit, image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
+  const pub = (commit: string) => store.publish({ key: "deckcraft", repo: "home-org/deckcraft", commit, image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
   assert.equal((await pub("a".repeat(40))).uploaded, 0);
   assert.equal(blobPuts(), first);
 
@@ -170,7 +175,7 @@ test("warm store: publish, restore, delta publish, hard-linked restore, gc and r
   sameTree(await walkTree({ target: r2.target, cargoHome: r2.cargo }), await walkTree(src));
 
   // A stored blob close to gc's age limit is uploaded again, which renews its time.
-  const refresh = await store.publish({ key: "deckcraft", repo: "storytold/deckcraft", commit: "b".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey, minBlobAgeMs: 1 });
+  const refresh = await store.publish({ key: "deckcraft", repo: "home-org/deckcraft", commit: "b".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey, minBlobAgeMs: 1 });
   assert.equal(refresh.uploaded, refresh.blobs);
 
   // gc keeps the newest three manifests and drops blobs only the older ones use, once they are old enough.
@@ -213,7 +218,7 @@ test("warm store: publish, restore, delta publish, hard-linked restore, gc and r
   const report = JSON.parse(readFileSync(msg, "utf8"));
   assert.deepEqual([report.warm, report.badBlobs], [null, [(rlib as { sha256: string }).sha256]]);
   assert.deepEqual([readdirSync(r8.target), readdirSync(r8.cargo)], [[], []]);
-  const fixed = await store.publish({ key: "deckcraft", repo: "storytold/deckcraft", commit: "e".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey, recheck: report.badBlobs });
+  const fixed = await store.publish({ key: "deckcraft", repo: "home-org/deckcraft", commit: "e".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey, recheck: report.badBlobs });
   assert.equal(fixed.repaired, 1);
   assert.ok(await store.restore("deckcraft", { target: join(tmp, "r9/target") }, [publicKey]));
 
@@ -231,14 +236,71 @@ test("warm store: two publishers of the same blob both succeed through the serve
   });
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const src = makeTree(join(tmp, "src"));
-  const store = () => new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" } });
-  const pub = (key: string) => store().publish({ key, repo: "storytold/deckcraft", commit: "a".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
+  // The first request of each of the two publishers waits for the other's, so they reach the server together: they walk
+  // their trees one after the other, and a start apart longer than a lock is held never meets one.
+  let arrived = 0;
+  let together!: () => void;
+  const both = new Promise<void>((r) => (together = r));
+  const store = () => {
+    let first = true;
+    const fetchImpl = (async (url: string, init: RequestInit) => {
+      if (first) {
+        first = false;
+        if (++arrived === 2) together();
+        await both;
+      }
+      return fetch(url, init);
+    }) as typeof fetch;
+    return new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" }, fetchImpl });
+  };
+  const pub = (key: string) => store().publish({ key, repo: "home-org/deckcraft", commit: "a".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
   const [a, b] = await Promise.all([pub("one"), pub("two")]);
   assert.ok(a.uploaded > 0 && b.uploaded > 0, "both found the blobs missing");
   assert.ok(dav.refusedMoves() > 0, "the later move kept the stored blob");
   assert.ok(dav.lockedAnswers() > 0, "the publishers met the server's locks");
   assert.ok(![...dav.files.keys()].some((p) => p.includes(".tmp-")), "no temporary upload is left");
   for (const key of ["one", "two"]) assert.ok(await store().restore(key, { target: join(tmp, key, "target"), cargo: join(tmp, key, "cargo") }, [publicKey]));
+});
+
+test("warm store: a publish survives dropped connections, and a dead store fails it with the cause", async (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), "warm-drop-"));
+  const dav = await fakeDav();
+  t.after(() => {
+    dav.server.close();
+    rmSync(tmp, { recursive: true, force: true });
+  });
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const src = makeTree(join(tmp, "src"));
+  const lost = (code: string) => new TypeError("fetch failed", { cause: Object.assign(new Error("lost"), { code }) });
+  const store = (fetchImpl: typeof fetch, retryForMs?: number) => new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" }, fetchImpl, retryForMs });
+  const pub = (s: WarmStore) => s.publish({ key: "deckcraft", repo: "home-org/deckcraft", commit: "a".repeat(40), image: null, rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
+
+  // The first request of each kind is lost: a move after the server did it, an upload part way through its body.
+  const flaky = () => {
+    const seen: string[] = [];
+    const f = (async (url: string, init: RequestInit) => {
+      const kind = init.body instanceof ReadableStream ? "upload" : init.method!;
+      const first = !seen.includes(kind);
+      seen.push(kind);
+      if (!first) return fetch(url, init);
+      if (kind === "upload") await (init.body as ReadableStream).getReader().read();
+      if (kind === "MOVE") await fetch(url, init);
+      throw lost(kind === "upload" || kind === "MOVE" ? "ECONNRESET" : "EAI_AGAIN");
+    }) as typeof fetch;
+    return { f, seen };
+  };
+  const one = flaky();
+  await pub(store(one.f));
+  for (const kind of ["PROPFIND", "MKCOL", "upload", "MOVE", "PUT"]) assert.ok(one.seen.includes(kind), `${kind} was lost once`);
+
+  // Old blobs are replaced; a move whose answer was lost must not delete the blob it put in place.
+  for (const f of dav.files.values()) f.modified = 0;
+  await pub(store(flaky().f));
+  assert.ok(await store(fetch).restore("deckcraft", { target: join(tmp, "out/target"), cargo: join(tmp, "out/cargo") }, [publicKey]));
+
+  let calls = 0;
+  await assert.rejects(pub(store((async () => { calls++; throw lost("ECONNREFUSED"); }) as typeof fetch, 1000)), /ECONNREFUSED/);
+  assert.ok(calls > 0);
 });
 
 test("clearDir empties a tree with read-only directories and files", () => {
@@ -290,7 +352,7 @@ test("warm restore onto a non-empty target: one built with this image and Cargo.
   writeFileSync(join(src.target, WARM_BASE_MARK), "{}");
   assert.ok(!(await walkTree(src)).some((e) => e.path.endsWith(WARM_BASE_MARK)));
   await new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" } })
-    .publish({ key: "photocraft", repo: "storytold/photocraft", commit: "a".repeat(40), image: "rust:1", rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
+    .publish({ key: "photocraft", repo: "home-org/photocraft", commit: "a".repeat(40), image: "rust:1", rustc: null, envHash: null, checkout: null, source: src, signKey: privateKey });
   // The checkout is read-only, as in the build pod; the target dir is the writable volume inside it.
   const target = join(tmp, "checkout/target");
   mkdirSync(join(tmp, "checkout"));
@@ -327,7 +389,7 @@ test("warm restore: a producer's checkout gets old mtimes for unchanged files, a
   writeFileSync(join(tmp, "verify.pem"), publicKey.export({ type: "spki", format: "pem" }));
   const commit = "c".repeat(40);
   await new WarmStore({ readUrl: dav.url, writeUrl: dav.url, auth: { user: "w", password: "secret" } })
-    .publish({ key: "photocraft", repo: "storytold/photocraft", commit, image: "rust:1", rustc: null, envHash: "env-a", checkout: null, trimmed: true, source: makeTree(join(tmp, "src")), signKey: privateKey });
+    .publish({ key: "photocraft", repo: "home-org/photocraft", commit, image: "rust:1", rustc: null, envHash: "env-a", checkout: null, trimmed: true, source: makeTree(join(tmp, "src")), signKey: privateKey });
   const work = join(tmp, "work");
   for (const f of ["src/crates/a/lib.rs", "src/crates/b/lib.rs", "ext/craft-fonts/fonts.toml"]) {
     mkdirSync(join(work, f, ".."), { recursive: true });

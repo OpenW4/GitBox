@@ -4,7 +4,8 @@
 import type { Embedder } from "../embed/model.ts";
 import type { VectorIndex } from "../embed/vectors.ts";
 import { isPublicRepo, publicRepoNames } from "../public/status.ts";
-import { loadRepos, loadItems } from "../data/mirror/index.ts";
+import { loadItems } from "../data/mirror/index.ts";
+import { knownSlug } from "../owners.ts";
 import { loadPublicItems } from "../data/views/public-status.ts";
 import type { Db } from "../db/index.ts";
 import { withoutBotBlocks } from "../itemtools/server/bot-text.ts";
@@ -110,14 +111,12 @@ export class Search {
     const hits = (await index.nearest(db, vec, SCAN, undefined, only)).filter((h) => isPublic.has(h.repo));
     if (!hits.length) return out;
     const refs = hits.map((h) => ({ repo: h.repo, number: h.number }));
-    const [items, visible, repos] = await db.together(() => Promise.all([
-      loadItems(db, refs, "full"), loadPublicItems(db, refs), loadRepos(db, { all: true, names: [...new Set(hits.map((h) => h.repo))] }),
-    ]));
+    const [items, visible] = await db.together(() => Promise.all([loadItems(db, refs, "full"), loadPublicItems(db, refs)]));
     const facts = new Map<string, Fact>();
     for (const [key, x] of items) {
-      const owner = repos.get(x.repo)?.owner;
-      if ((x.kind !== "issue" && x.kind !== "pr") || !visible.has(key) || (!x.url && !owner)) continue;
-      facts.set(key, { ...x, url: x.url ?? `https://github.com/${owner!}/${x.repo}/${x.kind === "pr" ? "pull" : "issues"}/${x.number}` });
+      const slug = knownSlug(x.repo);
+      if ((x.kind !== "issue" && x.kind !== "pr") || !visible.has(key) || (!x.url && !slug)) continue;
+      facts.set(key, { ...x, url: x.url ?? `https://github.com/${slug!}/${x.kind === "pr" ? "pull" : "issues"}/${x.number}` });
     }
     for (const h of hits) {
       const r = facts.get(`${h.repo}#${h.number}`);

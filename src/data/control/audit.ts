@@ -24,7 +24,7 @@ const BULK_SHARE = 0.5;
  */
 export const CONTENT_ACTIONS: ReadonlySet<string> = new Set([
   "act-comment", "fixup-comment", "fixissue-comment", "conflict-comment", "cifix-comment", "implement-comment", "eval-comment", "groom-comment",
-  "pr-status-comment", "pr-status-ping", "fixissue-claim", "core-comment", "core-reply", "core-close-comment", "core-ask-author",
+  "pr-status-comment", "pr-status-ping", "fixissue-claim", "core-comment", "core-pr-review", "core-reply", "core-close-comment", "core-ask-author",
   "github-command-reply", "review-post",
   "core-followup", "eval-issue", "postmerge-file", "act-open-issue", "premerge-followup", "discord-issue-open", "discord-issue-bot",
   "batch-pr", "fixissue-pr", "implement-pr", "carry-pr", "red-main-pr",

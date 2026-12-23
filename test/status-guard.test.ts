@@ -45,7 +45,7 @@ test("an unstarted item gets a first comment only if opened after the first pass
   try {
     const db = await t.open({ app: true });
     const q = queryDb(db);
-    await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+    await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
     const add = async (number: number, created: string, updated: string): Promise<void> => {
       await q.run(q.k.insertInto("main.items").values({ repo: "app", number, kind: "pr", state: "OPEN", created_at: created, updated_at: updated } as never));
       await ensureItemRow(db, { repo: "app", number }, "pr", AT);

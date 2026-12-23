@@ -1,6 +1,7 @@
 // The review takeover (a `do` with preset `takeover`, TaskTrigger.takeover): a writer's changes-requested review that stood for the
 // repo's review_takeover_hours with no activity of the author (src/item/next.ts reviewHold) is made by AutoCraft. The harness reads
-// the reviews live (their body and the reviewer's unresolved threads), a model reading (takeover.classify) splits them into concrete
+// the reviews live (their body and the reviewer's threads nobody with write access resolved, in the words of people with write
+// access to the repo only), a model reading (takeover.classify) splits them into concrete
 // changes or calls them an objection to the scope or design; changes become the session's instruction, and so the push check's
 // scope, and the session runs as any `do` does. After a push, or when the changes were there already, a second reading
 // (takeover.proof) checks each change against the pull request's own change since the reviewed commit (treeAt: the commits a merge
@@ -14,8 +15,10 @@ import { loadItems, loadRepos, refKey } from "../data/mirror/index.ts";
 import { loadTask } from "../data/task/index.ts";
 import { InfraError, infraLayerOf } from "../effects/infra.ts";
 import { exec, fixupDir, Git, GitKilledError } from "../github/git.ts";
-import { Client } from "../mirror.ts";
-import { ownerOf } from "../owners.ts";
+import { isOwnLogin, ownLogins } from "../github/identity.ts";
+import { freshWrite, type PermissionFn } from "../remote/permission.ts";
+import { Client, type Querier } from "../mirror.ts";
+import { ghNameOf, ownerOf } from "../owners.ts";
 import { t } from "../i18n/index.ts";
 import { readReviewTexts, type ReviewText } from "../merge/changes-requested.ts";
 import type { StandingReview } from "../item/contract.ts";
@@ -24,7 +27,7 @@ import type { GateDeps } from "./gate.ts";
 import { runTask, type SessionDeps } from "./session.ts";
 import { askTaskRunner } from "./push-check.ts";
 import {
-  pathsIn, PROOF_CLAIMS_MAX, PROOF_DIFF_CAP, PROOF_FILES_MAX, readClassification, readProof, reportedPlaces, reviewersOf, takeoverInstruction,
+  leftOutOf, pathsIn, PROOF_CLAIMS_MAX, PROOF_DIFF_CAP, PROOF_FILES_MAX, readClassification, readProof, reportedPlaces, reviewersOf, TAKEOVER_READING, takeoverInstruction,
   type TakeoverClass, type TakeoverClassifyInput, type TakeoverProofInput,
 } from "./takeover-text.ts";
 
@@ -51,14 +54,24 @@ export type TakeoverDeps = {
 
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e).replace(/\s+/g, " ").slice(0, 300);
 
-export const takeoverDeps: TakeoverDeps = {
-  async read(_db, task, ids) {
+/** TakeoverDeps.read over GitHub's `querier`, with each login's write access from `permission` (default: the GitHub App). */
+export const reviewReader = (querier: () => Querier, permission?: PermissionFn): TakeoverDeps["read"] =>
+  async (db, task, ids) => {
+    const { repo, number } = task.item;
     try {
-      return await readReviewTexts(new Client(1000, undefined, { waits: false }), task.item.repo, task.item.number, ids);
+      const own = await ownLogins(db, repo);
+      return await readReviewTexts(querier(), repo, number, ids, {
+        access: (login) => freshWrite(db, login, repo, permission),
+        // A bare app slug is not taken as AutoCraft's: a person may have that name.
+        own: (login) => isOwnLogin(own, login) && !own.has(`${login.toLowerCase()}[bot]`),
+      });
     } catch (e) {
       throw new InfraError("github", `the reviews of ${task.item.repo}#${task.item.number} could not be read: ${errorText(e)}`, { cause: e });
     }
-  },
+  };
+
+export const takeoverDeps: TakeoverDeps = {
+  read: reviewReader(() => new Client(1000, undefined, { waits: false })),
   async classify(db, task, input) {
     return readClassification((await askTaskRunner(db, task, "takeover.classify", [input], "review takeover's reading")).text);
   },
@@ -73,7 +86,7 @@ export const takeoverDeps: TakeoverDeps = {
     const base = (await loadItems(db, [task.item], "pr")).get(refKey(repo, task.item.number))?.base_ref
       ?? (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
     if (!base) throw new InfraError("github", `the base branch of ${repo}#${task.item.number} is not in the mirror yet`);
-    return await treeAt(new Git(exec, fixupDir(), repo), ownerOf(repo), repo, base, from, head);
+    return await treeAt(new Git(exec, fixupDir(), repo), ownerOf(repo), ghNameOf(repo), base, from, head);
   },
   session: (db, task, run, kind, deps) => runTask(db, task, run, kind, deps),
 };
@@ -240,13 +253,14 @@ export async function takeoverRun(db: Db, task: Task, run: TaskRun, kind: KindMo
   const standing = texts.filter((x) => x.state === "CHANGES_REQUESTED");
   const reviews = tk.reviews.filter((r) => standing.some((x) => x.id === r.id));
   if (!reviews.length) return { end: "outcome", outcome: "nothing-to-do", result: { summary: t("The review no longer requests changes: nothing to take over.") } };
-  if (tk.proof) {
-    const { taskId, commit, points } = tk.proof;
+  // Points another version of the reading made are not proven: the run takes the reviews over afresh.
+  if (tk.proof?.reading === TAKEOVER_READING) {
+    const { taskId, commit, points, leftOut } = tk.proof;
     // The session's report counts only when it was made at the commit this run proves.
     const first = await loadTask(db, taskId);
     const report = first && (first.pushedHead ?? first.headAtStart) === commit ? reportText(first.result) : "";
     const p = await prove(db, task, d, reviewedCommit(standing), commit, points, { threads: threadsOf(standing), report }, true);
-    const takeover: TakeoverResult = { reviews, classification: "changes", points: p.points, commit, ...(p.error !== undefined && { error: p.error }) };
+    const takeover: TakeoverResult = { reviews, classification: "changes", points: p.points, commit, reading: TAKEOVER_READING, ...(leftOut && { leftOut }), ...(p.error !== undefined && { error: p.error }) };
     const at = commit.slice(0, 7);
     const summary = p.error === undefined
       ? t("The requested changes at {commit} were checked again.", { commit: at })
@@ -254,16 +268,17 @@ export async function takeoverRun(db: Db, task: Task, run: TaskRun, kind: KindMo
     return { end: "outcome", outcome: "nothing-to-do", result: { summary, takeover } };
   }
   const ref = `${task.item.repo}#${task.item.number}`;
-  const title = (await loadItems(db, [task.item], "text")).get(refKey(task.item.repo, task.item.number))?.title ?? "";
-  const cls = await d.classify(db, task, { ref, title, reviews: standing.map(inputOf) });
+  const input = standing.map(inputOf);
+  const cls = await d.classify(db, task, { ref, reviews: input });
   if (!cls) return { end: "outcome", outcome: "failed", why: t("the reading of the review gave no answer") };
   if (cls.kind === "objection") return objectionEnd(reviews, cls.why);
   const end = await d.session(db, { ...task, instruction: takeoverInstruction(reviews, cls.points) }, run, kind, deps.session);
   if (end.end !== "outcome" || (end.outcome !== "pushed" && end.outcome !== "nothing-to-do")) return end;
   const head = end.pushedHead ?? start;
   const p = await prove(db, task, d, reviewedCommit(standing), head, cls.points, { threads: threadsOf(standing), report: reportText(end.result) }, false);
+  const leftOut = [...leftOutOf(input), ...(cls.cut ? [t("the end of a requested change longer than AutoCraft takes")] : [])];
   const takeover: TakeoverResult = {
-    reviews, classification: "changes", points: p.points, commit: head,
+    reviews, classification: "changes", points: p.points, commit: head, reading: TAKEOVER_READING, ...(leftOut.length && { leftOut }),
     ...(p.error !== undefined && { error: p.error }), ...(p.infra && { infra: p.infra }),
   };
   const result: TaskResult = { ...end.result, takeover };

@@ -51,7 +51,7 @@ async function measure(o: { tools: number; holdMs: number; wakes: boolean }): Pr
     const db = o.wakes ? withLocalNotify(raw) : raw;
     allocation.pollMs = 10;
     await saveSettings(db, [{ key: "core_v2", value: "1" }], "test");
-    await putRepos(db, { name: item.repo, owner: "storytold", visibility: "public" });
+    await putRepos(db, { name: item.repo, owner: "home-org", visibility: "public" });
     const now = new Date().toISOString();
     await db.run(db.k.insertInto("items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
     const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD, env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
@@ -142,7 +142,7 @@ test("a wait for a starting workspace ends at the workspace's wake, not at its n
     const db = withLocalNotify(await t.open({ app: true }));
     const now = new Date().toISOString();
     const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD, env_id: "k", state: "starting", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
-    const session = { id: 1, item, form: "read-only" as const, workspaceId: String(ws), head: HEAD, lastCallId: null, state: "live" as const, turns: 0, cost: 0, startedAt: now, endedAt: null };
+    const session = { id: 1, item, form: "read-only" as const, workspaceId: String(ws), head: HEAD, lastCallId: null, state: "live" as const, turns: 0, cost: 0, startedAt: now, endedAt: null, gated: true };
     // A poll interval far past the test's limit: only the wake can end the wait in time.
     const pollMs = 10 * 60_000;
     const started = Date.now();

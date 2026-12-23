@@ -19,7 +19,7 @@ type Pick2<K extends keyof ItemRowAll> = Pick<ItemRowAll, K>;
 export type ItemRef = Pick2<"repo" | "number" | "kind" | "state">;
 export type ItemLabels = ItemRef & Pick2<"url" | "labels">;
 export type ItemCard = ItemRef & Pick2<"title" | "url" | "author" | "author_type" | "labels" | "assignees" | "comments_count" | "is_draft" | "created_at" | "updated_at" | "closed_at" | "merged_at" | "merged_by" | "state_reason">;
-export type ItemPr = ItemRef & Pick2<"author" | "author_id" | "author_type" | "assignees" | "is_draft" | "updated_at" | "additions" | "deletions" | "changed_files" | "head_oid" | "head_ref" | "head_repo" | "base_ref" | "mergeable" | "maintainer_can_modify" | "review_decision" | "ci_state" | "closing_issues" | "closed_at" | "merged_at">;
+export type ItemPr = ItemRef & Pick2<"author" | "author_id" | "author_type" | "assignees" | "is_draft" | "created_at" | "updated_at" | "additions" | "deletions" | "changed_files" | "head_oid" | "head_ref" | "head_repo" | "base_ref" | "mergeable" | "maintainer_can_modify" | "review_decision" | "ci_state" | "closing_issues" | "closed_at" | "merged_at">;
 export type ItemText = ItemCard & Pick2<"body" | "author_id" | "author_association" | "additions" | "deletions" | "changed_files" | "closing_issues" | "text_refs" | "head_oid" | "embed_hash" | "class_hash" | "class_scheme">;
 /** Every column of `items` (no `fts`). */
 export type ItemFull = Omit<ItemRowAll, "jev_failed_hash">;
@@ -80,7 +80,12 @@ export type DiffFactsKey = { ref: RefKey; head: string };
 export type RepoCiSignals = { known: boolean; noCi: boolean };
 
 export type RepoRow = Selectable<DB["repos"]>;
-export type RepoMeta = { name: string; owner: string; visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null };
+/**
+ * A repo as GitHub answered for it: its current `owner` and `name`, and its id. `key` is the row a read by name asked about, when it
+ * was one (GitHub follows a rename or transfer and answers with the repo's current owner and name).
+ */
+export type RepoSeen = { key?: string; owner: string; name: string; github_id?: number | null };
+export type RepoMeta = RepoSeen & { visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null };
 export type SyncPlan = { repos: Map<string, RepoRow>; synced: Set<string>; broken: Set<string>; /** Every repo with a failure on record. */ failing: Set<string>; state: SyncState };
 
 /** The one `sync_state` row. */

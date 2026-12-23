@@ -22,7 +22,22 @@ concurrency:
   group: docker-publish-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Registries need a lowercase name; the `repository-name` job refuses a mixed-case repository.
+  IMAGE: ${{ github.repository }}
+
 jobs:
+  repository-name:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require a lowercase repository name
+        run: |
+          if [[ "${GITHUB_REPOSITORY,,}" != "$GITHUB_REPOSITORY" ]]; then
+            echo "::error::Image names derive from $GITHUB_REPOSITORY, which must be lowercase"
+            exit 1
+          fi
+
   # One image per run: the shared workflow names its digest artifacts per
   # platform, so two image builds in one run would mix up their digests.
   # The app image is built on the cluster's own runners (Docker-in-Docker), for
@@ -32,6 +47,7 @@ jobs:
   publish:
     if: github.event_name != 'workflow_dispatch' || inputs.image == 'app'
     name: Build and push
+    needs: repository-name
     runs-on: artcraft-k8s-main
     timeout-minutes: 45
     steps:
@@ -58,15 +74,17 @@ jobs:
           # The dashboard shows this commit on its prompts page; there is no .git in the image.
           docker build --platform linux/amd64 --file deploy/container/Dockerfile \
             --build-arg "SOURCE_COMMIT=$GITHUB_SHA" \
-            --tag "ghcr.io/storytold/autocraft:$tag" --tag "docker.io/storytold/autocraft:$tag" .
-          docker push "ghcr.io/storytold/autocraft:$tag"
-          docker push "docker.io/storytold/autocraft:$tag"
+            --build-arg "PREVIOUS_IMAGE=ghcr.io/$IMAGE:main" \
+            --tag "ghcr.io/$IMAGE:$tag" --tag "docker.io/$IMAGE:$tag" .
+          docker push "ghcr.io/$IMAGE:$tag"
+          docker push "docker.io/$IMAGE:$tag"
 
   # Toolchain image for build pods (docs/operations.md "Build pods"), pushed as
-  # docker.io/storytold/autocraft:rust-stable so the cluster pulls it with the
+  # docker.io/<repository>:rust-stable so the cluster pulls it with the
   # same pull secret. Register its digest with `envs add --toolchain-image`.
   # Built by a manual run with image=rust-stable.
   rust-stable:
+    needs: repository-name
     if: github.event_name == 'workflow_dispatch' && inputs.image == 'rust-stable'
     uses: storytold/craft-common-actions/.github/workflows/docker-build.yml@0bef64f155fcea81edbd9542381777358bfbdcf4
     secrets:
@@ -74,7 +92,7 @@ jobs:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
       images: |
-        docker.io/storytold/autocraft
+        ${{ format('docker.io/{0}', github.repository) }}
       dockerfile: deploy/container/Containerfile.rust-stable
       dhi-login: true
       context: deploy/container
@@ -85,10 +103,11 @@ jobs:
       timeout-minutes: 60
 
   # Toolchain image for build and workspace pods of Node repositories, pushed as
-  # docker.io/storytold/autocraft:node-24. Register its digest with
+  # docker.io/<repository>:node-24. Register its digest with
   # `envs set <env> --toolchain-image node-24=<ref>`. Built by a manual run with
   # image=node-24.
   node-24:
+    needs: repository-name
     if: github.event_name == 'workflow_dispatch' && inputs.image == 'node-24'
     uses: storytold/craft-common-actions/.github/workflows/docker-build.yml@0bef64f155fcea81edbd9542381777358bfbdcf4
     secrets:
@@ -96,7 +115,7 @@ jobs:
       DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
     with:
       images: |
-        docker.io/storytold/autocraft
+        ${{ format('docker.io/{0}', github.repository) }}
       dockerfile: deploy/container/Containerfile.node-24
       dhi-login: true
       context: deploy/container

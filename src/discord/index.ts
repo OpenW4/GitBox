@@ -37,6 +37,8 @@ import { ChannelAlerts } from "./channel-alerts.ts";
 import { changeRunnerRole, forgetReviewStarts, forgetVerifyRows, listChannelBriefs, listGuildRoles, loadRunnerChannels, loadRunnerRoles, markAlerts, markCommand, markReview, markRunner, markWatched, removeChannelTree, removeGuildRole, saveCategories, saveChannels, saveGuildRole, saveGuildRoles, setViewable, type CategoryRow, type ChannelReport } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { shownRepo } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 
 type Channel = { id: string; name?: string; type?: number; parent_id?: string | null; position?: number; permission_overwrites?: Overwrite[] };
 const CATEGORY = 4;
@@ -201,7 +203,7 @@ const USAGE = `usage: autocraft-server discord forget --message <message link or
        autocraft-server discord panel post <channel id>
        autocraft-server discord role-panel | role-panel set <channel id> <role id> | role-panel off
        autocraft-server discord filing list | add <owner/name> | remove <owner/name>
-       autocraft-server discord offer list | hide <name> | show <name>`;
+       autocraft-server discord offer list | hide <[owner/]name> | show <[owner/]name>`;
 
 function die(msg: string): never {
   console.error(msg);
@@ -331,10 +333,10 @@ async function discord(args: string[]): Promise<void> {
     console.log(`the Discord bot no longer files into ${b}`);
   } else if (sub === "offer" && a === "list") {
     const o = await offerState(db);
-    for (const r of o.repos) console.log(`${r.offered ? "offered" : "hidden "}  ${r.name}${r.label !== r.name ? `  (${r.label})` : ""}`);
+    for (const r of o.repos) console.log(`${r.offered ? "offered" : "hidden "}  ${shownRepo(r.name)}${r.label !== r.name ? `  (${r.label})` : ""}`);
     console.log(`${o.used} of ${o.max} places used`);
   } else if (sub === "offer" && (a === "hide" || a === "show") && b) {
-    if (!await setOffered(db, "cli", b, a === "show")) die(`${b} is not a public tracked repo`);
+    if (!await setOffered(db, "cli", repoArg(b), a === "show")) die(`${b} is not a public tracked repo`);
     console.log(`the Discord bot ${a === "show" ? "offers" : "no longer offers"} ${b}`);
   } else die(USAGE);
 }

@@ -1,9 +1,17 @@
 // Wire types for the dashboard API. They mirror the server's tables
 // (docs/dashboard-spec.md, Data) in camelCase.
 
-import type { UserSettings, UserSettingsReply } from "../../../src/remote/protocol.ts";
+import type { RunnersReply, UserSettings, UserSettingsReply } from "../../../src/remote/protocol.ts";
 import type { DiffLine } from "../../../src/prompts/diff.ts";
 export type RepoName = string;
+
+/** GET /api/repos/owners: by repo key, each visible repo's owner and its `owner/name` on GitHub, for repos with a known owner. */
+export interface RepoNames {
+  owners: Record<RepoName, string>;
+  slugs: Record<RepoName, string>;
+  /** The home owner, whose repos a bare name means; null when none is set. */
+  home: string | null;
+}
 
 export interface ItemRef {
   repo: RepoName;
@@ -131,6 +139,8 @@ export interface User {
   writeRepos: RepoName[];
   /** repos the user runs: an operator on every repo, a maintainer where GitHub grants write; per-repo and per-item actions (commands, hold, releases, areas) show for these */
   runRepos: RepoName[];
+  /** a maintainer because GitHub grants write on a tracked repo, not added by an operator: no agent tokens, Task Runners or agent build share */
+  auto?: boolean;
 }
 export type InferenceTier = "top" | "mid" | "small";
 export type InferenceEffort = "low" | "medium" | "high" | "xhigh" | "max";
@@ -230,18 +240,41 @@ export interface RepoLabels {
   conflicts: number;
 }
 
-/**
- * A repo's switch for automatic work (GET /api/repos/:repo/switch; POST with `{ on }` answers the same). On: AutoCraft also works the
- * items nobody started there (triage, reviews, fixes, the automatic merge rule); off: only what people start, approve or command runs.
- */
-export interface RepoSwitch {
-  repo: RepoName;
+/** A repo's switches. AutoCraft Enabled (`enabled`): off, AutoCraft starts and writes nothing in the repo. Merge train (`train`): off,
+ * nothing lands in the repo and merge commands are refused; it is the repo's merge break. Review: triage of new issues and review of pull requests nobody started; off, AutoCraft does
+ * nothing on its own in the repo. Fix: pushes fix-ups, CI fixes and conflict updates on items it works on its own. Merge: takes
+ * eligible pull requests to the merge queue without a merge command. Fix and Merge are off while Review is off. Fix red main
+ * (`mainfix`) works on a red default branch and is independent of the others. */
+export type SwitchName = "enabled" | "train" | "review" | "fix" | "merge" | "mainfix";
+
+export interface SwitchState {
   on: boolean;
   /** who last flipped it; null when nobody has */
   by: string | null;
   at: string | null;
-  /** the viewer may flip it: an operator, or a maintainer with write access to the repo */
+  /** why it is off, when that was given (a merge break's reason) */
+  note?: string;
+}
+
+/** A repo's switches (GET /api/repos/:repo/switch; POST with `{ switch, on }` answers the same). */
+export interface RepoSwitch {
+  repo: RepoName;
+  /** the Review switch */
+  on: boolean;
+  by: string | null;
+  at: string | null;
+  switches: Record<SwitchName, SwitchState>;
+  /** the viewer may flip them: an operator, or a maintainer with write access to the repo */
   mayFlip: boolean;
+}
+
+/** GET /api/repos/:repo/trusted: a person who may send review, investigate and fix-up on the repo's items from GitHub, with no AutoCraft login. */
+export interface TrustedUser {
+  /** The login when they were added; they are matched by `githubId`. */
+  login: string;
+  githubId: number;
+  addedBy: string;
+  addedAt: string;
 }
 
 export interface TrackedRepo {
@@ -262,9 +295,11 @@ export interface TrackedRepo {
   optionalChecks: string[];
   /** Check names seen on the repo's recent PRs and default-branch heads, with each workflow's `<workflow> / *` prefix. */
   seenChecks: string[];
-  /** The repo's switch for automatic work (RepoSwitch). False for repos that are not tracked. */
+  /** The repo's Review switch (RepoSwitch). False for repos that are not tracked. */
   on: boolean;
-  /** Whether the viewer may flip this repo's switch: an operator, or a maintainer with write access to the repo. */
+  /** Each switch's state (RepoSwitch.switches); all off for repos that are not tracked. */
+  switches: Record<SwitchName, boolean>;
+  /** Whether the viewer may flip this repo's switches: an operator, or a maintainer with write access to the repo. */
   canSwitch: boolean;
   /** The caller may change the repo's optional checks and build features (the same rule as canSwitch). */
   canManage: boolean;
@@ -286,6 +321,15 @@ export interface AccessEntry {
   agentWorkspaces: number | null;
   /** An operator's limit for the login's agent build pods at once; null: the instance setting. */
   agentBuilds: number | null;
+  /** A maintainer because GitHub grants write on a tracked repo; it lapses with that access. An operator's role change makes the row theirs. */
+  viaGithub: boolean;
+}
+
+/** A login an operator removed: GitHub write access does not add it again until an operator adds it. */
+export interface AccessBlock {
+  login: string;
+  by: string;
+  at: string;
 }
 
 export interface SessionInfo {
@@ -433,8 +477,13 @@ export interface GithubSetupLink {
 
 export interface AccessOverview {
   entries: AccessEntry[];
+  blocks: AccessBlock[];
   sessions: SessionInfo[];
   tokens: AccessToken[];
+  /** Credentials that still take a bearer token and were used in the last 7 days: what is left to move to service tokens. */
+  bearerStillUsed: number;
+  /** The server issues Cloudflare Access service tokens (Task Runners then move over by themselves). */
+  serviceTokens?: boolean;
   /** The instance settings a login without an operator's limit gets: agent_workspaces_per_login and agent_build_slots_per_login. */
   agentDefaults: { workspaces: number; builds: number };
 }
@@ -1353,11 +1402,17 @@ export type FindingSeverity = "critical" | "high" | "medium" | "low";
 export type FindingState = "new" | "dismissed" | "backlog" | "fixing" | "ready" | "landing" | "landed" | "advisory" | "awaiting-admin" | "published";
 
 /** One of the signed-in user's agent tokens for the MCP Connector; the token itself is shown only when made. `canAnswer`: the token's agent may send commands. */
-export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; /** A restricted Task Runner a Discord member connected: it runs only their own review-channel reviews. */ restricted?: boolean; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string };
+export type McpToken = { id: number; label: string | null; /** `connector`: the MCP Connector; `runner`: a Task Runner credential. */ kind: "connector" | "runner"; /** A restricted Task Runner a Discord member connected: it runs only their own review-channel reviews. */ restricted?: boolean; canAnswer: boolean; /** The token's helper may claim model calls in the user-local inference mode. */ canRun: boolean; createdAt: string; lastUsedAt: string | null; expiresAt: string; /** It still takes a bearer token (made before Cloudflare Access service tokens): replace it. */ bearer?: boolean };
 /** The user's live tokens, the most they may hold, and the server's MCP path (on the dashboard's own origin). */
-export type McpTokens = { tokens: McpToken[]; max: number; path: string; /** Whether a token that sends commands can be made. */ answering: boolean };
+export type McpTokens = { tokens: McpToken[]; max: number; path: string; /** Whether a token that sends commands can be made. */ answering: boolean; /** The server issues Cloudflare Access service tokens, so an old bearer token can be replaced. */ serviceTokens?: boolean };
 /** After making a token: the list, the new token's id, and its value, shown this once. */
-export type McpTokenCreated = McpTokens & { id: number; token: string };
+/**
+ * A token just made, shown once: `service` (a Cloudflare Access service token the agent sends as the CF-Access-Client-Id and
+ * CF-Access-Client-Secret headers) where the server is behind Access, else the older bearer `token`.
+ */
+export type McpTokenCreated = McpTokens & { id: number; token: string; service?: { clientId: string; clientSecret: string } };
+/** A Task Runner just added, shown once: `token` is what `autocraft login --stdin` reads (`service` as for a token). */
+export type RunnerAdded = RunnersReply & Pick<McpTokenCreated, "id" | "token" | "service">;
 
 /** The signed-in user's own settings, and their user-local helpers as the server last saw them (src/remote/protocol.ts). */
 export type { HelperInfo as RemoteHelper, Readiness as HelperReadiness, UsageWindow, Machine, RunnerInfo, RunnersReply, PendingRunnerLogin, LoginScopes } from "../../../src/remote/protocol.ts";
@@ -1571,15 +1626,15 @@ export type WorkspaceCallOutput = { output: string | null; chars: number };
  * repos with GitHub write; viewers: none). Viewers get `waiting` (every waiting item) and `running`; others get `mine` (items
  * they started, approved or stopped). `runner` is null for viewers and when model calls run on the server's own accounts.
  */
-/** One tracked repo on the Repos page: its counts, whether automatic work is on, and the breakers that paused a step. */
+/** One tracked repo on the Repos page: its counts and its switches. */
 export interface MaintainRepo {
   name: RepoName;
-  /** The repo's switch (RepoSwitch). */
+  /** The repo's Review switch (RepoSwitch). */
   on: boolean;
+  /** Each switch's state (RepoSwitch.switches). */
+  switches: Record<SwitchName, boolean>;
   /** The reader runs the repo: an operator, or a maintainer with write access. */
   canRun: boolean;
-  /** The repo's paused merge breaker, if any: its reason, and whether the reader may resume it (operators, maintainers with write access). */
-  trips: { key: string; text: string; canResume: boolean }[];
   open: number;
   started: number;
   waiting: number;

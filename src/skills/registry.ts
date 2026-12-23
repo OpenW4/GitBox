@@ -252,7 +252,7 @@ export const SKILLS: readonly SkillDef[] = [
   {
     kind: "skill", id: "autorepin", word: "autorepin", name: "autorepin", usage: "autorepin <pull request> [via <branch>]", aliases: ["auto-repin", "auto repin"], entry: null, more: true,
     summary: tk("Repin this pull request's Cargo dependencies on another pull request once that one merges."),
-    does: tk("Waits for the named pull request of a tracked repository to merge, then repins this pull request's Cargo dependencies on it to the merge commit, or with via, to the first commit of that branch that holds it, and rebuilds the lockfile. No model takes part: AutoCraft sets the pins in every manifest, a build task rebuilds the lockfile, and one commit goes through the push checks. A pull request approved for merge whose pins on that repository are all commits on its default branch is not repinned here: its landing-queue car repins it once with the others. autorepin off ends the autorepins people asked for on this pull request, waiting or running. AutoCraft does the same by itself for a merged pull request whose branch the head pins."),
+    does: tk("Waits for the named pull request of a tracked repository to merge, then repins this pull request's Cargo dependencies on it to the merge commit, or with via, to the first commit of that branch that holds it, and rebuilds the lockfile. No model takes part: AutoCraft sets the pins in every manifest, a build task rebuilds the lockfile, and one commit goes through the push checks. A pull request approved for merge whose pins on that repository are all commits on its default branch is not repinned here: its merge-train car repins it once with the others. autorepin off ends the autorepins people asked for on this pull request, waiting or running. AutoCraft does the same by itself for a merged pull request whose branch the head pins."),
     back: tk("A reply when it is done, or why nothing was repinned."),
     example: "autorepin photocraft#812",
     routerHint: "Waits for a named pull request of another tracked repository to merge, then repins this pull request's Cargo dependencies on it and rebuilds the lockfile. People say: autorepin lib#12, repin on lib#12 once it lands, autorepin off. Not a merge of this pull request.",
@@ -412,7 +412,7 @@ export type ControlDef = { control: Control; name: string; short: string };
 
 /** State changes panels need beyond the skills; each is a registered command, so the agent can do it too. */
 export const CONTROLS: readonly ControlDef[] = [
-  { control: "resume-breaker", name: tk("Resume"), short: tk("Resume a step its circuit breaker paused.") },
+  { control: "resume-breaker", name: tk("Turn merge train on"), short: tk("Switch a repo's merge train back on.") },
   { control: "release-outside", name: tk("Release"), short: tk("Release an outside author's held items.") },
   { control: "set-automatic", name: tk("Automatic"), short: tk("Turn automatic work on a repository on or off.") },
   { control: "runner-settings", name: tk("Task Runner settings"), short: tk("Choose what your Task Runner takes.") },

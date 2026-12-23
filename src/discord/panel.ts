@@ -6,7 +6,7 @@
 import type { Interactions } from "./interactions.ts";
 import type { IssueNew } from "./issue-new.ts";
 import type { MessageBody } from "./rest.ts";
-import { fileRepoUrl } from "./reply.ts";
+import { fileRepo } from "./reply.ts";
 import { showSearchForm } from "./search-commands.ts";
 import type { Db } from "../db/index.ts";
 import { loadPanelMessages, setPanelMessage } from "../data/discord/index.ts";
@@ -63,7 +63,7 @@ export function installPanel(ix: Interactions, db: Db, flow: IssueNew): void {
   ix.component("panel", async (call) => {
     const which = (call.interaction.data?.custom_id ?? "").split(":")[1];
     if (which === "find") return void (await showSearchForm(call));
-    const repo = (await fileRepoUrl(db, call.interaction.channel_id, []))?.split("/").pop() ?? null;
+    const repo = await fileRepo(db, call.interaction.channel_id, []);
     await flow.open(call, repo, "", which === "feature" ? "feature" : "bug");
   }, { immediate: true });
 }

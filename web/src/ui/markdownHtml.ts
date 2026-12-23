@@ -11,12 +11,14 @@
 // and similar tags are dropped. URLs still pass `safeUrl` in the renderer.
 
 // Images the server's proxy (GET /img, src/dash/server/images.ts) fetches:
-// the same hosts and path shapes. Anything else stays a link.
+// the same hosts and path shapes. Anything else stays a link. The proxy also
+// refuses raw files of an owner it knows no repo of; those fall back to a link
+// when the image fails to load.
 const PROXIED: [string, RegExp][] = [
   ["github.com", /^\/user-attachments\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i],
   ["private-user-images.githubusercontent.com", /^\/./],
   ["user-images.githubusercontent.com", /^\/./],
-  ["raw.githubusercontent.com", /^\/storytold\/./],
+  ["raw.githubusercontent.com", /^\/[A-Za-z0-9-]+\/./],
   ["avatars.githubusercontent.com", /^\/./],
 ];
 

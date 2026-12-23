@@ -1,6 +1,6 @@
 // Binds each author login with PR history to the GitHub account id it belongs to, so a login that later passes to another account
 // does not inherit the history (tiersOf reads author_ids). The sync binds ids as it writes rows; this step covers history written earlier.
-import { knownOwner } from "./owners.ts";
+import { ghNameOf, knownOwner } from "./owners.ts";
 import type { Querier } from "./mirror.ts";
 import type { Db } from "./db/index.ts";
 import { bindAuthorIds, bindKnownAuthorIds, loadUnboundLoginPrs } from "./data/mirror/index.ts";
@@ -30,7 +30,7 @@ type Pr = { login: string; repo: string; number: number };
 async function lookup(client: Querier, owner: string, prs: Pr[], out: Map<string, number>): Promise<void> {
   if (!prs.length) return;
   const vars: Record<string, string | number> = { owner };
-  prs.forEach((p, i) => { vars[`r${i}`] = p.repo; vars[`k${i}`] = p.number; });
+  prs.forEach((p, i) => { vars[`r${i}`] = ghNameOf(p.repo); vars[`k${i}`] = p.number; });
   try {
     const data = await client.query(authorIdsQuery(prs.length), vars);
     prs.forEach((p, i) => {

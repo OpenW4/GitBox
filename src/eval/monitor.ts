@@ -6,6 +6,7 @@ import { loadEvalFacts, loadMonitorFacts, type EvalEvidence, type EvalFacts, typ
 import type { MonitorEvidence, MonitorFinding, MonitorLane, MonitorPath, MonitorProcess, MonitorTrain, MonitorUnread, MonitorYou } from "../dash/api/v2/shapes.ts";
 import { LANE_PREFIX } from "../db/path-meter.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
+import { shownOf, shownRef, shownRepo } from "../owners.ts";
 import { DETECTOR_RULES, dur, HOUR, withDetail, type Detector, type Group, type HealthCheck, type RunnerWaitFact } from "./detect.ts";
 import { detectAll, redSince } from "./detect-monitor.ts";
 
@@ -110,7 +111,9 @@ export async function detectNow(db: Db, s: MonitorSources, nowMs: number, log: (
 
 type Ref = { repo: string; number: number };
 const refKey = (r: Ref): string => `${r.repo}#${r.number}`;
-const trainPath = (repo: string): string => `/landing-queue?repo=${encodeURIComponent(repo)}`;
+/** An item as the report's lines name it (shownRef). */
+const shownKey = (r: Ref): string => shownRef(r.repo, r.number);
+const trainPath = (repo: string): string => `/merge-train?repo=${encodeURIComponent(repo)}`;
 const EVIDENCE_SHOWN = 10;
 const BLOCKED_SHOWN = 50;
 /** Detectors shown to staff only: rates over many runs, and notes with Task Runners' logins, counts and free slots. */
@@ -120,7 +123,7 @@ const STAFF_ONLY: ReadonlySet<string> = new Set<Detector>(["rate-drop", "task-wa
 function linkOf(e: EvalEvidence): string | null {
   const kind = e.id.slice(0, e.id.indexOf(":"));
   if (e.ref && ["item", "run", "question", "task"].includes(kind)) return itemPath(e.ref.repo, e.ref.number);
-  if (kind === "car") return e.repo ? trainPath(e.repo) : "/landing-queue";
+  if (kind === "car") return e.repo ? trainPath(e.repo) : "/merge-train";
   if (kind === "job") return "/pipeline";
   if (kind === "call" || kind === "agent-run") return "/agents";
   if (kind === "build") return "/envs";
@@ -235,7 +238,7 @@ function trainLines(m: MonitorFacts, nowMs: number, visible: ReadonlySet<string>
   });
 }
 
-const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and landing queue records", health: "health checks", "runner-waits": "Task Runner waits", "your-work": "your work", "task-runners": "the Task Runners for your work", commands: "comment-to-command latency", paths: "per-path costs and process health" };
+const UNREAD_NAME: Record<MonitorUnread, string> = { records: "stall, rate, question and merge train records", health: "health checks", "runner-waits": "Task Runner waits", "your-work": "your work", "task-runners": "the Task Runners for your work", commands: "comment-to-command latency", paths: "per-path costs and process health" };
 
 /** Item references as `repo#n, …`, with how many more there are beyond those listed. */
 const refList = (xs: readonly string[], more: number): string => `${xs.join(", ")}${more > 0 ? `${xs.length ? " and " : ""}${more} more` : ""}`;
@@ -254,7 +257,7 @@ export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTra
   const head = (f: MonitorFinding): string => `${f.key}  impact ${f.impact}  ${f.blockedCount} blocked  for ${dur(f.ageMs)}  ${f.count} seen`;
   const folded = (f: MonitorFinding): MonitorFinding[] => f.folded.flatMap((x) => [x, ...folded(x)]);
   for (const f of r.findings) {
-    const listed = new Set(f.blocked.map(refKey));
+    const listed = new Set(f.blocked.map(shownKey));
     lines.push(head(f));
     if (f.blockedCount) lines.push(`  blocks ${refList([...listed], f.blockedCount - f.blocked.length)}`);
     if (f.count > f.evidence.length) lines.push(`  notes of the newest ${f.evidence.length} of ${f.count} pieces:`);
@@ -262,24 +265,24 @@ export function monitorLines(r: { findings: MonitorFinding[]; trains: MonitorTra
     for (const e of f.evidence) {
       const g = notes.get(e.note) ?? { n: 0, refs: new Set<string>() };
       g.n++;
-      if (e.ref) g.refs.add(refKey(e.ref));
+      if (e.ref) g.refs.add(shownKey(e.ref));
       notes.set(e.note, g);
     }
     for (const [note, g] of notes) lines.push(`  - ${g.n > 1 ? `${g.n}x ` : ""}${note}${g.refs.size ? `  (${[...g.refs].join(", ")})` : ""}`);
     for (const x of folded(f)) {
       // `outside`: the items the finding it is folded under does not block, all of them, not the 50 kept of the parent's.
       const items = x.outside ?? { items: x.blocked, count: x.blockedCount };
-      const own = items.items.map(refKey).filter((k) => !listed.has(k));
+      const own = items.items.map(shownKey).filter((k) => !listed.has(k));
       for (const k of own) listed.add(k);
       const more = items.count - items.items.length;
       lines.push(`  folded: ${head(x)}${own.length || more > 0 ? `  also blocks ${refList(own, more)}` : ""}`);
     }
   }
-  for (const t of r.trains) lines.push(`landing queue ${t.repo}: last landing ${ago(t.lastLanding)}, ${t.cars} car${t.cars === 1 ? "" : "s"}, oldest red car ${t.oldestRed ? `red for ${dur(nowMs - Date.parse(t.oldestRed))}` : "none"}, ${t.ejections} ejected in 24 h`);
+  for (const t of r.trains) lines.push(`merge train ${shownRepo(t.repo)}: last landing ${ago(t.lastLanding)}, ${t.cars} car${t.cars === 1 ? "" : "s"}, oldest red car ${t.oldestRed ? `red for ${dur(nowMs - Date.parse(t.oldestRed))}` : "none"}, ${t.ejections} ejected in 24 h`);
   if (r.you) {
     const y = r.you;
     lines.push(`your work: ${y.capped ? "at least " : ""}${y.total} open item${y.total === 1 && !y.capped ? "" : "s"}${y.total > y.items.length ? `, the ${y.items.length} changed last listed` : ""}${y.total ? ", each with what it waits on now:" : ""}`);
-    for (const w of y.items) lines.push(`  ${w.item} ${w.state}${w.since ? ` for ${dur(nowMs - Date.parse(w.since))}` : ""}: ${w.now}`);
+    for (const w of y.items) lines.push(`  ${shownOf(w.item)} ${w.state}${w.since ? ` for ${dur(nowMs - Date.parse(w.since))}` : ""}: ${w.now}`);
   }
   return lines;
 }

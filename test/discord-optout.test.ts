@@ -60,10 +60,10 @@ const started = (): Promise<string[]> => startedItems(db);
 before(async () => {
   await coreOn(db);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }]);
+  await putRepos(db, [{ name: "photocraft", owner: "home-org", visibility: "public" }]);
   await db.run(db.k.insertInto("discord_channels").values([{ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1 }]));
   for (const n of [4, 7]) {
-    await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/photocraft/pull/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/home-org/photocraft/pull/${n}` }));
   }
   await coreRows(db);
   await db.run(db.k.insertInto("main.access").values({ login: "nora", role: "maintainer" }).onConflict((oc) => oc.doNothing()));
@@ -75,14 +75,14 @@ before(async () => {
 });
 
 test("an opted-out user's messages record no mention and their earlier rows go, their @AutoCraft command still runs, and optin records again", async () => {
-  await say("m1", "u70", "see https://github.com/storytold/photocraft/pull/4");
+  await say("m1", "u70", "see https://github.com/home-org/photocraft/pull/4");
   await say("m2", "u2", "and photocraft#4 too");
   assert.equal(await countOf(db, "photocraft", 4), 2);
 
   assert.match(await slash("i1", "optout", "u70"), /opted out[\s\S]*Deleted the record of 1 message/);
   assert.equal(await countOf(db, "photocraft", 4), 1, "only the other user's row is left");
 
-  await say("m3", "u70", "https://github.com/storytold/photocraft/pull/7 is ready");
+  await say("m3", "u70", "https://github.com/home-org/photocraft/pull/7 is ready");
   await say("m4", "u70", "<@100> review photocraft#7");
   assert.equal(await countOf(db, "photocraft", 7), 0);
   assert.deepEqual(await started(), ["photocraft#7"], "a command the user sends still runs");

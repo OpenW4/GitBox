@@ -1,5 +1,5 @@
-// "Add" on the Landing queue page: a button that opens an overlay with one large box for PR links or repo#12 refs, one or many, in any
-// layout; one press approves each PR's merge and puts it in its repo's landing queue. It sends "merge" for those PRs through the one
+// "Add" on the Merge train page: a button that opens an overlay with one large box for PR links or repo#12 refs, one or many, in any
+// layout; one press approves each PR's merge and puts it in its repo's merge train. It sends "merge" for those PRs through the one
 // request call every surface uses (src/dash/api/v2/request.ts), so the server checks the sender's rights and each PR as for a typed
 // command; a PR nobody started goes straight to the merge queue. The box lists the PRs it read and what it could not; once they are
 // added (some of them, when the reply refuses others) the overlay closes and the reply stays beside the button, whether or not it took
@@ -14,6 +14,7 @@ import { useUser } from "../../../shell/UserContext";
 import { Button } from "../../../ui/atoms/Button";
 import { Textarea } from "../../../ui/atoms/Textarea";
 import { Dialog } from "../../../ui/molecules/Dialog";
+import { repoLabel } from "../../../lib/links";
 
 /** The button and its overlay; nothing for a viewer who runs no repo. PRs are read against every repo the viewer runs, not the page's list. */
 export function AddPr({ onAdded }: { onAdded: () => void }) {
@@ -53,13 +54,13 @@ export function AddPr({ onAdded }: { onAdded: () => void }) {
       <Button ref={button} icon={PlusIcon} onClick={() => { setReply(null); setOpen(true); }}>{t("Add")}</Button>
       {/* Always mounted, so a reply that arrives is announced: only its text changes. The overlay has its own while it is open. */}
       {status(!open && reply ? reply.text : "", "basis-full empty:hidden")}
-      <Dialog open={open} onClose={() => setOpen(false)} title={t("Add PRs to the landing queue")} size="lg" returnFocusRef={button}>
+      <Dialog open={open} onClose={() => setOpen(false)} title={t("Add PRs to the merge train")} size="lg" returnFocusRef={button}>
         <form onSubmit={(e) => void send(e)} className="flex flex-col gap-3">
           <label htmlFor={id} className="sr-only">{t("PR links or repo#123")}</label>
           <Textarea id={id} rows={10} autoFocus value={text} onChange={(e) => { setText(e.target.value); setReply(null); }} onKeyDown={onKey}
             placeholder={t("Paste PR links or repo#123, one or many")} className="w-full font-mono text-sm" />
           <div className="text-xs">
-            {prs.length > 0 && <p className="text-ink/70">{prs.map((p) => `${p.repo}#${p.number}`).join(", ")}</p>}
+            {prs.length > 0 && <p className="text-ink/70">{prs.map((p) => `${repoLabel(p.repo)}#${p.number}`).join(", ")}</p>}
             {skipped.length > 0 && <p className="text-warn">{t("Not read: {list}", { list: skipped.join(", ") })}</p>}
             {!text.trim() && <p className="text-ink/60">{t("Approves each merge and queues it; CI and a final check of the code still run before it lands.")}</p>}
           </div>

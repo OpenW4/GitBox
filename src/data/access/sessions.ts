@@ -27,11 +27,11 @@ export async function addSession(db: Db, row: NewSession): Promise<void> {
 }
 
 /** Joins `access` for the live role; deletes an over-age session; touches `last_seen` and `expires_at` when older than 60 s. */
-export async function loadSession(db: Db, idHash: string, o?: { now?: number }): Promise<SessionRow | null> {
+export async function loadSession(db: Db, idHash: string, o?: { now?: number }): Promise<(SessionRow & { source: string | null; source_checked_at: string | null }) | null> {
   const q = queryDb(db);
   const now = o?.now ?? Date.now();
   const row = await q.get(q.k.selectFrom("sessions as s").innerJoin("access as a", "a.login", "s.login")
-    .select([kx.rowid("sessions", "s").as("rowid"), ...kx.cols("sessions", "s"), "a.role"])
+    .select([kx.rowid("sessions", "s").as("rowid"), ...kx.cols("sessions", "s"), "a.role", "a.source", "a.source_checked_at"])
     .where("s.id_hash", "=", idHash).where("s.expires_at", ">", iso(now)));
   if (!row) return null;
   const role = row.role as Role;

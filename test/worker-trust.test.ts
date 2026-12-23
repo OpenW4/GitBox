@@ -13,6 +13,8 @@ import { parseExtCheckouts } from "../src/worker/ext-checkouts.ts";
 import { crateFilesOf } from "../src/worker/cache.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { gateConfig, setExtCheckouts } from "../src/build/gate-settings.ts";
+import { setHomeOwner } from "../src/repos.ts";
 
 const sha = (c: string) => c.repeat(40);
 
@@ -65,6 +67,16 @@ test("the configured checkouts come from the gate's inputs and from files at the
   assert.throws(() => parseExtCheckouts([{ repo: "x", refFile: "../b", mount: "/x", dirEnv: "X_DIR", requiredEnv: "X_REQ" }]), /refFile/);
   assert.throws(() => parseExtCheckouts([{ repo: "x", refFile: "b", mount: "/usr", dirEnv: "X_DIR", requiredEnv: "X_REQ" }]), /system path/);
   assert.throws(() => parseExtCheckouts([{ repo: "x", refFile: "b", mount: "/x", dirEnv: "CARGO_HOME", requiredEnv: "X_REQ" }]), /tools read/);
+});
+
+test("a checkout names its repo as owner/name or a bare home name, and a task gets that repo's key", async () => {
+  const db = await connectDb(":memory:");
+  await setHomeOwner(db, "op", "home");
+  await putRepos(db, [{ name: "fonts", owner: "home" }, { name: "other+fonts", owner: "other", gh_name: "fonts" }]);
+  const entry = (repo: string, n: number) => ({ repo, refInput: `ref-${n}`, mount: `/c${n}`, dirEnv: `C${n}_DIR`, requiredEnv: `C${n}_REQUIRED` });
+  await setExtCheckouts(db, JSON.stringify([entry("other/fonts", 1), entry("fonts", 2)]), "op");
+  assert.deepEqual((await gateConfig(db)).checkouts.map((c) => c.repo), ["other+fonts", "fonts"]);
+  await assert.rejects(setExtCheckouts(db, JSON.stringify([entry("nobody/fonts", 1)]), "op"), /not a known repo/);
 });
 
 test("symlinked cache directories are not read, and manifests name the build scripts", async () => {

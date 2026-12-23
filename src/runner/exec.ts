@@ -2,10 +2,10 @@
 // its own (`autocraft-server runner exec <id>`). Writes progress, the summary or the error, and the job's model usage; the
 // runner sets the final state from the exit code.
 import type { JobUsage } from "../../web/src/api/types.ts";
-import { NoTakerError, setCallContext, StoppedError } from "../agents/call.ts";
+import { NoTakerError, RepoDisabledError, setCallContext, StoppedError } from "../agents/call.ts";
 import { trackedNames } from "../repos.ts";
 import { AUTOPILOT_USER, KEY_ENABLED } from "./autopilot.ts";
-import { loadLiveConfig, settingsReading, withSettingsSnapshot, type SettingsSnapshot } from "../data/control/index.ts";
+import { loadLiveConfig, settingsReading, snapshotTrackedRepos, withSettingsSnapshot, type SettingsSnapshot } from "../data/control/index.ts";
 import { loadJobUsage } from "../data/inference/index.ts";
 import { openJobPulse, type JobPulse, type JobResult } from "../data/jobs/index.ts";
 import { leaseSkipKeys, leaseSkips, pacedKey, skipItem } from "./leases.ts";
@@ -271,7 +271,8 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
   };
   setCallContext({ jobId: id, step: step.name, stage: step.stage, class: step.priority ?? 0, ...(typeof params.repo === "string" && { repo: params.repo }), cancelled: ctx.cancelled,
     // Model calls (local and remote) are withdrawn when the pipeline is switched off, not during a drain: running jobs finish with their calls.
-    stopping: async () => await ctx.cancelled() || (row.requested_by === AUTOPILOT_USER && !await liveWrites(db)) });
+    stopping: async () => await ctx.cancelled() || (row.requested_by === AUTOPILOT_USER && !await liveWrites(db)),
+    ...(typeof params.repo === "string" && { repoOff: async () => (await snapshotTrackedRepos(db)).get(params.repo as string)?.enabled === false }) });
   try {
     // One reading of the settings table serves the step's reads; the keys it polls to stop or throttle stay live.
     const run = () => withSettingsSnapshot(db, () => step.run(ctx), Promise.resolve(o.settings), { live: LIVE_SETTINGS, watchWrites: true });
@@ -285,7 +286,7 @@ async function runJob(db: Db, id: number, row: JobRow, o: { runs: Set<string>; u
     // Saved state newer than this build: no failure; endJob puts the job back in the queue for a newer worker.
     if (e instanceof NewerStateError) return { code: NEWER_STATE_EXIT, newer: e.version, result: { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}) } };
     if (e instanceof StoppedError || e instanceof NoTakerError) {
-      const summary = e instanceof NoTakerError ? `skipped: ${e.message}` : "stopped: the pipeline was switched off";
+      const summary = e instanceof NoTakerError ? `skipped: ${e.message}` : e instanceof RepoDisabledError ? `stopped: ${e.message}` : "stopped: the pipeline was switched off";
       const result = { usage: await usageJson(), ...(leaseSkips() ? { leaseSkips: leaseSkips(), leaseSkipKeys: leaseSkipKeys() } : {}), summary };
       console.log(`${new Date().toISOString()} done: ${summary}`);
       return { code: 0, result };

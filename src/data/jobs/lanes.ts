@@ -148,6 +148,30 @@ export function sweepMarkOf(value: string | null | undefined): SweepMark | null 
   } catch { return null; }
 }
 
+/**
+ * The lane_state mark of the Cloudflare service token sweep (src/dash/mcp/tokens.ts), shared by the dashboard replicas: when the
+ * last sweep ran (`at`), how many of its calls failed and the last error text, and when a sweep last ended with no failure (`okAt`).
+ */
+export const SERVICE_TOKEN_SWEEP_MARK = "service_token_sweep";
+export type ServiceTokenSweepMark = { at: string; okAt: string | null; failed: number; lastError: string | null };
+
+/** Parses the stored mark; an empty or unreadable one is none. */
+export function serviceTokenSweepOf(value: string | null | undefined): ServiceTokenSweepMark | null {
+  if (!value) return null;
+  try {
+    const v = JSON.parse(value) as ServiceTokenSweepMark;
+    return v && typeof v.at === "string" && typeof v.failed === "number" ? { at: v.at, okAt: typeof v.okAt === "string" ? v.okAt : null, failed: v.failed, lastError: typeof v.lastError === "string" ? v.lastError : null } : null;
+  } catch { return null; }
+}
+
+export async function loadServiceTokenSweepMark(db: Db): Promise<ServiceTokenSweepMark | null> {
+  return serviceTokenSweepOf((await loadLaneState(db, ["mark"])).get(`mark|${SERVICE_TOKEN_SWEEP_MARK}|`)?.value);
+}
+
+export async function saveServiceTokenSweepMark(db: Db, mark: ServiceTokenSweepMark): Promise<void> {
+  await saveLaneState(db, [{ kind: "mark", step: SERVICE_TOKEN_SWEEP_MARK, value: JSON.stringify(mark) }]);
+}
+
 /** The last sweep's mark, or null. */
 export async function loadSweepMark(db: Db): Promise<SweepMark | null> {
   return sweepMarkOf((await loadLaneState(db, ["mark"])).get(`mark|${CORE_SWEEP_MARK}|`)?.value);

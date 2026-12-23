@@ -6,7 +6,7 @@
 import { textRefs } from "../core/open-prs.ts";
 import type { MergedPr } from "../data/groom/index.ts";
 import type { Querier } from "../mirror.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { ghRepo, slugOf } from "../owners.ts";
 import { FOLLOWUP_LABEL } from "../effects/followup-template.ts";
 
 /**
@@ -131,7 +131,7 @@ export async function readTimelines(q: Querier, repo: string, issues: readonly n
     let part: readonly number[] = issues.slice(i, i + TIMELINE_BATCH);
     let after = new Map<number, string>();
     for (let page = 0; part.length && page < TIMELINE_PAGES; page++) {
-      const data = await q.query(timelineQuery(part, after), { owner: ownerOf(repo), name: repo });
+      const data = await q.query(timelineQuery(part, after), { ...ghRepo(repo) });
       for (const [n, list] of parseTimeline(data, part, new Map([...out].map(([k, v]) => [k, new Set(v.map((c) => c.sha))])))) out.set(n, [...(out.get(n) ?? []), ...list]);
       const next = nextPages(data, part);
       // A cursor that did not move ends that timeline, so a repeating answer cannot loop.

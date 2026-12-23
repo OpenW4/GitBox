@@ -13,7 +13,8 @@
 // On SIGTERM it marks itself draining and claims nothing more; each job is stopped as SIGTERM stopped its process: a wait that can
 // park parks (stopParking), the others resume as after a stop (endJob), which gives their leases up. It gives up the tool host's
 // serve leases, removes its row and exits, within AUTOCRAFT_STOP_TIMEOUT. A job whose ended work does not unwind (stuck) makes it
-// claim nothing more and exit once its jobs have ended, for its Deployment to start a fresh one.
+// claim nothing more and stop as on SIGTERM once its jobs have ended or STUCK_EXIT_MS has passed, whichever comes first, for its
+// Deployment to start a fresh one: its other jobs park or resume on the other workers rather than hold its room for hours.
 import { mkdirSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { monitorEventLoopDelay } from "node:perf_hooks";
@@ -45,6 +46,9 @@ import { BEAT_MS, HOST_CLOSE_MS, WORKER_LAG_MAX_MS } from "../runner/worker-main
 
 /** How often a worker passes when no `jobs_ready` notification wakes it (on SQLite, always). */
 export const POLL_MS = 2000;
+
+/** How long a stuck worker's other jobs may run on before it stops them as on SIGTERM. */
+export const STUCK_EXIT_MS = 2 * 60_000;
 /** The whole number of at least 1 in AUTOCRAFT_<name>; `fallback` when it is unset or empty. Anything else is an error (never a fraction, zero or a negative). */
 function wholeEnv(name: string, fallback: number): number {
   const raw = envVar(name)?.trim();
@@ -75,11 +79,15 @@ export type JobWorkerOptions = {
   killAfterMs?: number;
   /** How long an ended job's leftover work may run on before the worker drains (default SETTLE_MS). */
   settleMs?: number;
+  /** How long its other jobs may run on once a job is stuck (default STUCK_EXIT_MS). */
+  stuckExitMs?: number;
   /**
    * Jobs another host of this process runs, or has not yet recorded the end of, under the same holder (the runner's, in-process
    * mode): the take-back of expired leases leaves them alone, and the worker does not claim them.
    */
   alsoMine?: (id: number) => boolean;
+  /** Called when it starts to stop, on SIGTERM or once stuck. */
+  onStop?: () => void;
   log?: (line: string) => void;
 };
 
@@ -90,8 +98,11 @@ export class JobWorker {
   readonly room: number;
   /** It stops: it claims nothing more, and its row says so. */
   draining = false;
-  /** A job's ended work still runs (onStuck): it claims nothing more and exits once its jobs have ended. */
+  /** A job's ended work still runs (onStuck): it claims nothing more and stops once its jobs have ended or stuckExitMs passed. */
   stuck = false;
+  private stuckAt = 0;
+  private readonly stuckExitMs: number;
+  private readonly onStop: (() => void) | undefined;
   /** The setting job_host as its last pass read it. */
   jobHost: "runner" | "workers" = "runner";
   private readonly log: (line: string) => void;
@@ -119,6 +130,8 @@ export class JobWorker {
     this.log = o.log ?? ((l) => console.log(`jobworker: ${l}`));
     this.room = o.room ?? jobWorkerRoom();
     this.pollMs = o.pollMs ?? POLL_MS;
+    this.stuckExitMs = o.stuckExitMs ?? STUCK_EXIT_MS;
+    this.onStop = o.onStop;
     this.alsoMine = o.alsoMine ?? (() => false);
     mkdirSync(o.logs, { recursive: true });
     this.host = new JobHost({
@@ -135,7 +148,10 @@ export class JobWorker {
   }
 
   private onStuck(id: number): void {
-    if (!this.stuck) this.log(`job ${id}: its work still runs after its end; claiming nothing more, exiting once the other jobs have ended`);
+    if (!this.stuck) {
+      this.log(`job ${id}: its work still runs after its end; claiming nothing more, stopping once the other jobs have ended or in ${Math.round(this.stuckExitMs / 1000)} s`);
+      this.stuckAt = Date.now();
+    }
     this.stuck = true;
     this.notify();
   }
@@ -239,7 +255,7 @@ export class JobWorker {
       .catch((e: unknown) => this.log(`job ${c.id}: not given back, its lease runs out: ${(e as Error).message}`))));
   }
 
-  /** Passes on each `jobs_ready` notification and every `pollMs` until `signal` aborts or a stuck job's worker has no job left, then stops. */
+  /** Passes on each `jobs_ready` notification and every `pollMs` until `signal` aborts or a stuck worker's time is up, then stops. */
   async serve(signal: AbortSignal): Promise<void> {
     const db = this.db;
     // Serves leased model calls' workspace tool calls under workspace_tool_host `pool` while jobs run on workers; a worker whose
@@ -253,7 +269,7 @@ export class JobWorker {
     await this.beatLogged();
     const beats = setInterval(() => void this.beatLogged(), BEAT_MS);
     try {
-      while (!signal.aborted && !(this.stuck && !this.host.running.size)) {
+      while (!signal.aborted && !this.stuckDone()) {
         // A notification that comes during the pass is kept for the wait that follows.
         this.woken = false;
         try {
@@ -277,12 +293,22 @@ export class JobWorker {
     }
   }
 
+  /** Stuck, and no job left or its other jobs' time is up. */
+  private stuckDone(): boolean {
+    if (!this.stuck) return false;
+    if (!this.host.running.size) return true;
+    if (Date.now() - this.stuckAt < this.stuckExitMs) return false;
+    this.log(`stuck for ${Math.round(this.stuckExitMs / 1000)} s; stopping ${this.host.running.size} other jobs as on SIGTERM`);
+    return true;
+  }
+
   /**
    * Claims nothing more (its row says draining), gives the tool host's serve leases up (at most HOST_CLOSE_MS) while each running
    * job stops and its end is recorded (a parkable wait parks, the rest resume as after a stop), then removes its row.
    */
   stop(): Promise<void> {
     this.stopped ??= (async () => {
+      this.onStop?.();
       this.draining = true;
       await this.beatLogged();
       this.hostStop.abort();
@@ -345,14 +371,18 @@ export async function jobWorkerMain(): Promise<number> {
   // Each in-process job's output goes to its own log.
   routeConsoleToJobs();
   const db = await openDb();
-  const worker = new JobWorker({ db, dbTarget: dbTarget(), logs: logsDir(), room, pollMs });
+  // Each job gets its kill time to stop; a stop that takes longer than the bound exits anyway, and the leases it held run out.
+  const stopMs = (Number(envVar("STOP_TIMEOUT")) || 25) * 1000;
+  let stopTimer: NodeJS.Timeout | undefined;
+  const boundStop = (): void => {
+    stopTimer ??= setTimeout(() => (console.error("jobworker: stop timed out; exiting"), process.kill(process.pid, "SIGKILL")), stopMs).unref();
+  };
+  const worker = new JobWorker({ db, dbTarget: dbTarget(), logs: logsDir(), room, pollMs, onStop: boundStop });
   const stopStalls = watchJobStalls(() => [...worker.host.running.keys()].map(String));
   const ac = new AbortController();
   process.once("SIGTERM", () => ac.abort());
   process.once("SIGINT", () => ac.abort());
-  // Each job gets its kill time to stop; a stop that takes longer than the bound exits anyway, and the leases it held run out.
-  const stopMs = (Number(envVar("STOP_TIMEOUT")) || 25) * 1000;
-  ac.signal.addEventListener("abort", () => void setTimeout(() => (console.error("jobworker: stop timed out; exiting"), process.kill(process.pid, "SIGKILL")), stopMs).unref(), { once: true });
+  ac.signal.addEventListener("abort", boundStop, { once: true });
   const listen = envVar("HEALTH_LISTEN");
   const health = listen
     ? await startHealthServer(listen, async () => !worker.draining && !worker.stuck && await dbReady(db), () => (worker.draining ? "draining" : `${worker.host.running.size} jobs`), (req, res) => worker.serveMetrics(req, res)).then(

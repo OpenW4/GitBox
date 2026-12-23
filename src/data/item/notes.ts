@@ -5,7 +5,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemEvent, ItemKey } from "../../item/contract.ts";
 import { isWrite, loadPermissions, permKey } from "../access/permissions.ts";
-import { loadAccess } from "../access/roles.ts";
+import { loadLiveAccess } from "../access/roles.ts";
 import { loadVisibilityInputs } from "../views/visibility.ts";
 
 export type NoteRow = { id: number; item: ItemKey; from: string; to: string; text: string; at: string; readAt: string | null };
@@ -43,10 +43,11 @@ export async function markNotesRead(db: Db, item: ItemKey, login: string, at: st
 
 /**
  * Whom a note on an item of `repo` may reach: AutoCraft users who can see the repo (operators, a public repo, or a cached read
- * permission or better), and only operators and maintainers when the item is quiet. `to` holds each login as AutoCraft knows it.
+ * permission or better), and only operators and maintainers when the item is quiet (a maintainer by GitHub write access only
+ * with a cached write permission on the repo). `to` holds each login as AutoCraft knows it.
  */
 export async function noteAudience(db: Db, repo: string, logins: readonly string[], quiet: boolean): Promise<{ to: string[]; refused: string[] }> {
-  const [users, perms, inputs] = await Promise.all([loadAccess(db, logins), loadPermissions(db, logins.map((login) => ({ login, repo }))), loadVisibilityInputs(db)]);
+  const [users, perms, inputs] = await Promise.all([loadLiveAccess(db, logins), loadPermissions(db, logins.map((login) => ({ login, repo }))), loadVisibilityInputs(db)]);
   const isPublic = inputs.repos.get(repo)?.visibility?.toLowerCase() === "public";
   const to: string[] = [];
   const refused: string[] = [];
@@ -54,7 +55,7 @@ export async function noteAudience(db: Db, repo: string, logins: readonly string
     const user = users.get(login.toLowerCase());
     const perm = perms.get(permKey(login, repo))?.permission;
     const sees = !!user && (user.role === "operator" || isPublic || (!!perm && perm !== "none"));
-    if (sees && (!quiet || user.role !== "viewer")) to.push(user.login);
+    if (sees && (!quiet || (user.role !== "viewer" && (user.source !== "github" || isWrite(perm))))) to.push(user.login);
     else refused.push(login);
   }
   return { to, refused };
@@ -71,7 +72,7 @@ export async function noteParticipants(db: Db, item: ItemKey): Promise<string[]>
 export async function withWriteAccess(db: Db, repo: string, logins: readonly string[]): Promise<string[]> {
   const lower = [...new Set(logins.map((l) => l.toLowerCase()))];
   if (!lower.length) return [];
-  const [users, perms] = await Promise.all([loadAccess(db, lower), loadPermissions(db, lower.map((login) => ({ login, repo })))]);
+  const [users, perms] = await Promise.all([loadLiveAccess(db, lower), loadPermissions(db, lower.map((login) => ({ login, repo })))]);
   return lower.flatMap((l) => {
     const user = users.get(l);
     return user && user.role !== "viewer" && isWrite(perms.get(permKey(l, repo))?.permission) ? [user.login] : [];

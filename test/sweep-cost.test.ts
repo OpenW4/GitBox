@@ -3,7 +3,7 @@
 // the items it changes take their steps together in a round (src/item/batch.ts reduceRound), so a sweep that changes k items costs
 // that plus one round, whatever k is within a round.
 import assert from "node:assert/strict";
-import { afterEach, test } from "node:test";
+import { afterEach, mock, test } from "node:test";
 import type { DbStats } from "../src/db/index.ts";
 import { installFactsDeps, shadowFacts } from "../src/item/facts.ts";
 import { sweep, SWEEP_DEPS, type SweepReport } from "../src/item/sweep.ts";
@@ -29,10 +29,24 @@ const metered = async (w: World): Promise<{ value: SweepReport; stats: DbStats }
   return w.db.meter(() => sweep(w.db, T1));
 };
 
+/**
+ * Stops the clock for a world's measured sweeps, after one quiet sweep that warms its caches as a running service has them. The
+ * caches that age by wall time (the write settings read at a write's BEGIN, the live settings) would otherwise be read again in
+ * whichever sweep a slow run reaches their age in, and the counts would compare the machine's speed (test/budgets/budget.ts).
+ */
+const stillClock = async (w: World): Promise<void> => {
+  mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  await sweep(w.db, T1);
+};
+afterEach(() => { mock.timers.reset(); });
+
 test("a sweep where nothing changes costs no more at 60 items than at 10, and one where k change about a locked step each more", async () => {
   const small = await settled(10);
+  await stillClock(small);
   const quiet10 = await metered(small);
+  mock.timers.reset();
   const large = await settled(60);
+  await stillClock(large);
   const quiet60 = await metered(large);
   console.log(`no-change sweep: 10 items ${shown(quiet10.stats)}; 60 items ${shown(quiet60.stats)}`);
   for (const [n, m] of [[10, quiet10], [60, quiet60]] as const) {

@@ -21,8 +21,8 @@ const PER_PR = 0;
  * fresh world adds two writes a steady pass does not make: the default branch head seen first, and the first PR's car-of-one try.
  */
 const PASS_TRIPS = 9;
-/** Statements of the repo's pass today. */
-const PASS_STATEMENTS = 32;
+/** Statements of the repo's pass today, two of them the reads of its Merge train and AutoCraft Enabled switches in the queue's wave. */
+const PASS_STATEMENTS = 34;
 
 afterEach(() => { installFactsDeps({}); forgetTold(); });
 

@@ -4,16 +4,23 @@
 // model call. GitHub and git are faked.
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import type { Db } from "../src/db/index.ts";
+import { queryDb } from "../src/db/query-db.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { endRun, insertRun, insertTask, moveTask } from "../src/data/task/index.ts";
 import { infraLayerOf } from "../src/effects/infra.ts";
 import type { Exec, ExecResult } from "../src/github/git.ts";
 import { pipelineLogin } from "../src/github/pipeline-account.ts";
 import { slugOf } from "../src/owners.ts";
-import type { GateResult, SessionReport } from "../src/task/contract.ts";
+import { withdrawCall } from "../src/remote/calls.ts";
+import type { TaskBundle } from "../src/remote/protocol.ts";
+import type { GateInput, GateResult, SessionReport } from "../src/task/contract.ts";
 import { implementKind, openImplementationPr, prepareImplement, type PrDeps } from "../src/task/kinds/implement.ts";
+import { pushCheck, PUSH_CHECK_ID } from "../src/task/push-check.ts";
 import { runTask, type SessionDeps } from "../src/task/session.ts";
 import { appLane } from "./acting.ts";
+import { seedRunners } from "./data/runners-helpers.ts";
 import { T0, T1, tmpdir, world, type World } from "./world-db.ts";
 
 let current: World | null = null;
@@ -40,7 +47,9 @@ async function appWorld() {
 test("an implement try whose push failed is pushed again by the next try with no model call, both against the seed", async () => {
   const w = await appWorld();
   const db = w.db;
-  await w.issue(24, { title: "Add a greeting" });
+  // Renamed while the session, which was given the title below, was running.
+  await w.issue(24, { title: "Renamed by its author" });
+  await seedRunners(db, 1);
   await db.prepare("INSERT INTO item_state (repo, number, kind, state, goal, started_by, started_at, started_via, updated_at) VALUES ('app', 24, 'issue', 'working', 'implement', 'op', ?, 'github', ?)").run(T0, T0);
   // The task was queued at an older default-branch head than the one its session is seeded at.
   const QUEUED_AT = "4".repeat(40), SEED = "5".repeat(40), CHANGE = "6".repeat(40);
@@ -52,6 +61,20 @@ test("an implement try whose push failed is pushed again by the next try with no
   let pushFails = 1, userReads = 0;
   const prs: string[][] = [];
   const bases: string[] = [];
+  /** What the gate's push check sends its model for `input`; the call is withdrawn unanswered. */
+  const pushCheckText = async (d: Db, input: GateInput): Promise<string> => {
+    const check = pushCheck(input, d).catch(() => null);
+    const q = queryDb(d);
+    for (let i = 0; i < 500; i++, await sleep(10)) {
+      const r = await q.get(q.k.selectFrom("main.remote_calls").select(["id", "bundle"]).where("prompt_id", "=", PUSH_CHECK_ID).where("state", "=", "queued"));
+      if (!r) continue;
+      await withdrawCall(d, Number(r.id), "read by the test", ["queued"]);
+      await check;
+      return (JSON.parse(r.bundle) as TaskBundle).stdin;
+    }
+    throw new Error("the push check was never queued");
+  };
+  let checked = "";
   const exec: Exec = async (cmd, args) => {
     if (cmd === "gh" && args[0] === "api" && args[1] === "user") { userReads++; return forbidden; }
     if (cmd === "gh" && args[0] === "pr" && args[1] === "list") return ok("");
@@ -83,6 +106,7 @@ test("an implement try whose push failed is pushed again by the next try with no
     // The gate's push step: the checks before it passed.
     async gate(d, input): Promise<GateResult> {
       bases.push(input.base);
+      checked = await pushCheckText(d, input);
       try {
         const r = await openImplementationPr(d, input, pr);
         return r.ok ? { pass: true, head: r.head, pr: r.pr, steps: [] } : { pass: false, step: "push", problems: [{ step: "push", code: "push-refused", detail: r.detail }] };
@@ -101,10 +125,12 @@ test("an implement try whose push failed is pushed again by the next try with no
   };
   const kind = { ...implementKind, beforeRun: (d: typeof db, t: typeof task) => prepareImplement(d, t, { ...pr, defaultHead: async () => SEED, open: (x, input) => (bases.push(input.base), openImplementationPr(x, input, pr)) }) };
 
-  const run1 = await insertRun(db, { taskId: task.id, try: 1, runner: null, callId: null, workspaceId: null, claimedAt: T0 });
+  const run1 = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "u0", helper: null }, callId: null, workspaceId: null, claimedAt: T0 });
   const first = await runTask(db, task, run1, kind, deps);
   assert.deepEqual(first.end === "infra" && first.layer, "github", "the failed push ends the try in the github layer");
   assert.equal(calls, 1);
+  assert.match(checked, /Add a greeting/, "the push check judges by the title the session was given");
+  assert.doesNotMatch(checked, /Renamed/);
   await endRun(db, run1.id, first, { at: T1 });
 
   const run2 = await insertRun(db, { taskId: task.id, try: 2, runner: null, callId: null, workspaceId: null, claimedAt: T1 });
@@ -114,7 +140,7 @@ test("an implement try whose push failed is pushed again by the next try with no
   assert.deepEqual(second.end === "outcome" && second.result.fixedParts, [1], "the retry's push makes the parts the session was given");
   assert.equal(prs.length, 1);
   const head = prs[0]![prs[0]!.indexOf("--head") + 1]!;
-  assert.match(head, new RegExp(`^${slugOf("app").split("/")[0]}:autocraft/impl-24`), "the PR's branch is in the repo itself");
+  assert.match(head, new RegExp(`^${slugOf("app").split("/")[0]}:autocraft/impl-24-add-a-greeting`), "the PR's branch is in the repo itself, named by the title the session was given");
   assert.equal(userReads, 0, "no user account is asked for");
   assert.equal(await pipelineLogin(db), "");
   assert.deepEqual(bases, [SEED, SEED], "the change is judged against the commit the session was seeded at, not the head the task was queued at");

@@ -1,10 +1,10 @@
-// A repo's review guidance on its project page: the text, the prompts it is added to, its revisions and, for whoever runs
-// the repo, the edit (check, diff, note) and rollback.
+// A repo's own texts on its project page, its guidance and its review instructions: the text, the prompts it is added to, its
+// revisions and, for whoever runs the repo, the edit (check, diff, note) and rollback.
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { PencilSimpleIcon } from "@phosphor-icons/react";
-import { t } from "../../../../src/i18n/index.ts";
-import { useApi, useQuery } from "../../api/client";
+import { t, tk } from "../../../../src/i18n/index.ts";
+import { useApi, useQuery, type Api } from "../../api/client";
 import type { PromptCheckReply, RepoGuidance } from "../../api/types";
 import { Button } from "../../ui/atoms/Button";
 import { ErrorLine } from "../../ui/atoms/ErrorLine";
@@ -16,27 +16,36 @@ import { Section } from "../../ui/molecules/Section";
 import { useWrite } from "../../lib/hooks";
 import { RevisionList, ReviewStep, isConflict, savedOrThrow } from "../prompts/review";
 
-/** The server's limit (src/prompts/checks.ts GUIDANCE_MAX). */
+/** The server's limit (src/prompts/checks.ts GUIDANCE_MAX), for guidance and review instructions alike. */
 const GUIDANCE_MAX = 4000;
 
-export function RepoGuidanceSection({ repo }: { repo: string }) {
+/** The repo's guidance (added to the prompts that judge or write its changes) or its review instructions (added to its review prompts only). */
+type Kind = "guidance" | "review";
+
+const KINDS: Record<Kind, { anchor: string; title: string; none: string; field: string; api: (a: Api) => Api["guidance"] | Api["reviewInstructions"] }> = {
+  guidance: { anchor: "guidance", title: tk("Repo guidance"), none: tk("No guidance."), field: tk("Guidance (Markdown)"), api: (a) => a.guidance },
+  review: { anchor: "review-instructions", title: tk("Review instructions"), none: tk("No review instructions."), field: tk("Review instructions (Markdown)"), api: (a) => a.reviewInstructions },
+};
+
+export function RepoGuidanceSection({ repo, kind = "guidance" }: { repo: string; kind?: Kind }) {
   const api = useApi();
-  const { data, error } = useQuery(`guidance:${repo}`, (a) => a.guidance.get(repo));
+  const k = KINDS[kind];
+  const { data, error } = useQuery(`${k.anchor}:${repo}`, (a) => k.api(a).get(repo));
   const [editing, setEditing] = useState(false);
   const shown = data?.repo === repo ? data : undefined;
-  // A link to the repo page's #guidance lands here once the section has its content.
+  // A link to the repo page's #guidance (or #review-instructions) lands here once the section has its content.
   useEffect(() => {
-    if (shown && window.location.hash === "#guidance") document.getElementById("guidance")?.scrollIntoView();
-  }, [shown]);
+    if (shown && window.location.hash === `#${k.anchor}`) document.getElementById(k.anchor)?.scrollIntoView();
+  }, [shown, k.anchor]);
   return (
-    <Section id="guidance" title={t("Repo guidance")} className="scroll-mt-4 border-t border-line pt-3">
+    <Section id={k.anchor} title={t(k.title)} className="scroll-mt-4 border-t border-line pt-3">
       {!shown ? (
         error ? <ErrorLine error={error.message} /> : <p role="status" className="text-sm text-ink/50">{t("Loading.")}</p>
       ) : editing ? (
-        <GuidanceEditor g={shown} onClose={() => setEditing(false)} />
+        <GuidanceEditor g={shown} kind={kind} onClose={() => setEditing(false)} />
       ) : (
         <div className="flex flex-col gap-3">
-          {shown.text.trim() ? <Markdown source={shown.text} className="text-sm" /> : <p className="text-sm text-ink/60">{t("No guidance.")}</p>}
+          {shown.text.trim() ? <Markdown source={shown.text} className="text-sm" /> : <p className="text-sm text-ink/60">{t(k.none)}</p>}
           {shown.rev !== null && (
             <p className="text-xs text-ink/60">r{shown.rev}{shown.author ? ` · ${shown.author}` : ""}{shown.at ? <> · <TimeAgo iso={shown.at} /></> : null}</p>
           )}
@@ -54,8 +63,8 @@ export function RepoGuidanceSection({ repo }: { repo: string }) {
           {shown.history.length > 0 && (
             <DisclosurePanel title={t("History")} summary={t("{count} revisions", { count: shown.history.length })}>
               <div className="px-4 pb-2">
-                <RevisionList idBase={`guidance-${repo}`} revisions={shown.history}
-                  rollback={shown.mayEdit ? async (rev, note) => savedOrThrow(await api.guidance.rollback(repo, { rev, note })) : undefined} />
+                <RevisionList idBase={`${k.anchor}-${repo}`} revisions={shown.history}
+                  rollback={shown.mayEdit ? async (rev, note) => savedOrThrow(await k.api(api).rollback(repo, { rev, note })) : undefined} />
               </div>
             </DisclosurePanel>
           )}
@@ -65,8 +74,9 @@ export function RepoGuidanceSection({ repo }: { repo: string }) {
   );
 }
 
-function GuidanceEditor({ g, onClose }: { g: RepoGuidance; onClose: () => void }) {
+function GuidanceEditor({ g, kind, onClose }: { g: RepoGuidance; kind: Kind; onClose: () => void }) {
   const api = useApi();
+  const k = KINDS[kind];
   const write = useWrite();
   const [text, setText] = useState(g.text);
   const [baseRev, setBaseRev] = useState(g.rev);
@@ -74,11 +84,11 @@ function GuidanceEditor({ g, onClose }: { g: RepoGuidance; onClose: () => void }
   const [notice, setNotice] = useState<string | null>(null);
   const review = () => void write.run("check", async () => {
     setNotice(null);
-    setReply(await api.guidance.check(g.repo, { body: text, note: "", baseRev }));
+    setReply(await k.api(api).check(g.repo, { body: text, note: "", baseRev }));
   });
   const save = (note: string) => void write.run("save", async () => {
     try {
-      const r = await api.guidance.save(g.repo, { body: text, note, baseRev });
+      const r = await k.api(api).save(g.repo, { body: text, note, baseRev });
       if (!r.ok) {
         setReply((old) => ({ ok: false, problems: r.problems, diff: old?.diff ?? [], version: null }));
         return;
@@ -86,7 +96,7 @@ function GuidanceEditor({ g, onClose }: { g: RepoGuidance; onClose: () => void }
       onClose();
     } catch (e) {
       if (!isConflict(e)) throw e;
-      const fresh = await api.guidance.get(g.repo);
+      const fresh = await k.api(api).get(g.repo);
       setBaseRev(fresh.rev);
       setReply(null);
       setNotice(t("Someone saved r{rev} meanwhile. Review your changes against it.", { rev: fresh.rev ?? "" }));
@@ -98,7 +108,7 @@ function GuidanceEditor({ g, onClose }: { g: RepoGuidance; onClose: () => void }
       {notice && <p role="alert" className="rounded border border-warn/40 bg-warn/10 px-3 py-2 text-sm">{notice}</p>}
       <label className="flex flex-col gap-1 text-xs text-ink/60">
         <span className="flex items-baseline justify-between gap-2">
-          <span>{t("Guidance (Markdown)")}</span>
+          <span>{t(k.field)}</span>
           <span className="num">{text.length} / {GUIDANCE_MAX}</span>
         </span>
         <Textarea autoFocus value={text} maxLength={GUIDANCE_MAX} rows={8} onChange={(e) => setText(e.target.value)} className="resize-y [field-sizing:content]" />

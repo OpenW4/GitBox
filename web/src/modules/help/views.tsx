@@ -3,6 +3,7 @@ import { Fragment, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ArrowLeftIcon, CaretRightIcon } from "@phosphor-icons/react";
 import { t } from "../../../../src/i18n/index.ts";
+import { TRAIN_NAME } from "../../../../src/core/scope.ts";
 import { COMMANDS, CONTROLS, ENTRY_LABEL, HELP_COMMANDS, WEIGHT_HELP, type HelpCommand } from "../../../../src/commands/vocab.ts";
 import type { Entry } from "../../../../src/commands/parsed.ts";
 import type { QuestionKind } from "../../../../src/item/contract.ts";
@@ -111,7 +112,7 @@ function Start() {
       <p>{t("AutoCraft reviews, fixes, implements and merges issues and pull requests. It classifies everything new on its own. It does more only when a maintainer sends a command, except small and medium bug fixes, which it handles itself.")}</p>
       <Part title={t("Connect a Task Runner")}>
         <p>
-          {t("Model work runs on Task Runners: maintainers' own machines, on their own subscription. Run")} <Code>autocraft setup</Code> {t("on yours, then pick what it takes under My settings on the")}{" "}
+          {t("Model work runs on Task Runners: maintainers' own machines, on their own subscription. Run")} <Code>autocraft setup</Code> {t("on yours, add it with Add Task Runner and run the login command that shows, then pick what it takes under My settings on the")}{" "}
           <Link to="/connect" className="rounded text-accent-ink underline underline-offset-2">
             {t("Connect page")}
           </Link>
@@ -298,7 +299,7 @@ function After() {
       <Part title={t("Following progress")}>
         <p>{t("Each item page starts with its state line: what AutoCraft does now, or what it waits for and what ends the wait. Below it is the chat with AutoCraft: what people said on every surface and AutoCraft's replies, one row per task it ran, and the open question last, with its numbered findings and what a yes runs. The message box under the chat takes commands, answers, questions and notes. The GitHub tab shows the item's text and conversation; Events lists everything that happened, with each task's tries and cost.")}</p>
         <p>{t("Home lists the questions for you, notes people wrote to you, the items that wait longer than expected, the repos and what runs now. The Home entry in the sidebar counts your questions and unread notes.")}</p>
-        <p>{t("The Work queue shows the tasks running and waiting. The Landing queue page shows when the queued pull requests land: each repo's landing queue, car by car, with who queued each pull request, the landing estimate of each car and filters for your own pull requests.")}</p>
+        <p>{t("The Work queue shows the tasks running and waiting. The Merge train page shows when the queued pull requests land: each repo's merge train, car by car, with who queued each pull request, the landing estimate of each car and filters for your own pull requests.")}</p>
       </Part>
       <Part title={t("When AutoCraft asks you")}>
         <p>{t("AutoCraft asks one question with one recommendation, with the findings numbered, on the item's page and in its status comment on GitHub. The question reaches whoever started the item, whoever approved its merge and the people who wrote in its chat; anyone with write access to the repo may answer.")}</p>
@@ -331,6 +332,8 @@ function After() {
           <li>{t("AutoCraft makes every fix the merge needs: the review's blocking findings, red CI with new failures, and conflicts. Small findings within the pull request's purpose that the full review recommends fixing are fixed before the merge too. Other findings go to follow-up issues and never hold the merge.")}</li>
           <li>{t("The merge queue lands pull requests in cars: each car stacks the waiting pull requests on the default branch or on the car before it, and CI runs once for the car. A car lands only when CI passed on that exact commit, and every pull request keeps its own commits. Cars are named by their place in landing order, with their integration pull request: car 1 (#130) lands first.")}</li>
           <li>{t("A red default branch stops no merge: a pull request merges when its CI adds no failing test of its own.")}</li>
+          <li>{t("With a repo's {train} switch off, nothing lands there and merge commands are refused. Approvals stay, and queued pull requests land once it is on again.", { train: TRAIN_NAME })}</li>
+          <li>{t("With a repo's AutoCraft Enabled switch off, AutoCraft starts nothing there, writes nothing to GitHub and refuses commands; on GitHub they get no reply and do not run later.")}</li>
           <li>{t("The approval stays through AutoCraft's own fixes and through a hold. It ends with backlog or close, and when the approver loses write access.")}</li>
           <li>{t("An approved item comes back only where AutoCraft cannot get to the merge:")}</li>
         </ul>
@@ -502,8 +505,8 @@ function Examples() {
 
 function Roles() {
   const rows: [string, string[]][] = [
-    [t("Viewer"), [t("Reads items, Work queue, Landing queue, Agents, Stats, Prompts, Environments, Repos and Downloads."), t("Sends no commands.")]],
-    [t("Maintainer (write access on the repo)"), [t("Starts, answers, approves the merge, holds, resumes and closes any item in that repo."), t("Writes notes to people on an item, and asks the model about it."), t("Turns the repo's automatic work on or off, approves Fix red main, edits the repo's guidance for reviews, resumes paused steps and releases outside authors' items."), t("Connects a Task Runner.")]],
+    [t("Viewer"), [t("Reads items, Work queue, Merge train, Agents, Stats, Prompts, Environments, Repos and Downloads."), t("Sends no commands.")]],
+    [t("Maintainer (write access on the repo)"), [t("Starts, answers, approves the merge, holds, resumes and closes any item in that repo."), t("Writes notes to people on an item, and asks the model about it."), t("Switches AutoCraft, the merge train and automatic work on or off for the repo, approves Fix red main, edits the repo's guidance for reviews, resumes paused steps and releases outside authors' items."), t("Connects a Task Runner.")]],
     [t("Operator"), [t("Everything a maintainer can, on every repo where they have write access."), t("Admin: users and access, health, instance settings, inference, storage, GitHub App, Discord and limits.")]],
     [t("Outside contributor"), [t("Sees the status of their own issues and pull requests.")]],
   ];

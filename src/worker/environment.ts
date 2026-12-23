@@ -112,7 +112,7 @@ export async function fetchCheckout(workDir: string, repo: string, ref: string, 
 /** Software Vulkan/GL drivers for tasks that render a UI (requires.display): the derived image adds them, other images keep their tags. */
 export const DISPLAY_PACKAGES = ["mesa-vulkan-drivers", "libvulkan1", "libgl1-mesa-dri", "libegl1"];
 
-/** `slugOf`: `owner/name` of a repo, from the owners the server sent with the task (owners.ts slugIn); `gate`: the gate configuration it sent. */
+/** `slugOf`: `owner/name` of a repo, from the slugs the server sent with the task (owners.ts slugIn); `gate`: the gate configuration it sent. */
 export type PrepareOptions = { slugOf: (repo: string) => string; gate: GateConfig; fetchImpl?: typeof fetch; log: (s: string) => void; note?: (s: string) => void };
 
 const reported = (refs: CheckoutRef[]): SandboxInfo["checkouts"] => refs.map((c) => ({ repo: c.repo, ref: c.ref }));

@@ -20,13 +20,13 @@
 // PR's branch. Every car fix is reviewed by a model in front of the push check (src/task/review/resolution.ts), as it rides into the
 // default branch inside the PR's merge.
 import type { Db } from "../../db/index.ts";
-import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type KindModule, type OutcomeEnd, type RunEnd, type SessionReport, type Task, type TaskRun } from "../contract.ts";
+import { SCOPE_SENTENCES, type CarTriage, type FailedEnd, type GateInput, type KindContext, type KindModule, type OutcomeEnd, type RunEnd, type SessionReport, type Task, type TaskRun } from "../contract.ts";
 import { InfraError } from "../../effects/infra.ts";
-import { loadBatches } from "../../data/merge/index.ts";
+import { loadBatches, loadEjectionsAt } from "../../data/merge/index.ts";
 import { addCarFix, recordRefusal, resolutionAt } from "../../data/landing/index.ts";
-import { pinMergedDefault, pinNoLogChecks } from "../../data/task/index.ts";
+import { loadTask, pinMergedDefault, pinNoLogChecks } from "../../data/task/index.ts";
 import { checkFamily, checksRedOnDefault } from "../../mainci/no-new.ts";
-import { ownerOf, slugOf, splitSlug } from "../../owners.ts";
+import { ghNameOf, ownerOf, slugOf, splitSlug } from "../../owners.ts";
 import { inputDeps, logsFirst, runTask, unreadChecks, type CiLogs, type SessionDeps } from "../session.ts";
 import { carFixBranch, gate, gateDeps, pushResolution, type GateDeps, type ResolutionPush } from "../gate.ts";
 import { commitDiff, workspaceDeps, type ReadChange, type WorkspaceDeps } from "../workspace.ts";
@@ -47,7 +47,29 @@ export const ciFixKind: KindModule = {
   scopeSentence: () => SCOPE_SENTENCES["ci-fix"]!,
   end: (task, report) => pushingEnd(report, task.item.repo, {}, report.notThePrs === true && !onRedMain(task) ? { notThePrs: true } : {}),
   run: (db, task, run, deps) => runCiFix(db, task, run, { session: deps.session, gate: deps.gate }),
+  context: ejectionContext,
 };
+
+/**
+ * The evidence of the ejection a CI fix of a car the PR was ejected from works on (KindContext.ejection): the ejection at the
+ * task's head from that car, and the car triage that named the PR when a triage made it (the task its reason names,
+ * failure.ts). None for any other CI fix, or once the ejection is gone (found wrong, or the head is not the one ejected).
+ */
+/** The triage task a triage ejection's reason names (failure.ts: "... names it (task #N)"). */
+const TRIAGE_TASK = /\(task #(\d+)\)$/;
+
+async function ejectionContext(db: Db, task: Task): Promise<KindContext> {
+  const none: KindContext = { text: null, files: [] };
+  const batch = task.trigger.failedBatch;
+  if (!batch || task.trigger.carFix || !task.headAtStart) return none;
+  const key = { repo: task.item.repo, number: task.item.number, head: task.headAtStart };
+  const e = (await loadEjectionsAt(db, [key])).get(`${key.repo}#${key.number}@${key.head}`);
+  if (!e || e.car !== batch.id) return none;
+  const id = e.source === "triage" ? Number(TRIAGE_TASK.exec(e.reason ?? "")?.[1] ?? NaN) : NaN;
+  const t = Number.isSafeInteger(id) ? await loadTask(db, id) : null;
+  const said = t?.trigger.carFix && t.item.repo === key.repo && t.result?.carTriage?.culprits.includes(key.number) ? t.result.carTriage : null;
+  return { ...none, ejection: { source: e.source, held: e.outcome === "held", triage: said ? { why: said.why, ran: said.ran } : null } };
+}
 
 /**
  * What the failing CI runs at a PR head tested: `merge` when one of them is a pull_request run (it tests the head merged with
@@ -392,7 +414,7 @@ async function runCarFix(db: Db, task: Task, run: TaskRun, deps: CiFixDeps, fix:
     const side = await (deps.source ?? mergeSource)(db, task);
     git = side.git;
     for (const sha of [fix.tip, fix.base]) {
-      if ((await side.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 || await side.git.fetchCommit(ownerOf(task.item.repo), task.item.repo, sha)) continue;
+      if ((await side.git.git(["cat-file", "-e", `${sha}^{commit}`])).code === 0 || await side.git.fetchCommit(ownerOf(task.item.repo), ghNameOf(task.item.repo), sha)) continue;
       return { end: "outcome", outcome: "nothing-to-do", result: { summary: `The merge car's commit ${sha.slice(0, 8)} is no longer in AutoCraft's clone or on GitHub: the merge queue goes on without a fix of the car.` } };
     }
   } catch (e) {

@@ -9,6 +9,7 @@ import { connect } from "../src/db.ts";
 import { INPUT_TOPICS, planDue } from "../src/runner/autopilot.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb, dbFor } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 import { rowid } from "../src/db/kx.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
@@ -83,6 +84,7 @@ test("a write-maintainer approves Fix red main for their repo only", async () =>
   const { mainFixApproval } = await import("../src/dash/api/admin.ts");
   const db = await fresh();
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "x" }, { name: "y" }]).onConflict((oc) => oc.doNothing()));
+  await putRepos(db, [{ name: "x" }, { name: "y" }]);
   const as = (role: string, name: string) => ({ params: {}, query: new URLSearchParams(), json: { name }, user: { login: "u", role, canWrite: async (r: string) => r === "x", canRead: async () => true } }) as never;
   assert.equal((await mainFixApproval(db, as("maintainer", "x"), true)).mainFixing?.approved, true);
   await assert.rejects(mainFixApproval(db, as("maintainer", "y"), true), /write access/);

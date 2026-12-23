@@ -46,12 +46,19 @@ export const REPO_OPEN: [string, number][] = [
   ["craft-fonts", 88],
   ["winit", 71],
   ["font-preview-service", 39],
+  ["example-org+craft-libs", 12],
 ];
 export const REPOS = REPO_OPEN.map(([r]) => r);
-/** Repos owned by someone other than storytold. */
-export const MOCK_REPO_OWNERS: Record<string, string> = { "font-preview-service": "example-org" };
+/** The mock instance's home owner, whose repos a bare name means. */
+export const MOCK_HOME = "acme";
+/** Repos owned by someone other than the home owner. */
+export const MOCK_REPO_OWNERS: Record<string, string> = { "font-preview-service": "example-org", "example-org+craft-libs": "example-org" };
+/** Repos renamed on GitHub since they were tracked: their key and their current name differ. */
+const MOCK_GH_NAMES: Record<string, string> = { "craft-anything": "craft-sandbox", "example-org+craft-libs": "craft-libs" };
 /** Every mock repo's owner, as `/api/repos/owners` sends it. */
-export const mockOwnerOf = (repo: string): string => MOCK_REPO_OWNERS[repo] ?? "storytold";
+export const mockOwnerOf = (repo: string): string => MOCK_REPO_OWNERS[repo] ?? MOCK_HOME;
+/** Every mock repo's `owner/name` on GitHub, as `/api/repos/owners` sends it. */
+export const mockSlugOf = (repo: string): string => `${mockOwnerOf(repo)}/${MOCK_GH_NAMES[repo] ?? repo}`;
 
 /** Signed-in user per mock role; pick one with `?as=` or the user menu. */
 export const MOCK_USERS: Record<"operator" | "maintainer" | "viewer", User> = {

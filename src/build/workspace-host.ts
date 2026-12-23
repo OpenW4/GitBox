@@ -18,6 +18,7 @@ import { scaled } from "../remote/time-scale.ts";
 import { outsideJob } from "../runner/job-scope.ts";
 import { holderGone, holderId, mayTakeOver } from "./holder.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
+import { kubeletMarker } from "./lost-nodes.ts";
 import { CALL_CHANNEL, WorkspaceRows, type ToolSession } from "./workspace-relay.ts";
 import { WorkspaceSession, type WorkspaceToolResult } from "./workspace-tools.ts";
 
@@ -272,7 +273,7 @@ export class WorkspaceHost {
 
 /** The session a host runs a workspace's calls on: one per held workspace, through the cluster API behind the fence. */
 function hostSessionOf(db: Db, id: number): ToolSession {
-  const api = inClusterApi();
+  const api = inClusterApi({ onKubeletUnreachable: kubeletMarker(db) });
   return api ? new WorkspaceSession(db, guardedApi(api, () => assertFence(db)), id) : { call: async () => refusal("this runner is not in the cluster, so it cannot reach the workspace") };
 }
 

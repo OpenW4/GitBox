@@ -1,4 +1,4 @@
-// Home, the Work queue, the Landing queue page and Agents on the new core: each renders the one response of its /api/v2 read (design 8.3), with the same state line as every page.
+// Home, the Work queue, the Merge train page and Agents on the new core: each renders the one response of its /api/v2 read (design 8.3), with the same state line as every page.
 import { Link } from "react-router-dom";
 import { t } from "../../../../../src/i18n/index.ts";
 import { useQuery } from "../../../api/client";
@@ -15,6 +15,7 @@ import { Section } from "../../../ui/molecules/Section";
 import { Page } from "../../../ui/organisms/Page";
 import { MergeTrains } from "./MergeTrain";
 import { labelText, StateLine } from "./StateLine";
+import { repoLabel } from "../../../lib/links";
 
 const ref = (k: ItemKey) => `${k.repo}#${k.number}`;
 const ItemLink = ({ k, title }: { k: ItemKey; title?: string }) => <ItemRef repo={k.repo} number={k.number} title={title} github={false} className="w-auto flex-none" />;
@@ -68,7 +69,7 @@ export function HomeV2View(_: ViewProps) {
         {d.repos.length === 0 ? <Empty text={t("No tracked repositories.")} /> : (
           <Rows>{d.repos.map((r) => (
             <li key={r.repo} className="flex flex-wrap items-center gap-x-4 gap-y-1 px-3 py-2.5 text-sm">
-              <Link className="font-medium underline" to={`/items?q=${encodeURIComponent(r.repo)}`}>{r.repo}</Link>
+              <Link className="font-medium underline" to={`/items?q=${encodeURIComponent(r.repo)}`}>{repoLabel(r.repo)}</Link>
               <span className="text-ink/70">{t("{n} queued", { n: r.queued })} · {t("{n} working", { n: r.working })} · {t("{n} asking", { n: r.asking })} · {t("{n} waiting", { n: r.waiting })}</span>
             </li>
           ))}</Rows>
@@ -88,7 +89,7 @@ export function HomeV2View(_: ViewProps) {
   );
 }
 
-/** The tasks running and waiting; the landing queues are on the Landing queue page, which one line links to. */
+/** The tasks running and waiting; the merge trains are on the Merge train page, which one line links to. */
 export function QueueV2View(_: ViewProps) {
   const { data: agents, error } = useQuery("v2:agents", (a) => a.v2.agents());
   const { data: queue, error: queueError } = useQuery("v2:queue", (a) => a.v2.queue());
@@ -100,26 +101,26 @@ export function QueueV2View(_: ViewProps) {
   return (
     <Page narrow title={t("Work queue")}>
       <Section title={t("Tasks")} count={live.length}>{live.length ? <TaskRows tasks={live} /> : <Empty text={t("Nothing is running or waiting.")} />}</Section>
-      {!queue && queueError && <p role="alert" className="text-sm text-bad">{t("Could not read the landing queue: {error}", { error: queueError.message })}</p>}
+      {!queue && queueError && <p role="alert" className="text-sm text-bad">{t("Could not read the merge train: {error}", { error: queueError.message })}</p>}
       {prs > 0 && (
         <p className="text-sm text-ink/70">
           {prs === 1 ? t("1 PR queued to merge") : t("{n} PRs queued to merge", { n: prs })}
           {next && <span className="num">{` · ${t("next lands ~{time}", { time: clock(next) })}`}</span>}
-          {" · "}<Link to="/landing-queue" className="text-accent-ink hover:underline">{t("Landing queue")}</Link>
+          {" · "}<Link to="/merge-train" className="text-accent-ink hover:underline">{t("Merge train")}</Link>
         </p>
       )}
     </Page>
   );
 }
 
-/** When the queued PRs land: each repo's landing queue, with filters. */
+/** When the queued PRs land: each repo's merge train, with filters. */
 export function MergeTrainV2View(_: ViewProps) {
   const { data: d, error, refetch } = useQuery("v2:queue", (a) => a.v2.queue());
   if (!d) return <Pending error={error} />;
   const queued = d.repos.filter((r) => r.entries.length > 0);
   const idle = d.repos.filter((r) => r.entries.length === 0).map((r) => r.repo);
   return (
-    <Page narrow title={t("Landing queue")}>
+    <Page narrow title={t("Merge train")}>
       <MergeTrains repos={d.repos} onAdded={refetch} />
       {queued.length > 0 && idle.length > 0 && <p className="text-sm text-ink/60">{t("Nothing queued in {repos}", { repos: idle.join(", ") })}</p>}
     </Page>

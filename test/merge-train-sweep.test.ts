@@ -30,7 +30,7 @@ async function world(failure: string) {
   };
   const logs: string[] = [];
   const ctx = { db, repo: REPO, deps: { exec, querier: { query: async () => ({}), spent: 0, remaining: 5000 }, now: () => new Date(), root: dir, mainHead: async () => null },
-    log: (l: string) => logs.push(l), dryRun: false } as unknown as PassCtx;
+    log: (l: string) => logs.push(l), dryRun: false, queue: [], now: new Date() } as unknown as PassCtx;
   const gone = async () => Number((await db.prepare("SELECT branch_gone AS g FROM merge_batches").get() as { g: number }).g);
   return { ctx, deletes, logs, gone };
 }

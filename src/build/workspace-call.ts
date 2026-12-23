@@ -17,7 +17,7 @@ import { AGENTS_PATH } from "../sandbox/command.ts";
 import { BuildError } from "./envs.ts";
 import type { WorkspaceToolName } from "./workspace-tool-specs.ts";
 import { OWN_CALLS, WORKSPACE_SERVER } from "./workspace-tools.ts";
-import { diffStat, LIVE_STATES } from "./workspaces.ts";
+import { diffStat, LIVE_STATES, unpackCheckpoint } from "./workspaces.ts";
 
 /** Servers a workspace session may have beside `workspace`. A function: these modules import each other, so a constant could be read before its module ran. */
 const extraServer = (name: string): boolean => name === ITEM_SERVER || name === REFERENCE_SERVER || name === CONSUMERS_SERVER;
@@ -61,6 +61,8 @@ export type WorkspaceCallRequest = {
    * The harness is told (--allowedTools) and the dashboard refuses any other workspace tool (TaskBundle.workspaceTools).
    */
   tools?: readonly WorkspaceToolName[];
+  /** The item tools give the session only writers' reviews (TaskBundle.writersOnly). */
+  writersOnly?: boolean;
   /**
    * A read-only sibling: the call shares the workspace with other siblings (a review's specialist passes) instead of holding it
    * alone. It needs `tools` without edit and write, and binds only while no call holds the workspace alone (bindWorkspaceCall).
@@ -130,7 +132,7 @@ export function workspaceCallBundle(r: WorkspaceCallRequest): { bundle: Omit<Tas
     referenceRepo: r.referenceRepo && extra.includes(REFERENCE_SERVER) ? r.referenceRepo : null,
     bundle: {
       promptId: r.promptId, promptVersion: r.promptVersion, tier: r.tier, effort: r.effort, timeoutSeconds: r.timeoutSeconds, ...(r.limits && { capSeconds: r.limits.capSeconds, idleSeconds: r.limits.idleSeconds }), ...(r.itemSession && { itemSession: true }), maxTurns: r.maxTurns,
-      stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true, ...(r.tools && { workspaceTools: [...r.tools] }),
+      stdin: r.stdin, system: r.system ?? null, mounts: [], mcpServers: servers, keepSession: r.keepSession === true, ...(r.tools && { workspaceTools: [...r.tools] }), ...(r.writersOnly && { writersOnly: true as const }),
       ...(r.parentId !== undefined && { resume: { parentCallId: r.parentId } }),
       hints: { claude: { args: workspaceClaudeArgs(r, servers), ...(agents !== undefined && { agents }) } },
     },
@@ -167,9 +169,10 @@ export async function queueWorkspaceCall(db: Db, r: WorkspaceCallRequest): Promi
 /**
  * queueWorkspaceCall for a call that holds its workspace alone (no sibling), noted as the latest call of task run `runId` in the
  * same write (src/remote/calls.ts enqueueBoundCall): on Postgres one round trip. Null, queuing nothing, when the run's task no longer
- * runs or the run ended; a 409 when the workspace is not live or another call holds it.
+ * runs or the run ended; a 409 when the workspace is not live or another call holds it. `turnState`: the turn loop's state the
+ * note keeps with the call (TaskRun.turnState), as JSON.
  */
-export async function queueNotedWorkspaceCall(db: Db, r: WorkspaceCallRequest, runId: number): Promise<number | null> {
+export async function queueNotedWorkspaceCall(db: Db, r: WorkspaceCallRequest, runId: number, turnState?: string): Promise<number | null> {
   if (r.sibling || r.forLogin === undefined) throw new BuildError(400, "a noted workspace call holds its workspace alone, on a bound Task Runner");
   const { bundle, referenceRepo } = workspaceCallBundle(r);
   // The claim level is read in the queueing statement, from the call's item.
@@ -178,7 +181,7 @@ export async function queueNotedWorkspaceCall(db: Db, r: WorkspaceCallRequest, r
     ...(r.parentId !== undefined && { parentId: r.parentId }), ...(referenceRepo && { referenceRepo }),
     forLogin: r.forLogin, boundSlot: r.boundSlot === true, ...(r.restricted && { restricted: true }), ...(r.lane && { lane: r.lane }),
     bundle, workspaceId: r.workspaceId,
-  }, { runId, locks: [workspaceDomain(r.workspaceId)], liveStates: LIVE_STATES });
+  }, { runId, locks: [workspaceDomain(r.workspaceId)], liveStates: LIVE_STATES, ...(turnState !== undefined && { turnState }) });
   if ("id" in out) return out.id;
   const why = out.refused;
   if (why.why === "stopped") return null;
@@ -208,6 +211,8 @@ export async function resumePrompt(db: Db, callId: number, base: string, review 
     : r === "patch" ? "The workspace was put back to its base commit plus AutoCraft's stored patch: changes the earlier session made after that patch were lost, and the commands it started were stopped."
     : r.startsWith("checkpoint ") ? `The workspace was rebuilt from the base commit and a checkpoint of its changes taken at ${hhmm(r.slice(11))}: changes made after that were lost, and the commands it started were stopped.`
     : "The workspace was rebuilt from the base commit with no checkpoint: the earlier session's changes were lost.";
-  const stat = w.checkpoint?.length && w.checkpoint_at ? `Its changes against the base commit as of ${hhmm(w.checkpoint_at)} (the last checkpoint):\n${diffStat(w.checkpoint)}\n` : "";
+  // The list of changes is a help: a checkpoint that cannot be read leaves it out.
+  const diff = w.checkpoint && await unpackCheckpoint(w.checkpoint).catch(() => null);
+  const stat = diff?.length && w.checkpoint_at ? `Its changes against the base commit as of ${hhmm(w.checkpoint_at)} (the last checkpoint):\n${diffStat(diff)}\n` : "";
   return `${base}\n\n---\nNote from AutoCraft: an earlier session on this task was cut off before it finished. ${kept}\n${stat}${review ? "Read again what you need of the change and the code around it before you continue; your tools only read." : "Check the current state with \`git status\` and \`git diff --stat\` in /work/src before you continue."}\n`;
 }

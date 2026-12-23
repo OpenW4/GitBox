@@ -4,7 +4,7 @@
 // The car CI is faked; the cars, ejections and events are real rows.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { loadCars, loadEjections, loadTrain, openBurst, recordEjections, updateCars } from "../src/data/merge/train.ts";
+import { loadCars, loadEjections, loadTrain, openBurst, recordEjections, replaceCars, retireCarPrs, updateCars } from "../src/data/merge/train.ts";
 import { insertTask, moveTask } from "../src/data/task/index.ts";
 import { addCarFix, carFixesAt } from "../src/data/landing/index.ts";
 import type { Db } from "../src/db/index.ts";
@@ -12,8 +12,8 @@ import type { FailingTest } from "../src/item/contract.ts";
 import type { BatchGit } from "../src/merge/batch-git.ts";
 import type { MergeEvent } from "../src/merge/train/events.ts";
 import { recordFlakes } from "../src/data/merge/flakes.ts";
-import { applyVerdict, decideFailure, handleFailures, rebuildWithTriageFix, splitParts, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
-import { rebuildFrom } from "../src/merge/train/outside.ts";
+import { applyVerdict, decideFailure, endRows, handleFailures, rebuildWithTriageFix, splitParts, startLayers, waitsForTriage, type RedFacts, type StartInput } from "../src/merge/train/failure.ts";
+import { prSlots, rebuildFrom, rebuildUnder, reusePrs } from "../src/merge/train/outside.ts";
 import { repinFailed } from "../src/merge/train/pass.ts";
 import { repinFailedText } from "../src/merge/train/repin.ts";
 import { insertQuestion } from "../src/data/item/index.ts";
@@ -60,10 +60,10 @@ function worldOf(db: Db, queue: Waiting[]): World {
   return { ctx, events, started, reran, failing, cancelled };
 }
 
-/** A split's parts, recorded and opened as real rows, one car per part. */
+/** A split's parts, recorded and opened as real rows, one car per part, in the write that ends the cars they replace. */
 const startInto = (w: World) => async (ctx: PassCtx, input: StartInput): Promise<Car[]> => {
   w.started.push(input);
-  return openBurst(ctx.db, input.layers.map((l, i) => ({
+  return replaceCars(ctx.db, REPO, endRows(input.ends, ctx.now.toISOString()), input.layers.map((l, i) => ({
     repo: REPO, base: input.base, tip: `part${i}`, below: input.below?.id ?? null, root: input.root, members: l.map((p) => ({ ...p, resolved: false })), splitOf: input.splitOf,
   })), ctx.now.toISOString(), "test");
 };
@@ -108,6 +108,37 @@ test("a culprit is ejected and never lands: it leaves the car and the cars above
     for (const n of [1, 3]) assert.ok(inCars.includes(n), `#${n} is rebuilt`);
     const rows = await loadEjections(db, REPO);
     assert.deepEqual(rows.map((r) => [r.number, r.outcome]), [[2, null]]);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a split stopped before its parts are recorded leaves the red car and the car above as they were, and the next pass splits", async () => {
+  const db = await migrated();
+  try {
+    const [red, above] = await openBurst(db, [
+      { repo: REPO, base: "main1", tip: "tipA", below: null, root: "main1", members: [member(1), member(2), member(3), member(4)], state: "open" },
+      { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(5)], state: "open" },
+    ], AT, "test");
+    const w = worldOf(db, [1, 2, 3, 4, 5].map(waiting));
+    const split = { kind: "split" as const, parts: splitParts(red!.members, 2) };
+    // The runner stops while the parts are built: the first part is built, the second part's build never returns.
+    let built = 0;
+    const stopping: typeof REBUILD.build = async (git, i) => {
+      if (built++) throw new Error("the runner stopped");
+      return await REBUILD.build(git, i);
+    };
+    await assert.rejects(applyVerdict(w.ctx, await loadTrain(db, REPO), red!, failed(), noFacts(), split, { rebuild: { ...REBUILD, build: stopping } }));
+    const before = await loadTrain(db, REPO);
+    assert.deepEqual(before.cars.map((c) => c.id), [red!.id, above!.id], "the red car and the car above are still the train, and no part is recorded");
+
+    await applyVerdict(w.ctx, before, before.cars[0]!, failed(), noFacts(), split, { rebuild: REBUILD });
+    const train = await loadTrain(db, REPO);
+    assert.equal((await loadCars(db, [red!.id])).get(red!.id)?.state, "split");
+    const parts = train.cars.filter((c) => c.splitOf === red!.id);
+    assert.ok(parts.length >= 2, "the next pass splits the red car");
+    assert.deepEqual(parts.flatMap((c) => c.members.map((m) => m.number)).sort(), [1, 2, 3, 4]);
+    assert.ok(!train.cars.some((c) => c.id === above!.id), "the car above ended with the split");
   } finally {
     await db.close();
   }
@@ -255,7 +286,7 @@ test("a failure every car shares, whose job passed on the commit the cars are bu
  * (it starts the ci-fix of the car on the last PR). `end` ends the triage task. The red car is one moved to the top before
  * (`moved`, the default), which pauses the cars above it while its triage runs; `waiting` are PRs queued in no car.
  */
-async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting?: number[]; runs?: number } = {}) {
+async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting?: number[]; runs?: number; build?: typeof REBUILD.build } = {}) {
   const db = await migrated();
   dbs.push(db);
   loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
@@ -283,10 +314,17 @@ async function triageWorld(dbs: Db[], tag: string, o: { moved?: boolean; waiting
   const readLog = async (_c: PassCtx, c: Car) => ({ head: c.tip, checks: [{ name: "docs", conclusion: "failure", runId: 7, steps: [{ job: "docs", step: "build", tail: "docs/scorecard.md is stale" }] }] });
   const opts = { culprit, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async (_c: PassCtx, _t: unknown, c: Car) => w.failing.get(c.tip) ?? [] };
   const running: CarCiReading = { state: "pending", runs: [], first: null, at: LATER, ended: false };
-  await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[red!.id, failed()], [above!.id, running]]), opts);
+  // `o.build` builds the first pass's rebuild only; what it throws is returned as `stopped`, and later passes build with REBUILD.
+  let stopped: unknown = null;
+  try {
+    await handleFailures(w.ctx, await loadTrain(db, REPO), new Map([[red!.id, failed()], [above!.id, running]]), o.build ? { ...opts, rebuild: { ...REBUILD, build: o.build } } : opts);
+  } catch (e) {
+    if (!o.build) throw e;
+    stopped = e;
+  }
   const end = (outcome: "pushed" | "nothing-to-do", carTriage: CarTriage) =>
     moveTask(db, tasks[0]!, ["queued"], { state: "done", at: LATER, outcome, result: { summary: carTriage.why, carTriage } });
-  return { db, red: red!, above: above!, w, tasks, o: opts, asked, end };
+  return { db, red: red!, above: above!, w, tasks, o: opts, asked, end, running, stopped };
 }
 
 test("a red car whose log names no PR goes to the triage at once and pauses the cars above; a clear fix rebuilds it with no ejection, culprits are ejected with no culprit call", async () => {
@@ -522,6 +560,32 @@ test("a red car of two going to its triage moves to the top: the other PRs run o
   }
 });
 
+test("a move to the top stopped before its cars are recorded leaves the red car as it was, and the next pass moves it", async () => {
+  const dbs: Db[] = [];
+  try {
+    // The runner stops while the rebuild builds: the packed car is built, the moved car's build never returns.
+    let built = 0;
+    const stopping: typeof REBUILD.build = async (git, i) => {
+      if (built++) throw new Error("the runner stopped");
+      return await REBUILD.build(git, i);
+    };
+    const t = await triageWorld(dbs, "s", { moved: false, waiting: [4], build: stopping });
+    assert.ok(t.stopped, "the first pass stopped in the rebuild");
+    const before = await loadTrain(t.db, REPO);
+    assert.deepEqual(before.cars.map((c) => c.id), [t.red.id, t.above.id], "the red car and the car above are still the train, and no rebuilt car is recorded");
+
+    await handleFailures(t.w.ctx, before, new Map([[t.red.id, failed()], [t.above.id, t.running]]), t.o);
+    const train = await loadTrain(t.db, REPO);
+    const moved = await movedOf(t.db, t.red);
+    assert.ok(moved, "the next pass moves the red car's PRs to the top");
+    assert.equal(train.cars.at(-1)!.id, moved.id);
+    assert.deepEqual(moved.members.map((m) => m.number), [1, 2]);
+    assert.ok(train.cars.every((c) => c.id === moved.id || !c.members.some((m) => m.number === 1 || m.number === 2)), "no packed car holds the red car's PRs");
+  } finally {
+    for (const db of dbs) await db.close();
+  }
+});
+
 test("the verdict of a moved car's triage is carried out on it: culprits are ejected from it, and a fix rebuilds it", async () => {
   const dbs: Db[] = [];
   try {
@@ -547,6 +611,43 @@ test("the verdict of a moved car's triage is carried out on it: culprits are eje
     assert.ok(!fixed.w.events.some((e) => e.kind === "ejected"));
     const fixes = await carFixesAt(fixed.db, { repo: REPO, number: 2 }, "head2f");
     assert.ok(fixes.some((f) => f.commit === "fix1" && f.base === `${top.tip}~before`), "the fix is kept onto the commit before #2's merge in the moved car, where the rebuild looks for it");
+  } finally {
+    for (const db of dbs) await db.close();
+  }
+});
+
+test("a moved car's triage culprits are ejected at the next pass, before its fresh CI fails, also when a PR leaving rebuilt it as a plain car first", async () => {
+  const dbs: Db[] = [];
+  try {
+    const t = await triageWorld(dbs, "p", { moved: false, waiting: [4] });
+    const moved = (await movedOf(t.db, t.red))!;
+    await t.end("nothing-to-do", { verdict: "culprits", culprits: [1], why: "#1 breaks the docs build", ran: "make docs: failed; without #1: passed" });
+    // Before a pass reads the verdict, #2 gets a new head and leaves the queue, and #5 is approved: the moved car is rebuilt without
+    // #2 as leftQueue rebuilds it, and its other PRs are packed as plain cars, with none of its triage.
+    const ctx = { ...t.w.ctx, queue: [...t.w.ctx.queue.filter((w) => w.item.number !== 2), { ...waiting(5), head: "head5p" }] };
+    const train = await loadTrain(t.db, REPO);
+    await rebuildUnder(ctx, train, train.cars.findIndex((c) => c.id === moved.id), moved.base, { text: "#2 left the merge queue", cause: "left" }, { ...REBUILD, drop: new Set([2]), pack: true });
+    const plain = (await loadTrain(t.db, REPO)).cars.find((c) => c.members.some((m) => m.number === 1))!;
+    assert.ok(plain && !plain.moved && plain.fixTask === null && plain.members.some((m) => m.number === 5));
+
+    const running: CarCiReading = { state: "pending", runs: [], first: null, at: LATER, ended: false };
+    const out = await handleFailures(ctx, await loadTrain(t.db, REPO), new Map((await loadTrain(t.db, REPO)).cars.map((c) => [c.id, running])), t.o);
+    const ejected = t.w.events.filter((e) => e.kind === "ejected");
+    assert.ok(ejected.length === 1 && ejected[0]!.kind === "ejected" && ejected[0]!.item.number === 1 && ejected[0]!.car === plain.id && ejected[0]!.source === "triage", "#1 is ejected from the car it rides in");
+    assert.ok(ejected[0]!.kind === "ejected" && ejected[0]!.failing.some((f) => f.id === "check:docs"), "with the failure the triage diagnosed");
+    assert.ok(!out.train.cars.some((c) => c.members.some((m) => m.number === 1)), "#1 rides in no car");
+    assert.deepEqual(out.train.cars.find((c) => c.parentId === plain.id)?.members.map((m) => m.number), [5], "the car is rebuilt without it");
+
+    // The PR still in the queue snapshot at that head is not ejected twice.
+    await handleFailures(ctx, out.train, new Map(out.train.cars.map((c) => [c.id, running])), t.o);
+    assert.equal(t.w.events.filter((e) => e.kind === "ejected").length, 1);
+
+    // The car rebuilt without #1 fails the test the triage diagnosed on the red car, though the car #1 was ejected from never failed:
+    // the ejection was wrong.
+    const rebuilt = out.train.cars.find((c) => c.parentId === plain.id)!;
+    t.w.failing.set(rebuilt.tip, [{ id: "check:docs", check: "docs" }]);
+    await handleFailures(ctx, out.train, new Map(out.train.cars.map((c) => [c.id, c.id === rebuilt.id ? failed(LATER) : running])), t.o);
+    assert.deepEqual((await loadEjections(t.db, REPO)).filter((e) => e.number === 1).map((e) => e.outcome), ["wrong"]);
   } finally {
     for (const db of dbs) await db.close();
   }
@@ -824,5 +925,184 @@ test("a move never starts more cars than the runs allowed: the moved car takes o
     assert.ok(train.cars.filter((c) => c.prAt !== null).length <= 2, "no more CI runs than the runs allowed");
   } finally {
     for (const db of dbs) await db.close();
+  }
+});
+
+test("an ejection and a move run their cars on the integration PRs already open: no PR is opened or closed while PRs wait to fill them", async () => {
+  const db = await migrated();
+  try {
+    loadOwners(() => ({ rows: [{ name: REPO, owner: "acme" }], home: null }));
+    const [red, a, b] = await openBurst(db, [
+      { repo: REPO, base: "main1", tip: "tipR", below: null, root: "main1", members: [member(1), member(2)], state: "open" },
+      { repo: REPO, base: "tipR", tip: "tipA", below: null, root: "main1", members: [member(3)], state: "open" },
+      { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(4)], state: "open" },
+    ], AT, "test");
+    // GitHub's integration PRs, by branch: a start adopts the open PR of its branch, else opens the next number.
+    const open = new Map<string, number>();
+    let next = 100;
+    for (const c of [red!, a!, b!]) {
+      open.set(c.branch, ++next);
+      await updateCars(db, REPO, [{ id: c.id, at: AT, set: { pr: { number: next, url: `https://example.test/pr/${next}` }, fork: `org/${REPO}`, prAt: AT } }]);
+    }
+    const first = new Set(open.values());
+    const opened: number[] = [];
+    const closed: number[] = [];
+    const w = worldOf(db, [1, 2, 3, 4, 5, 6, 7].map(waiting));
+    w.ctx.ci = {
+      ...w.ctx.ci,
+      start: async (car: Car) => {
+        let pr = open.get(car.branch);
+        if (pr === undefined) { pr = ++next; open.set(car.branch, pr); opened.push(pr); }
+        return { ok: true, pr: { number: pr, url: `https://example.test/pr/${pr}` }, fork: `org/${REPO}`, at: LATER };
+      },
+      close: async (car: Car) => { if (car.pr && open.get(car.branch) === car.pr.number) { open.delete(car.branch); closed.push(car.pr.number); } },
+    } as CarCi;
+    const inUse = async (): Promise<number[]> => (await loadTrain(db, REPO)).cars.map((c) => c.pr?.number ?? -1);
+
+    // #2 is ejected from the red car: its other PR, the cars above and the waiting PRs are packed into as many cars as PRs are open.
+    const facts = noFacts({ culprits: [{ number: 2, head: "head2", car: red!.id, source: "trace", reason: "the panic at src/a.rs:3 is in its commit" }] });
+    await applyVerdict(w.ctx, await loadTrain(db, REPO), red!, failed(), facts, decideFailure(red!, failed(), facts, PARAMS), { start: startInto(w), rebuild: REBUILD });
+    const ejected = await inUse();
+    assert.equal(ejected.length, first.size, "the rebuild packs a car for each open PR, since PRs wait to fill them");
+    assert.ok(ejected.every((n) => first.has(n)), "the cars run on the PRs already open, the red car's included");
+    assert.deepEqual(ejected, [...ejected].sort((x, y) => x - y), "the oldest open PR is the bottom car's");
+
+    // The bottom car fails with nothing traced: it moves to the top while its triage runs, and the train keeps the same PRs.
+    const bottom = (await loadTrain(db, REPO)).cars[0]!;
+    assert.ok(bottom.members.length >= 2, "the bottom car can move");
+    await updateCars(db, REPO, [{ id: bottom.id, at: LATER, set: { firstFailedAt: AT, failedJob: "docs" } }]);
+    w.failing.set(bottom.tip, [{ id: "check:docs", check: "docs" }]);
+    w.ctx.git = { ...w.ctx.git, git: async (args: string[]) => (args[0] === "rev-parse" ? { code: 0, stdout: `${args.at(-1)!.replace(/\^1$/, "")}~before\n`, stderr: "" } : { code: 1, stdout: "", stderr: "" }) } as unknown as BatchGit;
+    const readLog = async (_c: PassCtx, c: Car) => ({ head: c.tip, checks: [{ name: "docs", conclusion: "failure", runId: 7, steps: [{ job: "docs", step: "build", tail: "docs/scorecard.md is stale" }] }] });
+    const running: CarCiReading = { state: "pending", runs: [], first: null, at: LATER, ended: false };
+    const train = await loadTrain(db, REPO);
+    await handleFailures(w.ctx, train, new Map(train.cars.map((c) => [c.id, c.id === bottom.id ? failed() : running])),
+      { culprit: null, readLog, start: startInto(w), rebuild: REBUILD, newFailuresOf: async (_c, _t, c) => w.failing.get(c.tip) ?? [] });
+    const after = await loadTrain(db, REPO);
+    assert.ok(after.cars.at(-1)?.moved && after.cars.at(-1)?.parentId === bottom.id, "the red car moved to the top");
+    const moved = await inUse();
+    assert.equal(moved.length, first.size);
+    assert.ok(moved.every((n) => first.has(n)), "the moved car and the cars under it run on the PRs already open");
+    assert.deepEqual(moved, [...moved].sort((x, y) => x - y), "the oldest open PR is still the bottom car's");
+    assert.deepEqual(opened, [], "no integration PR was opened");
+    assert.deepEqual(closed, [], "no integration PR was closed while PRs waited");
+  } finally {
+    await db.close();
+  }
+});
+
+/**
+ * GitHub's integration PRs for `w`, by branch: a start adopts the open PR of its car's branch, else opens the next number; a close
+ * closes it. `give` records a car's PR as open on its branch.
+ */
+function githubPrs(w: World, db: Db) {
+  const open = new Map<string, number>();
+  let next = 100;
+  const opened: number[] = [];
+  const closed: number[] = [];
+  w.ctx.ci = {
+    ...w.ctx.ci,
+    start: async (car: Car) => {
+      let pr = open.get(car.branch);
+      if (pr === undefined) { pr = ++next; open.set(car.branch, pr); opened.push(pr); }
+      return { ok: true, pr: { number: pr, url: `https://example.test/pr/${pr}` }, fork: `org/${REPO}`, at: LATER };
+    },
+    close: async (car: Car) => { if (car.pr && open.get(car.branch) === car.pr.number) { open.delete(car.branch); closed.push(car.pr.number); } },
+  } as CarCi;
+  const give = async (c: Car): Promise<number> => {
+    open.set(c.branch, ++next);
+    await updateCars(db, REPO, [{ id: c.id, at: AT, set: { pr: { number: next, url: `https://example.test/pr/${next}` }, fork: `org/${REPO}`, prAt: AT } }]);
+    return next;
+  };
+  return { open, opened, closed, give };
+}
+
+test("a split, a rebuild under a moved car waiting for its triage, and an outside push that empties a car open no PR while open ones are left, and close none", async () => {
+  const dbs: Db[] = [];
+  try {
+    // A split of a red car with cars above: the parts take the oldest PRs; the spare one is left open for the PRs that went back to
+    // the queue, which the next car takes.
+    {
+      const db = await migrated();
+      dbs.push(db);
+      const [red, a, b] = await openBurst(db, [
+        { repo: REPO, base: "main1", tip: "tipR", below: null, root: "main1", members: [member(1), member(2), member(3), member(4)], state: "open" },
+        { repo: REPO, base: "tipR", tip: "tipA", below: null, root: "main1", members: [member(5)], state: "open" },
+        { repo: REPO, base: "tipA", tip: "tipB", below: null, root: "main1", members: [member(6)], state: "open" },
+      ], AT, "test");
+      const w = worldOf(db, [1, 2, 3, 4, 5, 6].map(waiting));
+      const gh = githubPrs(w, db);
+      const first = [await gh.give(red!), await gh.give(a!), await gh.give(b!)];
+      const verdict = { kind: "split" as const, parts: splitParts(red!.members, 2) };
+      const before = await loadTrain(db, REPO);
+      await applyVerdict(w.ctx, before, before.cars[0]!, failed(), noFacts(), verdict, { start: startLayers, rebuild: REBUILD });
+      const train = await loadTrain(db, REPO);
+      assert.deepEqual(train.cars.map((c) => c.pr?.number), first.slice(0, 2), "the parts run on the two oldest PRs");
+      const spare = await prSlots(db, REPO, [], train.cars);
+      assert.deepEqual(spare.map((x) => x.pr), [first[2]], "the third PR is spare");
+      const next = { tip: "tipN", base: train.cars[1]!.tip, branch: undefined as string | undefined };
+      reusePrs(spare, [next]);
+      assert.equal(next.branch, b!.branch, "the next car of the PRs that went back to the queue runs on the spare PR");
+      assert.deepEqual([gh.opened, gh.closed], [[], []], "no PR opened or closed");
+    }
+    // A rebuild below a moved car that waits for its triage, not started yet: the PR it took is known from the car it took it from.
+    {
+      const db = await migrated();
+      dbs.push(db);
+      const [red] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipR", below: null, root: "main1", members: [member(1), member(2)], state: "open" }], AT, "redburst");
+      const w = worldOf(db, [waiting(1), waiting(3)]);
+      const gh = githubPrs(w, db);
+      const [below] = await openBurst(db, [{ repo: REPO, base: "main1", tip: "tipP", below: null, root: "main1", members: [member(3)], state: "open" }], AT, "below");
+      const first = [await gh.give(red!), await gh.give(below!)].sort((x, y) => x - y);
+      await updateCars(db, REPO, [{ id: red!.id, at: AT, set: { state: "superseded" } }]);
+      const task = await insertTask(db, { item: { repo: REPO, number: 2 }, kind: "ci-fix", scope: null, pushes: true, instruction: null, trigger: { carFix: { car: red!.id, tip: "tipR", base: "tipR~before", prs: [1, 2] } }, requestedBy: null, headAtStart: "head2" }, AT);
+      await openBurst(db, [{ repo: REPO, base: "tipP", tip: "tipM", below: null, root: "main1", members: [member(1), member(2)], state: "checking", moved: true, parentId: red!.id, fixAt: AT, fixTask: task.id, branch: red!.branch }], AT, "moved");
+      await rebuildUnder(w.ctx, await loadTrain(db, REPO), 0, "main1", { text: "#3 left", cause: "left" }, { ...REBUILD, drop: new Set([3]) });
+      const train = await loadTrain(db, REPO);
+      const moved = train.cars.at(-1)!;
+      assert.ok(moved.moved && moved.pr === null, "the moved car was rebuilt and still waits for its triage");
+      assert.equal(moved.branch, red!.branch, "it keeps the oldest PR, the one it took from the red car, though its row has no PR yet");
+      assert.deepEqual((await prSlots(db, REPO, [], train.cars)).map((x) => x.pr), [first[1]], "the emptied car's PR is spare");
+      assert.deepEqual([gh.opened, gh.closed], [[], []], "no PR opened or closed");
+    }
+    // An outside push whose rebuild leaves a car with none of its PRs: its PR is spare, not closed, while PR 4 waits for a car.
+    {
+      const db = await migrated();
+      dbs.push(db);
+      const cars = await openBurst(db, [1, 2, 3].map((n, i) => ({ repo: REPO, base: i ? `tip${n - 1}` : "main1", tip: `tip${n}`, below: null, root: "main1", members: [member(n)], state: "open" as const })), AT, "test");
+      const w = worldOf(db, [waiting(1), waiting(3), waiting(4)]);
+      const gh = githubPrs(w, db);
+      const first: number[] = [];
+      for (const c of cars) first.push(await gh.give(c));
+      await rebuildFrom(w.ctx, await loadTrain(db, REPO), 0, "main2", { text: "the default branch moved", cause: "outside" }, REBUILD);
+      const train = await loadTrain(db, REPO);
+      assert.deepEqual(train.cars.map((c) => c.pr?.number), first.slice(0, 2), "the rebuilt cars run on the two oldest PRs");
+      assert.deepEqual((await prSlots(db, REPO, [], train.cars)).map((x) => x.pr), [first[2]], "the emptied car's PR is spare for PR 4's car");
+      assert.deepEqual([gh.opened, gh.closed], [[], []], "no PR opened or closed");
+    }
+  } finally {
+    for (const db of dbs) await db.close();
+  }
+});
+
+test("a spare PR closed since its car ended is not handed out: the next car takes the open spare, even when it is newer", async () => {
+  const db = await migrated();
+  try {
+    const ended = await openBurst(db, [1, 2].map((n) => ({ repo: REPO, base: "main1", tip: `tip${n}`, below: null, root: "main1", members: [member(n)], state: "open" as const })), AT, "old");
+    const w = worldOf(db, [waiting(3)]);
+    const gh = githubPrs(w, db);
+    const [older, newer] = [await gh.give(ended[0]!), await gh.give(ended[1]!)];
+    await updateCars(db, REPO, ended.map((c) => ({ id: c.id, at: AT, set: { state: "superseded" as const } })));
+    // A person closed the older one; the sweep's live read records it.
+    gh.open.delete(ended[0]!.branch);
+    await retireCarPrs(db, REPO, [older]);
+    const news = [{ repo: REPO, base: "main1", tip: "tip3", below: null, root: "main1", members: [member(3)], state: "checking" as const, branch: undefined as string | undefined }];
+    reusePrs(await prSlots(db, REPO, [], []), news);
+    const [car] = await openBurst(db, news, LATER, "next");
+    const r = await w.ctx.ci.start(car!);
+    assert.ok(r.ok && r.pr.number === newer, "the car runs on the open spare");
+    assert.deepEqual(gh.opened, [], "no PR is opened");
+  } finally {
+    await db.close();
   }
 });

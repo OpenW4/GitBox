@@ -31,7 +31,7 @@ const dir = mkdtempSync(join(SCRATCH, "workspace-warm-"));
 process.env.AUTOCRAFT_FIXUP_DIR = join(dir, "fixups");
 const db = await connectDb(join(dir, "ws.db"));
 const REPO = "photocraft";
-await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('${REPO}', 1) ON CONFLICT DO NOTHING; INSERT INTO repos (name, owner, visibility) VALUES ('${REPO}', 'storytold', 'public') ON CONFLICT DO NOTHING;
+await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('${REPO}', 1) ON CONFLICT DO NOTHING; INSERT INTO repos (name, owner, visibility) VALUES ('${REPO}', 'home-org', 'public') ON CONFLICT DO NOTHING;
   INSERT INTO build_sizes (repo, memory_request_bytes, memory_limit_bytes, updated_at, reason, warm_target) VALUES ('${REPO}', 1, 2, '2026-01-01T00:00:00Z', 'op', 'pvc')`);
 await reloadRepoOwners(db);
 after(async () => {
@@ -343,7 +343,7 @@ test("a warm node that had no room is passed over while another warm node is fre
 test("a layout-2 workspace's prepare backoff and try count survive another environment's pass", async () => {
   // Its own environment, with free slots; the other environments run their passes in the same workspacePass.
   await createEnv(db, { id: "pods-b", label: "Pods B", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": IMAGE } } }, "op");
-  await setGateWorkflow(db, "storytold/gates/.github/workflows/gate.yml", "op");
+  await setGateWorkflow(db, "home-org/gates/.github/workflows/gate.yml", "op");
   gateDown = true;
   gateReads = 0;
   try {

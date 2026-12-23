@@ -38,6 +38,8 @@
 // Lost nodes (src/build/lost-nodes.ts): a node not Ready for over NODE_LOST_MS holds nothing that comes back. A run whose pod or
 // volume is on one starts again from its first stage on a new volume elsewhere, without using an attempt or a restart; pods
 // there are deleted with no grace; its claims are no stall, and the environment's health carries the lost nodes.
+// Unreachable nodes (the API server cannot reach their kubelet, src/build/lost-nodes.ts): new runs are placed on the others,
+// runs there go on as they are, and the environment's health carries them too.
 import { podsFailing, podsReady } from "./core-events.ts";
 import type { RepairFetch } from "./clone-repair.ts";
 import { randomBytes } from "node:crypto";
@@ -45,11 +47,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { Requires, SandboxEnv, TaskResult, TaskStep } from "../../web/src/api/types.ts";
 import { envVar } from "../env.ts";
 import { envSettings, hashKey, newPodKey, type EnvHeadWait, type EnvHealth } from "./envs.ts";
-import { capRequest, computeCapacity, feedbackCapacity, heldByRuns, overQuota, placeOrder, podRequest, quotaHard, quotaRoom, toCapNode, toCapPod, type Capacity, type CapNode, type CapPod, type Res } from "./capacity.ts";
+import { capRequest, computeCapacity, eligibleNodes, feedbackCapacity, heldByRuns, overQuota, placeOrder, podRequest, quotaHard, quotaRoom, takesPods, toCapNode, toCapPod, type Capacity, type CapNode, type CapPod, type Res } from "./capacity.ts";
 import { classifyPodEnd, disruptionPolicy, MAX_DISRUPTIONS, pendingKind } from "./disruption.ts";
 import { guardedApi, inClusterApi, KubeError, type CapacityApi, type KResourceQuota, type ConfigMapApi, type ContainerStatus, type KPod, type KPvc, type KubeApi } from "./kube-api.ts";
 import { volumeStall, volumeWaitText, waitsOnVolume, type VolumeStall } from "./volumes.ts";
-import { claimNode, hhmm, lostNodeOf, lostNodesText, NO_LOST_NODES, onLostNode, readLostNodes, type LostNodes } from "./lost-nodes.ts";
+import { claimNode, hhmm, currentMarks, kubeletMarker, lostNodeOf, lostNodes as nodesLost, markedNodes, NO_LOST_NODES, nodeTroubleText, onLostNode, readNodeTrouble, type LastMarks, type LostNodes, type UnreachableNodes } from "./lost-nodes.ts";
 import { podPhases, recordPodPhases } from "./pod-phases.ts";
 import { gib, memoryOf, raiseAfterOom, repoMemory, repoSizing } from "./sizing.ts";
 import { decideCargoWarm, decideWarm, WARM_COPY_CONTAINER, type WarmUse } from "./warm-mount.ts";
@@ -210,7 +212,7 @@ export class PassReads {
  * What the capacity reads keep: the pass's reads, why the nodes' CPU use could not be read (logged when it changes), and each
  * view's last good bounds (LauncherState.lastCap).
  */
-export type CapReads = { reads: PassReads; cpuUseError: string | null; lastCap: Map<string, CapBounds> };
+export type CapReads = { reads: PassReads; cpuUseError: string | null; lastCap: Map<string, CapBounds>; kubeletMarks: LastMarks };
 
 /**
  * Fresh reads for one workspace pass. The CPU-use error is the launcher's own, so a failing metrics read is logged once,
@@ -221,6 +223,7 @@ export function workspaceReads(state: LauncherState): CapReads {
   return {
     reads,
     lastCap: state.lastCap,
+    kubeletMarks: state.kubeletMarks,
     get cpuUseError() { return state.cpuUseError; },
     set cpuUseError(why: string | null) { state.cpuUseError = why; },
   };
@@ -259,6 +262,8 @@ export class LauncherState {
   warmVolumeMissing = new Set<string>();
   /** Per capacity view (viewKey), the last read of nodes and quota that succeeded: parallel runs are capped with it while reads fail. */
   lastCap = new Map<string, CapBounds>();
+  /** The last kubelet-unreachable marks read (src/build/lost-nodes.ts currentMarks), which stand while the database cannot be read. */
+  kubeletMarks: LastMarks = { marks: new Map() };
   /** Environments that capped a parallel run with such an earlier read: their health says so each pass until a read succeeds. */
   staleCapped = new Set<string>();
   /** This pass's reads for the caps of `fixed` environments, apart from `reads`: those take no claim off them (capBounds). */
@@ -368,8 +373,9 @@ type EnvCtx = {
   /** The environment's volume claims, build and workspace, and their provisioner's stall when there is one. */
   pvcs: KPvc[];
   stall: VolumeStall | null;
-  /** The cluster's lost nodes (src/build/lost-nodes.ts). */
+  /** The cluster's lost nodes and the nodes whose kubelet the API server cannot reach (src/build/lost-nodes.ts). */
   lost: LostNodes;
+  unreachable: UnreachableNodes;
   /** Capacity `cluster` with node and quota reads available. */
   cluster: boolean;
   /** What this pass's claim read: the sizings of the queued tasks' repos and the other environments. */
@@ -412,7 +418,7 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     else if (env.health?.state !== "fail" && health?.state === "fail") await podsFailing(db);
   };
   const image = s.image ?? d.defaultImage;
-  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, lost: NO_LOST_NODES, requests: new Map(), tasks: new Map() };
+  const ctx: EnvCtx = { d, state, api: d.api, env, s, image, pods: [], pending: [], now, cluster, inputs: null, pvcs: [], stall: null, lost: NO_LOST_NODES, unreachable: NO_LOST_NODES, requests: new Map(), tasks: new Map() };
   let first: Run[] | null = firstRuns;
   const runs = async (): Promise<Run[]> => {
     if (first) {
@@ -448,7 +454,8 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
     await offline(`The Kubernetes API did not answer: ${(e as Error).message}`);
     return null;
   }
-  ctx.lost = await readLostNodes(d.capacity, now());
+  const archLabel = ARCH_LABEL[s.arch];
+  ({ lost: ctx.lost, unreachable: ctx.unreachable } = await readNodeTrouble(d.capacity, db, now(), (n) => takesPods(toCapNode(n), archLabel), state.kubeletMarks));
   // A claim pinned to a lost node waits on the node, not on the provisioner: its run starts again elsewhere (advance).
   const stall = ctx.stall = volumeStall(ctx.pvcs.filter((v) => !ctx.lost.has(claimNode(v) ?? "")), now(), ns);
   // Claims need the capabilities, before any health is known.
@@ -634,9 +641,12 @@ async function envPass(d: LauncherDeps, state: LauncherState, env: EnvRow, first
       : ctx.pending.length ? { state: "warn", text: ctx.pending[0]!, ...(ctx.headWait?.line === ctx.pending[0] && { headWait: { cpuM: ctx.headWait.cpuM, memBytes: ctx.headWait.memBytes, fits: ctx.headWait.fits } }) }
       : !Object.keys(s.toolchainImages).length ? { state: "warn", text: "No toolchain image is set, so tasks that name a toolchain (every pipeline build) are not taken" }
       : null;
-    // Lost nodes ride on whatever the health says, for the `nodes` check; alone they are a warning.
+    // Lost and unreachable nodes ride on whatever the health says, for the `nodes` check; alone they are a warning.
     const lostNodes = [...ctx.lost].map(([node, since]) => ({ node, since }));
-    await report(!lostNodes.length ? health : health ? { ...health, lostNodes } : { state: "warn", text: lostNodesText(lostNodes.map((n) => n.node)), lostNodes }, true);
+    const unreachableNodes = [...ctx.unreachable].map(([node, since]) => ({ node, since }));
+    const nodes = { ...(lostNodes.length ? { lostNodes } : {}), ...(unreachableNodes.length ? { unreachableNodes } : {}) };
+    await report(!lostNodes.length && !unreachableNodes.length ? health : health ? { ...health, ...nodes }
+      : { state: "warn", text: nodeTroubleText(lostNodes.map((n) => n.node), unreachableNodes.map((n) => n.node)), ...nodes }, true);
   };
   return { ctx, head: claims && cluster && env.enabled ? { writer } : null, claim };
 }
@@ -951,7 +961,13 @@ async function firstWarmRead(state: LauncherState, signal: AbortSignal): Promise
 async function readView(c: CapCtx, reads: PassReads): Promise<CapView> {
   const api = c.d.capacity!, ns = c.s.namespace;
   try {
-    reads.nodes ??= api.listNodes().then((ns) => ns.map(toCapNode));
+    // A node whose kubelet the API server cannot reach (src/build/lost-nodes.ts) offers no room: pods placed there could not be
+    // reached. Which nodes that leaves depends on the arch (capacity.ts eligibleNodes).
+    reads.nodes ??= api.listNodes().then(async (ns) => {
+      const now = (c.d.now ?? Date.now)();
+      const cut = markedNodes(ns, nodesLost(ns, now), (await currentMarks(c.d.db, now, c.state.kubeletMarks)).marks);
+      return ns.map((n) => ({ ...toCapNode(n), ...(cut.has(n.metadata.name) && { unreachable: true }) }));
+    });
     let q = reads.quotas.get(ns);
     if (!q) {
       q = api.getQuota(ns);
@@ -1035,12 +1051,13 @@ async function readView(c: CapCtx, reads: PassReads): Promise<CapView> {
     const cap = computeCapacity({ nodes, pods, quota, reservations, settings: { archLabel, nodeReserve: reserve, buildPriority: BUILD_CLASS_FLOOR } });
     // The bound counts every node of the arch, Ready or not, cordoned or tainted or not: one that comes back may take the task.
     const arch = nodes.filter((n) => n.arch === archLabel);
+    const eligible = new Set(eligibleNodes(nodes, archLabel).map((n) => n.name));
     const room = arch.map((n) => ({ cpu: n.allocatable.cpu - reserve.cpu, mem: n.allocatable.mem - reserve.mem }));
     const need = (r: Res) => `The task needs ${cpuText(r.cpu)} CPU and ${gib(r.mem)} of memory`;
     // A run is capped to a node that can take pods now (Ready, uncordoned, no NoSchedule or NoExecute taint), when there is
     // one, so its reservation can be placed.
     const bounds: CapBounds = {
-      rooms: arch.map((n, i) => ({ node: n.name, room: room[i]!, usable: n.ready && !n.unschedulable && !n.tainted })), hard, at: (c.d.now ?? Date.now)(),
+      rooms: arch.map((n, i) => ({ node: n.name, room: room[i]!, usable: eligible.has(n.name) })), hard, at: (c.d.now ?? Date.now)(),
     };
     c.state.lastCap.set(viewKey(c.s), bounds);
     const tooLarge = (r: Res): { text: string; by: "nodes" | "quota" } | null => {
@@ -1209,7 +1226,9 @@ async function createPod(c: EnvCtx, run: Run, t: TaskRow, stage: number, spec: (
   const now = c.now();
   const left = leftSec(c, run);
   const name = `acb-${run.task_id}-${stage}-${randomBytes(3).toString("hex")}`;
-  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), endsAt: Math.floor(now / 1000 + Math.max(60, Math.min(deadlineSec, left))), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}), ...(runCap ? { runCap } : {}), ...(lane ? { lane } : {}) };
+  const ctx: PodCtx = { s: c.s, envId: c.env.id, taskId: run.task_id, stage, name, pvc: run.pvc, deadlineSec: Math.min(deadlineSec, left), endsAt: Math.floor(now / 1000 + Math.max(60, Math.min(deadlineSec, left))), memory, cpu, node: run.node, ...(run.reserved_cpu_m ? { cpuCap: run.reserved_cpu_m } : {}), ...(runCap ? { runCap } : {}), ...(lane ? { lane } : {}),
+    // Only a pod whose volume has no node yet: a later stage, or a task pod made again after its volume bound, must go to that node.
+    ...(stage === STAGE_TASK && c.unreachable.size && !claimNode(c.pvcs.find((v) => v.metadata.name === run.pvc)) ? { avoid: [...c.unreachable.keys()] } : {}) };
   const at = new Date(now).toISOString();
   await patchRun(c.d.db, run.task_id, { stage, pod: name, pod_created_at: at });
   Object.assign(run, { stage, pod: name, pod_created_at: at });
@@ -1982,7 +2001,7 @@ export function pendingPodAges(nowMs: number, freshMs = 60_000): number[] | null
 }
 
 export function startPodLauncher(db: Db, signal: AbortSignal, log: (line: string) => void, guard?: () => Promise<void>): void {
-  const api = inClusterApi();
+  const api = inClusterApi({ onKubeletUnreachable: kubeletMarker(db) });
   const placement = api && {
     getConfigMap: api.getConfigMap,
     patchConfigMap: async (ns: string, name: string, patch: object) => (await guard?.(), await api.patchConfigMap(ns, name, patch)),

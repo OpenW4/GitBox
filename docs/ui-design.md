@@ -61,7 +61,7 @@ Not taken: Archivo display headings, uppercase letter-spaced mono labels, regist
 Shared components in `web/src/ui/` are grouped by size:
 
 - `atoms/`: one element, no data fetching, no app domain types, styled only with tokens. Avatar, Badge, BadgeButton, Button, ButtonLink, Chip, CiMark, EmptyState, ErrorLine, GithubButton, Heading, Input, ItemIcon, Kbd, LabelPill, Logo, MainCiBadge, Pending, ResizeHandle, Select, SizeChip, Switch, TextButton, TextLink, Textarea, Th, TimeAgo, Tooltip.
-- `molecules/`: a few atoms doing one job, props only (no queries, no routing except `Link`). BarList, Block, CheckRow, CodeBlock, ConfirmButton, Dialog, DisclosureButton, DisclosurePanel, Facts, ItemRef, LineDiff, Markdown, MessageSample, Pager, RadioRow, RepoOnOff, RepoSelect, RowList, SearchField, Section, Segmented, Stat, StepFlow, Tabs.
+- `molecules/`: a few atoms doing one job, props only (no queries, no routing except `Link`). BarList, Block, CheckRow, CodeBlock, ConfirmButton, Dialog, DisclosureButton, DisclosurePanel, Facts, ItemRef, LineDiff, Markdown, MessageSample, Pager, RadioRow, RepoOnOff, RepoSelect, RowList, RowMenu, SearchField, Section, Segmented, Stat, StepFlow, Tabs.
 - `BadgeButton` is a badge that opens something, such as the item header's duplicates marker. `ButtonLink` is a button that reads as a link; `TextButton` is an underlined text button inside a line of text. `LabelPill`, `SizeChip` and `CiMark` draw a GitHub label, a size and a CI state the same way on every page. `RadioRow` and `CheckRow` are the rows of a pick-one and a tick list (title, optional tag, content under the title, `CheckRow` also an action at the right edge).
 - `organisms/`: a self-contained block with layout and behaviour. It may take domain-shaped props and never fetches. ChannelMock, CommentThreadMock, HealthMenu, Page, SideDock, TutorialStep. `Page` gives every page its title and width (a narrow variant for reading pages); `SideDock` is the resizable, closable dock beside a main column that turns into tabs when narrow.
 - `ChannelMock` and `CommentThreadMock` draw a chat channel and an issue thread in our own neutral look, for help pages; they are figures with a caption and hold no controls. `TutorialStep` is one numbered step with an optional Done / Not done yet mark and its links into Help.
@@ -81,9 +81,9 @@ Rules:
 ## 4. Layout model
 
 - **Shell**: sidebar, 44 px top bar (global search, the default branches' CI dots, the live connection dot, the health menu, the user menu with theme and shortcuts), workspace. Under the top bar, maintainers and operators with setup left see the setup bar (dashboard-spec.md, Help).
-- **Sidebar** (220 px, collapses to 52 px with `[`): ArtCraft logo, the project picker, then Home, Landing queue, Overview, Items, Work queue, Agents and Stats, Runner (operators and maintainers), the Reference group (Prompts, Environments, Downloads, Audit log), the Admin group (Repos for everyone, the other pages for operators) and Help. A page the reader cannot open is left out, and so is a group with no page left.
+- **Sidebar** (220 px, collapses to 52 px with `[`): ArtCraft logo, the project picker, then Home, Merge train, Overview, Items, Work queue, Agents and Stats, Runner (operators and maintainers), the Reference group (Prompts, Environments, Downloads, Audit log), the Admin group (Repos for everyone, the other pages for operators) and Help. A page the reader cannot open is left out, and so is a group with no page left.
 - **Workspace**: each view is a row of panels in a `PanelGroup`. Panels are resizable; panels marked `collapsible` fold to a narrow strip with a vertical label. Layouts are saved per user and view (`autocraft:<login>:layout:<view>` in localStorage; the storage adapter is two calls the server can implement later).
-- **Phones** (< 768 px): one column. A view either supplies its own phone component (Work queue) or its panels stack top to bottom, skipping those marked `hideOnPhone`. The bottom tab bar holds the first four main entries (Home, Landing queue as "Landing", Overview, Items). A hamburger button left of the logo opens the sidebar as a left drawer: the same rail component (groups, icons, permission filtering, active state), scrolling on its own, with a scrim; it closes on scrim tap, Escape, close button and route change, traps focus and locks body scroll. Search opens full screen.
+- **Phones** (< 768 px): one column. A view either supplies its own phone component (Work queue) or its panels stack top to bottom, skipping those marked `hideOnPhone`. The bottom tab bar holds the first four main entries (Home, Merge train as "Landing", Overview, Items). A hamburger button left of the logo opens the sidebar as a left drawer: the same rail component (groups, icons, permission filtering, active state), scrolling on its own, with a scrim; it closes on scrim tap, Escape, close button and route change, traps focus and locks body scroll. Search opens full screen.
 
 ### Project scope
 
@@ -197,7 +197,7 @@ Charts are hand-written SVG and HTML (no chart library): every bar has a 2 px su
 | `/` or `Ctrl K` | Search (`repo#123`, `#123`, title or author; arrows and Enter); `Alt M` in the box searches by meaning |
 | `?` | Shortcut sheet for the current screen |
 | `[` | Collapse or expand the sidebar |
-| `g h`, `g i`, `g q`, `g m`, `g s` | Go to Home, Items, Work queue, Landing queue, Stats |
+| `g h`, `g i`, `g q`, `g m`, `g s` | Go to Home, Items, Work queue, Merge train, Stats |
 | `j` / `k`, `x`, `o`, Esc | On Items: next and previous row, tick the row, full page of the open item, close the item (section 4, Items) |
 | `Ctrl Enter` | Send the message or command box |
 

@@ -28,7 +28,7 @@ const UPLOAD_PACK_CONFIG = [
   "-c", "uploadpackfilter.allow=false", "-c", "uploadpackfilter.blob:none.allow=true",
 ];
 
-/** "owner/repo" in lower case, from a list entry ("storytold/craft-libs", "https://github.com/storytold/craft-libs.git"), or undefined. */
+/** "owner/repo" in lower case, from a list entry ("<owner>/craft-libs", "https://github.com/<owner>/craft-libs.git"), or undefined. */
 export function normalizeRepo(entry: string): string | undefined {
   const s = entry.trim().replace(/^https:\/\/github\.com\//i, "").replace(/\/$/, "").replace(/\.git$/i, "");
   const [owner, repo, ...rest] = s.split("/");

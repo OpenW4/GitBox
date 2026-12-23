@@ -2,6 +2,7 @@
 // Node imports (the Prompts page imports it).
 import { flagBand, type FlagBand } from "../classify/parse.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { shownOf } from "../owners.ts";
 
 /** Jev's yes-probability from which a message counts as asking; below JEV_FLAG_NO (0.3) it does not, and Haiku decides in between. */
 export const SIGNAL_JEV_YES = 0.8;
@@ -15,7 +16,7 @@ export const SIGNAL_QUESTION = "Does this chat message ask for attention on the 
 
 export const SAMPLE_SIGNAL: SignalAsk[] = [{ ref: "photocraft#7", title: "Export to WebP ignores the quality setting", text: "Can someone take a look at photocraft#7? It has been open for two weeks." }];
 
-const clean = (a: SignalAsk): SignalAsk => ({ ref: a.ref, title: a.title.slice(0, SIGNAL_TITLE_CHARS), text: a.text.slice(0, SIGNAL_TEXT_CHARS) });
+const clean = (a: SignalAsk): SignalAsk => ({ ref: shownOf(a.ref), title: a.title.slice(0, SIGNAL_TITLE_CHARS), text: a.text.slice(0, SIGNAL_TEXT_CHARS) });
 
 /** The data of one call, as one JSON string: Jev's request state and the Haiku prompt's data block. */
 export const signalState = (a: SignalAsk): string => JSON.stringify(clean(a), null, 1).replace(/</g, "\\u003c");

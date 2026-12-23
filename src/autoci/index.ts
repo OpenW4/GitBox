@@ -15,7 +15,7 @@ import { guardRepo } from "../github/guard.ts";
 import { ghCheckRun, WritePacedError, type CheckAnnotation, type Writer } from "../github/write.ts";
 import { appDenied } from "../merge/check.ts";
 import { exec as realExec, type Exec } from "../github/exec.ts";
-import { REPO_SETTINGS, addAudit, listAudit, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
+import { REPO_SETTINGS, addAudit, disabledRepos, listAudit, listSettings, loadTrackedRepos, saveSettings } from "../data/control/index.ts";
 import {
   AUTOCRAFT_CI_STEP, cancelTasks, ciRunKey, clearCiCheckDenied, insertCiRuns, saveCiCheckDenied, lastCompletedMainRun, loadCiRunsAt, loadLogTails, loadStepTails, logTailKey, loadOpenCiRuns, loadTasks, restartCiRun, restartCiRuns, TERMINAL,
   updateCiRun, updateCiRuns, type CiConclusion, type CiRunPatch, type CiRunRow, type NewTask, type TaskRecord,
@@ -26,7 +26,8 @@ import { createTask, createTaskSet, warmKeyOf } from "../build/tasks.ts";
 import { BuildError } from "../build/envs.ts";
 import { isNodeToolchain, repoToolchain, repoToolchains } from "../build/toolchain-choice.ts";
 import { envVar } from "../env.ts";
-import { knownOwner } from "../owners.ts";
+import { knownOwner, shownRepo, writtenRepoOf } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { OWN_CI_BACKOFF_MS, OWN_CI_RERUNS } from "../item/contract.ts";
 import { CI_CHECK_NAME, CI_RERUN_ID, failedSteps, finalOutput, liveOutput, type FinalOutput } from "./report.ts";
@@ -86,7 +87,7 @@ export async function ciRepos(db: Db): Promise<Set<string>> {
  * Only a public repo can switch it on: a build pod fetches the source as an anonymous tarball.
  */
 export async function setCi(db: Db, by: string, repo: string, value: "autocraft" | "off"): Promise<boolean> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${repo} is not tracked`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
   if (value === "autocraft" && (await loadRepos(db, { names: [repo] })).get(repo)?.visibility !== "public") {
     throw new Error(`${repo} is not public: a build pod fetches the source as an anonymous tarball, so ${CI_CHECK_NAME} runs only for public repos`);
   }
@@ -188,7 +189,9 @@ export async function ciPass(db: Db, deps: CiDeps = {}): Promise<CiPassReport> {
   const log = deps.log ?? (() => {});
   const nowMs = (): number => deps.now?.() ?? Date.now();
   const iso = (): string => new Date(nowMs()).toISOString();
-  const [on, open] = await db.together(() => Promise.all([ciRepos(db), loadOpenCiRuns(db)]));
+  const [ciOn, allOpen, off] = await db.together(() => Promise.all([ciRepos(db), loadOpenCiRuns(db), disabledRepos(db)]));
+  // A repo whose AutoCraft Enabled switch is off gets no run, task or check; its open runs wait as they are until it is on again.
+  const on = new Set([...ciOn].filter((r) => !off.has(r))), open = allOpen.filter((r) => !off.has(r.repo));
   if (!on.size && !open.length) return report;
   // The open runs' tasks: a run created or restarted below has none, and those ended for a newer head are left out once ended.
   const [{ targets, mains, isPublic }, tasks] = await db.together(() => Promise.all([
@@ -565,28 +568,33 @@ export async function rerunCi(db: Db, t: Target, by: string, now = new Date().to
   return { id: run.id };
 }
 
-/** The head a `ci rerun` target names now: `repo#n` (an open PR's head) or `repo@default` (the default branch's latest head). */
+/**
+ * The head a `ci rerun` target names now: `repo#n` (an open PR's head) or `repo@default` (the default branch's latest head), the
+ * repo written as `owner/name` or as a bare name of the home owner's.
+ */
 async function headOf(db: Db, spec: string): Promise<Target> {
   const pr = /^([^#@\s]+)#(\d+)$/.exec(spec);
   if (pr) {
-    const item = (await loadItems(db, [{ repo: pr[1]!, number: Number(pr[2]) }], "pr")).get(spec);
+    const key = { repo: writtenRepoOf(pr[1]!), number: Number(pr[2]) };
+    const item = (await loadItems(db, [key], "pr")).get(`${key.repo}#${key.number}`);
     if (!item?.head_oid) throw new Error(`${spec} is not a pull request AutoCraft knows`);
-    return { repo: pr[1]!, number: Number(pr[2]), head: item.head_oid };
+    return { ...key, head: item.head_oid };
   }
   const main = /^([^#@\s]+)@default$/.exec(spec);
   if (!main) throw new Error(`a rerun target is repo#number or repo@default, not ${spec}`);
-  const head = (await loadLatestMainHeads(db, [main[1]!])).get(main[1]!)?.head_sha;
+  const repo = writtenRepoOf(main[1]!);
+  const head = (await loadLatestMainHeads(db, [repo])).get(repo)?.head_sha;
   if (!head) throw new Error(`${main[1]}'s default-branch head is not read yet`);
-  return { repo: main[1]!, number: 0, head };
+  return { repo, number: 0, head };
 }
 
 // ---- command line ------------------------------------------------------------------------------------------------------------
 
-const USAGE = "usage: ci [--repo R] | ci R autocraft|off | ci R scripts <name[@postgres],...|none> | ci rerun <repo#n | repo@default>";
+const USAGE = "usage: ci [--repo R] | ci R autocraft|off | ci R scripts <name[@postgres],...|none> | ci rerun <[owner/]repo#n | [owner/]repo@default>";
 
 export const commands = {
   ci: {
-    summary: `ci [--repo R] | R autocraft|off | R scripts <name[@postgres],...|none> | rerun <repo#n | repo@default>: show which repos AutoCraft runs CI for (the "${CI_CHECK_NAME}" check), switch it for R (off by default), ` +
+    summary: `ci [--repo R] | R autocraft|off | R scripts <name[@postgres],...|none> | rerun <[owner/]repo#n | [owner/]repo@default>: show which repos AutoCraft runs CI for (the "${CI_CHECK_NAME}" check), switch it for R (off by default), ` +
       "set the package.json scripts a Node repo's run adds after its gate steps (@postgres: beside a Postgres server), or run it again at a PR's or the default branch's head",
     async run(args: string[]): Promise<void> {
       const { openDb } = await import("../db/open.ts");
@@ -601,22 +609,23 @@ export const commands = {
         return;
       }
       if (a && a !== "--repo" && (b === "autocraft" || b === "off") && args.length === 2) {
-        const changed = await setCi(db, "cli", a, b);
+        const changed = await setCi(db, "cli", repoArg(a), b);
         console.log(`${a}: ci ${b}${changed ? "" : " (unchanged)"}`);
         return;
       }
       if (a && a !== "--repo" && b === "scripts" && args.length === 3) {
-        const r = await setCiScripts(db, "cli", a, args[2]!);
-        const tc = await repoToolchain(db, a);
+        const repo = repoArg(a);
+        const r = await setCiScripts(db, "cli", repo, args[2]!);
+        const tc = await repoToolchain(db, repo);
         console.log(`${a}: ci scripts ${extraScriptsText(r.scripts) || "none"}${r.changed ? "" : " (unchanged)"}` +
           (r.scripts.length && !isNodeToolchain(tc.toolchain) ? `; they run only in a Node toolchain, and ${a} builds in ${tc.toolchain}` : ""));
         return;
       }
       if (args.length && !(a === "--repo" && b && args.length === 2)) throw new Error(USAGE);
       const on = await ciRepos(db);
-      const repos = b ? [b] : [...(await loadTrackedRepos(db)).keys()].sort();
+      const repos = b ? [repoArg(b)] : [...(await loadTrackedRepos(db)).keys()].sort();
       const scripts = await ciScriptsOf(db, repos);
-      for (const r of repos) console.log(`${r}: ci ${on.has(r) ? "autocraft" : "off"}${scripts.get(r)!.length ? `, scripts ${extraScriptsText(scripts.get(r)!)}` : ""}`);
+      for (const r of repos) console.log(`${shownRepo(r)}: ci ${on.has(r) ? "autocraft" : "off"}${scripts.get(r)!.length ? `, scripts ${extraScriptsText(scripts.get(r)!)}` : ""}`);
     },
   },
 };

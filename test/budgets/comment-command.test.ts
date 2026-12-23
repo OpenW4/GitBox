@@ -24,7 +24,7 @@ const REPOS = [{ name: "a", owner: TEST_OWNER }, { name: "b", owner: "other-owne
 const repoOf = (n: number) => REPOS[n % REPOS.length]!;
 const BODY = `@${SLUG} stop`;
 /** Statements each further command adds on main today. */
-const PER_COMMAND = 142;
+const PER_COMMAND = 135;
 /**
  * Round trips each further command may add on Postgres: what it sends on SQLite, BEGIN and COMMIT included, and the writer lock of
  * each of its four write transactions. A Postgres run that measures it lowers this to its count.

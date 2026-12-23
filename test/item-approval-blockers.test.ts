@@ -81,7 +81,7 @@ test("an approval of a review-goal issue (not a pull request) plans nothing", ()
 
 test("the automatic rule's approval plans a plain blocker found before it, and leaves a stop part listed for a person", () => {
   // A rule start: the runner can review the item now (ruleTakesUp), so the rule starts it and gives its approval at once.
-  const facts = { kind: "pr", github: { head: "h1" }, runner: { review: { ready: true } } } as unknown as Facts;
+  const facts = { kind: "pr", github: { head: "h1" }, runner: { review: { ready: true } }, merge: {} } as unknown as Facts;
   const auto = { item: ITEM, at: T0, key: "auto-eligible:h1", kind: "auto-eligible" } as ItemEvent;
   const idle = row([part(1, { blocking: true }), part(2, { blocking: true, stop: "regression" as Part["stop"] })], { goal: null });
   const r = applyEvent(idle, auto, { facts });

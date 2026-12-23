@@ -1,4 +1,5 @@
 import type { InstanceConfig } from "./settings.ts";
+import type { SwitchName } from "../../core/scope.ts";
 import type { ExtraScript } from "../../worker/node.ts";
 
 /** A push of ours that moved a PR's head: the head it was made on and its commit. */
@@ -13,12 +14,20 @@ export type HiddenRepos = string[] & { visible?: string[] };
 
 /** Who switched a repo on, and when. */
 export type SwitchedOn = { by: string; at: string };
-/** A tracked repo's switch (src/data/control/switch.ts); `by` and `at`: its last flip, null when nobody flipped it. */
-export type RepoSwitchRow = { repo: string; on: boolean; by: string | null; at: string | null };
-/** What a GitHub write in a repo is gated on: the repo's switch and the global switch. */
-export type RepoGuard = { on: boolean; pipelineOn: boolean; /** The repo has the Fix red main approval (src/data/control/mainfix-approval.ts). */ mainFix: boolean };
-/** `on`: the repo's switch, with who flipped it last and when. */
-export type TrackedRepo = { name: string; on: boolean; switchedBy: string | null; switchedAt: string | null; addedBy: string | null; addedAt: string | null };
+/** One switch of a repo: whether it is on, and its last flip (`by`, `at`), null when nobody flipped it; `note`: why it is off, when it says. */
+export type SwitchState = { on: boolean; by: string | null; at: string | null; note?: string };
+/** A tracked repo's switches (src/data/control/switch.ts, src/core/scope.ts SwitchName); `on`, `by` and `at` are its Review switch's. */
+export type RepoSwitchRow = { repo: string; on: boolean; by: string | null; at: string | null; switches: Record<SwitchName, SwitchState> };
+/**
+ * What a GitHub write in a repo is gated on: the repo's switches, as gates (`on`: Review; `fix` and `merge` count only while Review
+ * is on), and the global switch.
+ */
+export type RepoGuard = { /** The repo's AutoCraft Enabled switch: off, nothing is written there. */ enabled: boolean; on: boolean; fix: boolean; merge: boolean; pipelineOn: boolean; /** The repo has the Fix red main approval (src/data/control/mainfix-approval.ts). */ mainFix: boolean };
+/**
+ * `enabled`: the repo's AutoCraft Enabled switch; `on`: its Review switch, with who flipped it last and when; `fix` and `merge`: its Fix
+ * and Merge switches as stored (repoGates reads them as gates).
+ */
+export type TrackedRepo = { name: string; enabled: boolean; on: boolean; fix: boolean; merge: boolean; switchedBy: string | null; switchedAt: string | null; addedBy: string | null; addedAt: string | null };
 
 export type TripRow = { stage: string; active: boolean; reason: string; evidence: string[]; trippedAt: string; clearedAt: string | null; clearedBy: string | null; expiresAt: string | null };
 export type LimitRow = { step: string; perDay: number | null; updatedBy: string | null; updatedAt: string | null; resetAt: string | null };

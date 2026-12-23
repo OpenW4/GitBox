@@ -47,7 +47,7 @@ test("each tool call of a workspace session costs a fixed number of round trips"
       const raw = await connectDb(file);
       const db = withLocalNotify(raw);
       await addLogin(db, "cli", "bob", "maintainer", null);
-      await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
+      await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
       const now = new Date().toISOString();
       await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
       const caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" as const };

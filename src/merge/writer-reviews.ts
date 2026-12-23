@@ -29,6 +29,8 @@ export function gateRow(repo: string, number: number, reviews: readonly WriterRe
 
 /** Failed live reads of one PR's reviews in a row after which its landing stops waiting for them: it leaves the car. */
 export const REVIEW_READ_FAILURES = 3;
+/** Failed reads in a row of the write access of a PR's approver after which its landing stops waiting for them, counted once per outage window. */
+export const APPROVER_READ_FAILURES = 3;
 
 /** The `review-submitted` state of a successful read after failed ones (src/mirror-events.ts): no reviewer's opinion changed. */
 export const REVIEWS_READ = "READ";

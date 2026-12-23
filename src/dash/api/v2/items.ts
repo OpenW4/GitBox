@@ -5,6 +5,7 @@ import { forReader, parseItemQuery, PRESETS, type ItemQuery, type QueryKey } fro
 import { loadCards, loadCoreList, loadLabelCounts, VIEW_LABELS } from "../../../data/views/core-items.ts";
 import { coreTerms, countCorePresets, loadRowFacts } from "../../../data/views/core-query.ts";
 import { refsIn } from "../../../commands/read.ts";
+import { keyOfWritten, knownSlug } from "../../../owners.ts";
 import type { ItemKey, ItemKind, ViewLabel } from "../../../item/contract.ts";
 import { views } from "../../../item/view.ts";
 import { HttpError } from "../../server/util.ts";
@@ -22,21 +23,19 @@ const MAX_PAGE = 200;
 const Q_MAX = 6000;
 
 /**
- * The search text as a filter: the items it names, resolved against the repos the reader sees (a bare `name` matches every
- * visible `owner/name`), or, when it names none, the text a title contains.
+ * The search text as a filter: the items it names among the repos the reader sees (`repos`, keys), or, when it names none, the
+ * text a title contains. A ref names its repo as `owner/name`, or bare for the home owner's (keyOfWritten); a bare `#n` is of
+ * `repo`, the list's repo.
  */
 export function searchOf(text: string, repos: readonly string[], repo: string | null): { only: ItemKey[] } | { title: string } | null {
   const q = text.trim();
   if (!q) return null;
-  const refs = refsIn(q, repo ?? undefined);
+  const refs = refsIn(q, (repo !== null && knownSlug(repo)) || undefined);
   if (!refs.length) return { title: q };
   const only: ItemKey[] = [];
   for (const r of refs) {
-    const want = r.repo.toLowerCase();
-    for (const v of repos) {
-      const name = v.toLowerCase();
-      if (name === want || (!want.includes("/") && name.slice(name.indexOf("/") + 1) === want)) only.push({ repo: v, number: r.number });
-    }
+    const key = keyOfWritten(r.repo);
+    if (repos.includes(key)) only.push({ repo: key, number: r.number });
   }
   return { only };
 }

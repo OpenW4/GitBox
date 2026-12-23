@@ -3,7 +3,7 @@
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
-import { isStaff } from "../access/fragments.ts";
+import { isAddedStaff } from "../access/fragments.ts";
 import { pipelineOn } from "../control/fragments.ts";
 import { followupParentOf } from "../effects/fragments.ts";
 import { startedExpr } from "../control/started.ts";
@@ -46,7 +46,7 @@ export async function loadCandidates(db: Db, o: { dayAgo: string; own: string[];
           eb.and([eb("b.author_type", "is", null), eb.or([eb(lowered, "=", "github-actions"), kx.inList(db, lowered, o.bots)])]),
         ])),
         kx.inList(db, lowered, o.own, "text", true),
-        eb.not(isStaff(db, eb, "b.author")),
+        eb.not(isAddedStaff(db, eb, "b.author")),
       ]);
     })) as Row[];
   // In key order, as the groups are visited: an ORDER BY would make SQLite walk every item.

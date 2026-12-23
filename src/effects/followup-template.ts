@@ -1,6 +1,6 @@
 // The issue the postmerge-file step opens for a defect. Fixed layout; the variable parts are the PR number, the finding's
 // own text (untrusted model output, cleaned) and the model name (shown in the note line). No Node imports: the Prompts page lists the template.
-import { cleanLine, outsideCode } from "../task/review/post-format.ts";
+import { cleanLine, dropAddresses, outsideCode } from "../task/review/post-format.ts";
 import { dropMarkup, scrubMarkdown, settle } from "../task/review/public-text.ts";
 import type { FindingClass } from "../task/contract.ts";
 
@@ -40,10 +40,11 @@ export function classTitle(cls: NamedClass, title: string, max = ISSUE_TITLE_MAX
 
 /**
  * Public text outside code: no raw HTML, no URLs, Markdown links reduced to their text, and no issue
- * references (`owner/repo#n`, `#n`, `GH-n`), which would link or notify other threads. A reference reads "issue n".
+ * references (`owner/repo#n`, `#n`, `GH-n`), which would link or notify other threads. A reference reads "issue n". No
+ * address or commit of another account (dropAddresses).
  */
 function cleanOutsideCode(t: string): string {
-  return t
+  return dropAddresses(t)
     .replace(/(^|\n)[ \t>]*\[[^\]]*\]:[^\n]*/g, "$1")
     .replace(/!?\[([^[\]]*)\]\[[^\]]*\]/g, "$1")
     .replace(/!?\[([^[\]]*)\]\([^)]*\)/g, "$1")
@@ -98,8 +99,8 @@ export function listedPartText(text: string, o: { upstream?: string; named: bool
 }
 
 /** The source PR as named in an upstream filing. A same-repo filing uses the bare number instead. */
-export const upstreamSource = (repo: string, number: number, owner: string | null): string =>
-  owner ? `${owner}/${repo}#${number}` : `pull request ${number} of ${repo}`;
+export const upstreamSource = (repo: string, number: number, slug: string | null): string =>
+  slug ? `${slug}#${number}` : `pull request ${number} of ${repo}`;
 
 /** Words that change no finding's meaning; negations stay. */
 const FILLER = new Set(["a", "an", "the", "is", "are", "was", "be", "it", "its", "of", "by", "in", "on", "to", "for", "and", "from", "with", "at", "this", "that"]);

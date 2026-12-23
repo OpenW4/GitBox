@@ -3,6 +3,7 @@ import type { AliasableExpression, Expression, SqlBool } from "kysely";
 import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { appIdentity } from "../control/fragments.ts";
+import { HOLD_MAX } from "./permissions.ts";
 
 const one = (eb: kx.AnyEb) => eb.lit(1).as("one");
 const WRITE = ["write", "maintain", "admin"];
@@ -18,6 +19,17 @@ export const isOperator = (db: Db, eb: kx.AnyEb, loginCol: kx.Ex): AliasableExpr
 /** The login is an operator or a maintainer. */
 export const isStaff = (db: Db, eb: kx.AnyEb, loginCol: kx.Ex): AliasableExpression<SqlBool> =>
   eb.exists(kx.schemaEb(eb).selectFrom("main.access as as_").select(one(eb)).where(kx.ciEq(db, "as_.login", kx.exprOf(eb, loginCol))).where("as_.role", "in", ["operator", "maintainer"]));
+
+/** The login is an operator, or a maintainer an operator added (not by GitHub write access): whose words count as a maintainer's on any repo. */
+export const isAddedStaff = (db: Db, eb: kx.AnyEb, loginCol: kx.Ex): AliasableExpression<SqlBool> =>
+  eb.exists(kx.schemaEb(eb).selectFrom("main.access as ad").select(one(eb)).where(kx.ciEq(db, "ad.login", kx.exprOf(eb, loginCol))).where("ad.role", "in", ["operator", "maintainer"]).where("ad.source", "is", null));
+
+/**
+ * The `access` row under `alias` grants its role now (roles.ts roleLive): an operator's row, or a `github` row GitHub confirmed within
+ * HOLD_MAX of `nowMs`. Every statement that reads a role alone for a credential or a Task Runner adds it.
+ */
+export const roleLiveExpr = (eb: kx.AnyEb, alias: string, nowMs: number): AliasableExpression<SqlBool> =>
+  eb.or([eb(eb.ref(`${alias}.source`), "is", null), eb(eb.ref(`${alias}.source_checked_at`), ">", eb.val(new Date(nowMs - HOLD_MAX).toISOString()))]) as AliasableExpression<SqlBool>;
 
 /** `mcp_tokens` rows of kind `runner` that have not expired, as a table expression named `alias`. */
 export function liveRunnerCredential(eb: kx.AnyEb, alias: string, nowIso: string) {

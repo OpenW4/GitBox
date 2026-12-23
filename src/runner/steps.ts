@@ -597,6 +597,29 @@ export const STEPS: StepDef[] = [
     },
   },
   {
+    name: "steer",
+    title: "Steer a review to a new head",
+    description: "For someone else's push to a pull request under review that kept the review going: works out what the new commits changed in the pull request's own diff, places it in the review's workspace and sends it to the review's running model calls, which check their findings against the new head and review the new commits too. A review it cannot steer gets its delta review after it, as before. Writes nothing to GitHub.",
+    stage: CORE_STAGE,
+    requires: "operator",
+    priority: 1,
+    models: [],
+    params: [
+      { name: "repo", label: "Repo", kind: "repo", required: true },
+      { name: "number", label: "Item", kind: "int", min: 1, max: 1_000_000_000, required: true, help: "the pull request" },
+      { name: "task", label: "Task", kind: "int", min: 1, max: 1_000_000_000_000, required: true, help: "the review task's id" },
+      { name: "head", label: "Head", kind: "sha", required: true, help: "the head the push moved the pull request to" },
+      { name: LANE_PARAM_NAME, label: "Lane", kind: "enum", options: [APPROVED_LANE], default: APPROVED_LANE, help: "approved: one job per item, beside the repo's other items" },
+    ],
+    run: async (ctx) => {
+      const { steerKeptReviews } = await import("../task/review/steer.ts");
+      const item = { repo: String(ctx.params.repo), number: Number(ctx.params.number) };
+      await steerKeptReviews(ctx.db, item, [Number(ctx.params.task)], String(ctx.params.head));
+      ctx.acted(1);
+      return `review task ${ctx.params.task} steered to ${String(ctx.params.head).slice(0, 8)}, or left for its delta review`;
+    },
+  },
+  {
     name: "merge",
     title: "Run merge passes and CI reads",
     description: "Reads the CI of pull requests with a goal whose read is due, then runs a merge pass for each repo with a merge queue or a batch in flight, or whose queue a PR entered or left: fresh pull requests merge directly, stale ones go to the repo's batch. What the merge did goes back to the items. Sends no other write. A job stops starting merge passes at half its deadline and leaves the rest to the next one.",

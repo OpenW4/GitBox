@@ -20,12 +20,14 @@ import type { DiscordKeys } from "./keys.ts";
 import { recordEvent } from "./events.ts";
 import { botRefusal, FILING_IN_DISCORD, fileAsBot, fileIssue, JUNK_REFUSAL, junkCheck, modelJunkJudge, type BotRequest, type BotResult, type FileDeps, type FileRequest, type FileResult, type IssueKind } from "./file-issue.ts";
 import type { JunkAsk } from "./junk-ask.ts";
-import { deliver, fileRepoUrl, plain, renderMatches } from "./reply.ts";
+import { deliver, fileRepo, plain, renderMatches } from "./reply.ts";
 import { QUESTION_CHARS, type Match, type Search } from "./search.ts";
 import { setting } from "../data/control/index.ts";
 import { loadStepSpend, removeRunTexts } from "../data/inference/index.ts";
 import { loadReleaseAppNames, loadRepos } from "../data/mirror/index.ts";
-import { appCovers, botRepo, botRepos, FILING_MAX, type CoverageReading } from "./filing-repos.ts";
+import { appCovers, botRepo, botRepos, botShown, botSlug, FILING_MAX, type CoverageReading } from "./filing-repos.ts";
+import { fitText, repoId, repoOfId } from "./repo-ids.ts";
+import { botRepoOf } from "../data/discord/index.ts";
 import type { Db } from "../db/index.ts";
 import { DISCORD_TAKE_WAIT_MS } from "./limits.ts";
 import { attachStoreFromEnv, copyAttachments, MAX_SCREENSHOTS, type AttachStore, type Attachment, type Copied, type Outcome } from "./attachments.ts";
@@ -66,7 +68,8 @@ export async function dropIssueTexts(db: Db, all = false): Promise<void> {
 }
 
 type Session = {
-  user: string; repo: string; repoUrl: string; expires: number;
+  /** `repo`: the name the bot offers the repo by (botRepo); `shown`: how people and models see it (botShown). */
+  user: string; repo: string; shown: string; repoUrl: string; expires: number;
   title: string; description: string;
   matches: Match[]; questions: FollowUpId[]; capped: boolean;
   /** The follow-up questions call started at submit: `chosen` is set when it ends; kept in memory with the session only. */
@@ -198,16 +201,17 @@ export class IssueNew {
    * repos the preselected repo stays, then the filing-only ones (an operator chose each; at most FILING_MAX), then the
    * tracked ones with the most open issues.
    */
-  async #apps(preselect: string | null): Promise<{ name: string; label: string }[]> {
+  async #apps(id: string | null): Promise<{ name: string; label: string; preselected: boolean }[]> {
     const { db } = this.#d;
     const offered = await botRepos(db);
     const names = offered.map((r) => r.name);
+    const preselect = id === null ? null : repoOfId(id, names);
     const [labels, repos] = await db.together(() => Promise.all([loadReleaseAppNames(db, names), loadRepos(db, { all: true, names })]));
     const known = new Map(names.map((n) => [n, { label: labels.get(n) ?? n, open: repos.get(n)?.open_issues ?? 0 }]));
     let filing = 0;
     const rows = offered.filter((r) => r.name === preselect || !r.filingOnly || ++filing <= FILING_MAX).map((r) => ({ name: r.name, label: known.get(r.name)?.label ?? r.name, open: Number(known.get(r.name)?.open ?? 0), filingOnly: r.filingOnly }));
     const mine = rows.sort((x, y) => Number(y.name === preselect) - Number(x.name === preselect) || Number(y.filingOnly) - Number(x.filingOnly) || y.open - x.open || x.name.localeCompare(y.name));
-    return mine.slice(0, MAX_APPS).sort((x, y) => x.label.localeCompare(y.label)).map((r) => ({ name: r.name, label: r.label }));
+    return mine.slice(0, MAX_APPS).sort((x, y) => x.label.localeCompare(y.label)).map((r) => ({ name: r.name, label: r.label, preselected: r.name === preselect }));
   }
 
   /** `/autocraft report`, the panel and the "File a new issue" button: the form with the app select (`repo` preselected) and the description box. `kind`: what the person said they are reporting. */
@@ -217,14 +221,14 @@ export class IssueNew {
     if (!call.userId) return void (await call.reply({ content: "Something went wrong. Try again in a moment." }));
     const sid = randomBytes(6).toString("base64url");
     this.#sessions.set(sid, {
-      user: call.userId, repo: "", repoUrl: "", expires: this.#now() + SESSION_MS,
+      user: call.userId, repo: "", shown: "", repoUrl: "", expires: this.#now() + SESSION_MS,
       title: "", description: "", matches: [], questions: [], capped: false, answers: [], stage: "form", calls: 0, kind: kind ?? "bug", chosen: kind, filing: false, counted: false,
       drafted: false, bot: false, name: call.userName ?? "", attachments: [],
     });
     await call.showModal({
       custom_id: `inew:form:${sid}`, title: kind === "bug" ? "Report a bug" : kind === "feature" ? "Request a feature" : "Find or report an issue",
       components: [
-        labelled("App", { type: 3, custom_id: "app", required: true, options: apps.map((a) => ({ label: a.label.slice(0, 100), value: a.name, ...(a.name === repo ? { default: true } : {}) })) }),
+        labelled("App", { type: 3, custom_id: "app", required: true, options: apps.map((a) => ({ label: fitText(a.label, 100), value: repoId(a.name), ...(a.preselected ? { default: true } : {}) })) }),
         labelled(kind === "bug" ? "Describe the problem" : kind === "feature" ? "Describe the idea" : "Describe the problem or the idea", { type: 4, custom_id: "description", style: 2, required: true, max_length: ISSUE_FORM_BODY_CHARS, placeholder: "What happened, or what would you like?",
           ...(question.trim() ? { value: question.replace(/\s+/g, " ").trim().slice(0, ISSUE_FORM_BODY_CHARS) } : {}) }),
         // Offered only where Submit for me can store the files: a control that cannot work is never shown.
@@ -241,12 +245,14 @@ export class IssueNew {
     if (!s) return void (await call.edit({ content: "This form has expired. Start again with /autocraft report." }));
     if (s.stage !== "form") return void (await call.edit({ content: USED }));
     const f = call.fields();
-    const repo = f.app ? await botRepo(db, f.app) : null;
+    const offered = f.app ? await botRepos(db) : [];
+    const name = f.app ? repoOfId(f.app, offered.map((r) => r.name)) : null;
+    const repo = name === null ? null : botRepoOf(offered, name) ?? null;
     const description = (f.description ?? "").trim().slice(0, ISSUE_FORM_BODY_CHARS);
     if (!repo || !description) return void (await call.edit({ content: "Pick an app and describe the problem. Start again with /autocraft report." }));
     const userKey = keys.hash("author", s.user), channelKey = keys.hash("channel", call.interaction.channel_id ?? "?");
     if (!this.#d.search.allow(userKey, channelKey)) return void (await call.edit({ content: "Too many searches just now. Try again in a minute." }));
-    s.repo = repo.name; s.repoUrl = `https://github.com/${repo.owner}/${repo.name}`;
+    s.repo = repo.name; s.shown = botShown(repo); s.repoUrl = `https://github.com/${botSlug(repo)}`;
     s.description = description; s.title = titleOf(description);
     s.attachments = this.#store ? (call.files().screenshots ?? []).slice(0, MAX_SCREENSHOTS).map((a) => ({ url: a.url, filename: a.filename, contentType: a.content_type ?? "", size: Number(a.size) || 0 })) : [];
     await recordEvent(db, "started", this.#d.log, this.#now());
@@ -264,7 +270,7 @@ export class IssueNew {
     if (!s.capped) {
       s.calls++;
       const asking: NonNullable<Session["asking"]> = { done: Promise.resolve() };
-      asking.done = this.#model("discord.issue-questions", { ref: "discord", repo: s.repo, title: s.title, description: s.description, ...(s.chosen && { kind: s.chosen }) })
+      asking.done = this.#model("discord.issue-questions", { ref: "discord", repo: s.repo, shown: s.shown, title: s.title, description: s.description, ...(s.chosen && { kind: s.chosen }) })
         .then((reply) => { asking.chosen = ((reply === null ? null : parseQuestions(reply)) ?? fallbackQuestions(s.chosen)).slice(0, 3); })
         .catch(() => { asking.chosen = fallbackQuestions(s.chosen).slice(0, 3); });
       s.asking = asking;
@@ -329,7 +335,7 @@ export class IssueNew {
     let draft: { title: string; body: string } | null = null;
     if (!s.capped && s.calls < MAX_CALLS && !await this.#overCap()) {
       s.calls++;
-      const text = await this.#model("discord.issue-draft", { ref: "discord", repo: s.repo, title: s.title, description: s.description, ...(s.chosen && { kind: s.chosen }), answers: s.answers });
+      const text = await this.#model("discord.issue-draft", { ref: "discord", repo: s.repo, shown: s.shown, title: s.title, description: s.description, ...(s.chosen && { kind: s.chosen }), answers: s.answers });
       const raw = text === null ? null : parseDraft(text);
       draft = raw ? cleanDraft(raw, repos) : null;
       if (raw && draft) { s.kind = s.chosen ?? raw.kind; s.drafted = true; }
@@ -368,7 +374,7 @@ export class IssueNew {
     const d = s.draft!;
     const { url, trimmed } = issueUrl(s.repoUrl, d.title, d.body, ISSUE_URL_MAX);
     const fence = (t: string): string => `\`\`\`\n${t.replace(/`{3,}/g, "``")}\n\`\`\``;
-    const head = `Your draft for ${s.repo}:\n**${plain(d.title)}**\n`;
+    const head = `Your draft for ${s.shown}:\n**${plain(d.title)}**\n`;
     const asButton = url.length <= BUTTON_URL_MAX;
     const credit = s.bot ? "\nSubmit for me files it from the AutoCraft bot and names you as the reporter." : s.linkOnly ? `\n${LINK_ONLY}` : "";
     const foot = `${credit}${this.#shots(s)}${asButton ? "" : `\n[Open on GitHub instead](<${url}>)`}${trimmed ? "\nThe GitHub link holds only the start of the text; Edit shows all of it." : ""}`;
@@ -418,7 +424,7 @@ export class IssueNew {
         await call.edit({ content: "Sign in with GitHub to file this issue under your account, then press File it again.", components: [{ type: 1, components: [{ type: 2, style: 5, label: "Sign in with GitHub", url: r.url }] }] });
       } else if (r.status === "filed") {
         this.#sessions.delete(sid);
-        await call.edit({ content: `Filed as ${s.repo}#${r.number}${s.attachments.length ? "\nYour screenshots are not in it; attach them on GitHub's page." : ""}`, components: [{ type: 1, components: [{ type: 2, style: 5, label: `${s.repo}#${r.number}`.slice(0, 80), url: r.url }] }] });
+        await call.edit({ content: `Filed as ${s.shown}#${r.number}${s.attachments.length ? "\nYour screenshots are not in it; attach them on GitHub's page." : ""}`, components: [{ type: 1, components: [{ type: 2, style: 5, label: fitText(`${s.shown}#${r.number}`, 80), url: r.url }] }] });
       } else {
         await call.edit({ content: `${plain(r.reason)}\nYou can still open it on GitHub yourself.${this.#shots(s)}${githubText}`, components: asButton ? [{ type: 1, components: [github] }] : [] });
       }
@@ -456,7 +462,7 @@ export class IssueNew {
         await recordEvent(this.#d.db, "filed", log, this.#now());
         this.#sessions.delete(sid);
         const left = (copied?.skipped ?? []).map((k) => `\n${plain(k.filename)} was left out: ${k.why}.`).join("");
-        await call.edit({ content: `Filed as ${s.repo}#${r.number}${left}`, components: [{ type: 1, components: [{ type: 2, style: 5, label: `${s.repo}#${r.number}`.slice(0, 80), url: r.url }] }] });
+        await call.edit({ content: `Filed as ${s.shown}#${r.number}${left}`, components: [{ type: 1, components: [{ type: 2, style: 5, label: fitText(`${s.shown}#${r.number}`, 80), url: r.url }] }] });
       } else {
         await recordEvent(this.#d.db, r.reason === JUNK_REFUSAL ? "junk" : "link", log, this.#now());
         await call.edit({ content: `${plain(r.reason)}\nYou can still open it on GitHub yourself.${this.#shots(s)}${asButton ? "" : `\n[Open on GitHub](<${url}>)`}`, components: asButton ? [{ type: 1, components: [{ type: 2, style: 5, label: "Open on GitHub", url }] }] : [] });
@@ -496,7 +502,7 @@ export function installIssueNew(ix: Interactions, deps: IssueNewDeps): IssueNew 
   const flow = new IssueNew(deps);
   // No fields: Discord shows the command's form at once, and the form is the first response.
   ix.command("autocraft report", { name: "autocraft", type: 1, description: "AutoCraft", dm_permission: false, options: [{ type: 1, name: "report", description: "Report a bug or request a feature" }] }, async (call) => {
-    await flow.open(call, (await fileRepoUrl(db, call.interaction.channel_id, []))?.split("/").pop() ?? null);
+    await flow.open(call, await fileRepo(db, call.interaction.channel_id, []));
   }, { immediate: true });
   // The "File a new issue" button of search results: `inewi:open:<repo>[:<seed>]`; the other actions belong to a session.
   ix.component("inewi", async (call) => {

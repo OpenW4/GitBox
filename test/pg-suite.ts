@@ -5,7 +5,7 @@
  * - The same resolved path gives the same database, so a test that reopens a file (or a child process given the path
  *   in AUTOCRAFT_DB) sees its data. `:memory:` always gives a new one.
  * - Each database is a copy of a template migrated to the app schema and triggers once per server and schema stamp
- *   (`t_tmpl_<stamp>`), so opening one costs a CREATE DATABASE, not a migration. The copy is of files (STRATEGY
+ *   (`t_tmpl_<stamp>_home`), so opening one costs a CREATE DATABASE, not a migration. The copy is of files (STRATEGY
  *   FILE_COPY), about a third of the cost of the default copy through the WAL.
  * - Names are `t_<run>_<key>`: the first process that opens one sets AUTOCRAFT_TEST_PG_RUN, children it spawns inherit
  *   it and share its databases, and that process drops all of the run's databases when it exits: its 'exit' handler runs
@@ -20,6 +20,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { join, resolve } from "node:path";
 import { setDbRole, setTestDbRedirect } from "../src/db/role.ts";
+import { TEST_OWNER } from "./helpers/test-owner.ts";
 
 const SERVER = process.env.AUTOCRAFT_TEST_PG_URL || undefined;
 
@@ -54,7 +55,9 @@ function templateDb(): Promise<string> {
     // Loaded with the first database: this module is in every process of the run, and the schema modules read environment
     // variables on import that a test file sets first, and take a second to load in a process that opens no database.
     const { migratePg, pgStamp } = await import("../src/db/pg-triggers.ts");
-    const name = `t_tmpl_${pgStamp()}`;
+    const { HOME_OWNER_KEY } = await import("../src/owners.ts");
+    // The name says what the template holds besides the schema, so one without its home owner row is never reused.
+    const name = `t_tmpl_${pgStamp()}_home`;
     await withClient(SERVER!, async (c) => {
       await c.query(`SELECT pg_advisory_lock(${TEMPLATE_LOCK})`);
       try {
@@ -62,7 +65,11 @@ function templateDb(): Promise<string> {
         const build = `${name}_build`;
         await c.query(`DROP DATABASE IF EXISTS ${build} WITH (FORCE)`);
         await c.query(`CREATE DATABASE ${build}`);
-        await withClient(urlOf(build), (b) => migratePg(b));
+        await withClient(urlOf(build), async (b) => {
+          await migratePg(b);
+          // An instance has a home owner; a test of one without deletes it.
+          await b.query("INSERT INTO settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value", [HOME_OWNER_KEY, TEST_OWNER]);
+        });
         // The rename publishes it: other processes see either no template or a complete one.
         await c.query(`ALTER DATABASE ${build} RENAME TO ${name}`);
       } finally {

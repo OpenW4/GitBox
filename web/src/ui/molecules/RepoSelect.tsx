@@ -4,6 +4,7 @@ import { Popover } from "radix-ui";
 import { CheckIcon, CaretDownIcon, MagnifyingGlassIcon } from "@phosphor-icons/react";
 import { useQuery } from "../../api/client";
 import { cn } from "../cn";
+import { repoLabel } from "../../lib/links";
 
 const SHOWN = 80;
 
@@ -20,7 +21,8 @@ export function RepoSelect({
     const all = repos ?? [];
     if (!s) return all;
     // Names that start with the query first, then the ones that contain it.
-    return [...all.filter((r) => r.toLowerCase().startsWith(s)), ...all.filter((r) => !r.toLowerCase().startsWith(s) && r.toLowerCase().includes(s))];
+    const name = (r: string) => repoLabel(r).toLowerCase();
+    return [...all.filter((r) => name(r).startsWith(s)), ...all.filter((r) => !name(r).startsWith(s) && name(r).includes(s))];
   }, [repos, q]);
   const pick = (r: string | null) => {
     onChange(r);
@@ -34,7 +36,7 @@ export function RepoSelect({
           aria-label="Repo"
           className={cn("inline-flex h-8 max-w-[260px] items-center gap-1.5 rounded border border-line bg-sunken px-2.5 text-sm max-md:h-11", value ? "text-accent-ink" : "text-ink/70", className)}
         >
-          <span className="truncate">{value ?? allLabel}</span>
+          <span className="truncate">{value === null ? allLabel : repoLabel(value)}</span>
           <CaretDownIcon className="shrink-0 text-[11px] opacity-60" />
         </button>
       </Popover.Trigger>
@@ -61,7 +63,7 @@ export function RepoSelect({
           <div role="listbox" aria-label="Repos" className="min-h-0 flex-1 overflow-y-auto p-1">
             {!q && <Option label={allLabel} on={value === null} onPick={() => pick(null)} count={counts?.total} />}
             {hits.slice(0, SHOWN).map((r) => (
-              <Option key={r} label={r} on={value === r} onPick={() => pick(r)} mono count={counts?.byRepo[r]} />
+              <Option key={r} label={repoLabel(r)} on={value === r} onPick={() => pick(r)} mono count={counts?.byRepo[r]} />
             ))}
             {hits.length > SHOWN && <div className="px-2 py-1.5 text-xs text-ink/50">{hits.length - SHOWN} more: type to narrow</div>}
             {repos && !hits.length && <div className="px-2 py-1.5 text-sm text-ink/50">No repo matches</div>}

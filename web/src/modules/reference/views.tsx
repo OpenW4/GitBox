@@ -13,6 +13,7 @@ import { EnvsPanel, PhoneEnvs, Tasks } from "../envs/views";
 import { Caches } from "../envs/Caches";
 import { WorkspacesList } from "../workspaces/views";
 import { Fold, List, Loading, RefPage } from "./parts";
+import { repoLabel, repoPath } from "../../lib/links";
 
 const STAGE_ORDER = ["classify", "priority", "duplicates", "item"];
 const stageRank = (s: string) => {
@@ -66,16 +67,16 @@ function GuidanceFold() {
       <List>
         {data.map((g) => (
           <li key={g.repo} className="flex items-center gap-1 pr-2">
-            <Link to={`/repos/${encodeURIComponent(g.repo)}#guidance`} className="flex min-h-12 min-w-0 flex-1 items-center rounded px-3 py-2.5 hover:bg-ink/[0.04]">
+            <Link to={`${repoPath(g.repo)}#guidance`} className="flex min-h-12 min-w-0 flex-1 items-center rounded px-3 py-2.5 hover:bg-ink/[0.04]">
               <span className="min-w-0 flex-1">
-                <span className="block text-md font-medium">{g.repo}</span>
+                <span className="block text-md font-medium">{repoLabel(g.repo)}</span>
                 <span className="block text-sm text-ink/70">
                   {g.rev === null ? t("None") : <>r{g.rev}{g.author ? ` · ${g.author}` : ""}{g.at ? <> · <TimeAgo iso={g.at} /></> : null}</>}
                 </span>
               </span>
             </Link>
             {g.mayEdit && (
-              <Link to={`/repos/${encodeURIComponent(g.repo)}#guidance`} aria-label={t("Edit guidance of {repo}", { repo: g.repo })}
+              <Link to={`${repoPath(g.repo)}#guidance`} aria-label={t("Edit guidance of {repo}", { repo: repoLabel(g.repo) })}
                 className="inline-flex min-h-11 items-center gap-1 rounded px-3 text-sm text-accent-ink hover:underline">
                 <PencilSimpleIcon aria-hidden />{t("Edit")}
               </Link>

@@ -6,7 +6,8 @@ import { AccessRefused } from "./data/access/index.ts";
 import type { AccessRow } from "./data/access/index.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
-import { closeLoginWorkspaces } from "./build/agent-workspaces.ts";
+import { closeLoginWorkspaces, OWNER_PREFIX, ownerOf } from "./build/agent-workspaces.ts";
+import { loadLiveOwners } from "./data/build/index.ts";
 import { audit } from "./dash/audit.ts";
 import { workspacesPermission } from "./dash/mcp/tokens.ts";
 
@@ -55,9 +56,51 @@ async function closeWorkspaces(db: Db, by: string, login: string): Promise<void>
   if (closed.length) await audit(db, by, "access-workspaces-closed", login, { workspaces: closed });
 }
 
+/** An operator's removal: it also blocks the login, so GitHub write access does not add it again until an operator adds it. */
 export async function removeLogin(db: Db, by: string, login: string, opts: AccessWriteOptions = {}): Promise<void> {
-  const removed = await refusing(() => access.removeLogin(db, by, login, opts));
+  const removed = await refusing(() => access.removeLogin(db, by, login, { ...opts, block: true }));
   await closeWorkspaces(db, by, removed.login);
+}
+
+/** Removes a login GitHub write access added, once GitHub grants it write access to no tracked repo; false when the row is gone or an operator's. */
+export async function removeLapsed(db: Db, login: string): Promise<boolean> {
+  const removed = await access.removeLogin(db, access.GITHUB_WRITE, login, { lapsed: "no-write" });
+  if (removed) await closeWorkspaces(db, access.GITHUB_WRITE, removed.login);
+  return !!removed;
+}
+
+/**
+ * The periodic sweep: ends the sessions and closes the agent workspaces (audited) of every `github` row GitHub has not confirmed for
+ * HOLD_MAX. The row stays, with its tokens and links, and neither its role nor its tokens count meanwhile (access.roleLive); a sign-in
+ * that GitHub confirms goes on with it, and one that GitHub answers with no write on any tracked repo removes it
+ * (src/dash/server/write-access.ts). The number of logins it ended something of.
+ */
+export async function sweepUnconfirmed(db: Db, nowMs: number = Date.now()): Promise<number> {
+  const before = new Date(nowMs - access.HOLD_MAX).toISOString();
+  const rows = await access.unconfirmedLogins(db, before);
+  if (!rows.length) return 0;
+  const owners = await loadLiveOwners(db, OWNER_PREFIX);
+  let n = 0;
+  for (const r of rows) {
+    const workspaces = owners.has(ownerOf(r.login));
+    if (!r.sessions && !workspaces) continue;
+    // One login's failure leaves the others to this pass; it is tried again on the next.
+    try {
+      const ended = r.sessions ? await access.endUnconfirmedSessions(db, r.login, before) : 0;
+      if (workspaces) await closeWorkspaces(db, access.GITHUB_WRITE, r.login);
+      if (ended || workspaces) n++;
+    } catch (e) {
+      console.error(`access sweep: ${r.login}: ${(e as Error).message}`);
+    }
+  }
+  return n;
+}
+
+/** Adds a login by GitHub write access (access.addLoginByWrite) and closes the workspaces of the account's earlier logins it removed. */
+export async function addLoginByWrite(db: Db, row: { login: string; githubId: number; repos: readonly string[] }): Promise<"added" | "blocked" | "exists" | "renamed"> {
+  const r = await access.addLoginByWrite(db, row);
+  for (const login of r.moved) await closeWorkspaces(db, access.GITHUB_WRITE, login);
+  return r.result;
 }
 
 export async function setRole(db: Db, by: string, login: string, role: Role, opts: AccessWriteOptions = {}): Promise<boolean> {
@@ -122,13 +165,16 @@ async function run(args: string[]): Promise<void> {
     switch (sub) {
       case "list": {
         const rows = await listAccess(db);
+        const blocks = await access.listAccessBlocks(db);
         if (!rows.length) console.log("access list is empty");
         for (const r of rows) {
-          const ws = workspacesPermission({ role: r.role as Role, workspaces: r.workspaces, workspaces_off: r.workspaces_off });
+          const via = r.source === "github" ? "  via GitHub write" : "";
+          const ws = workspacesPermission({ role: r.role as Role, source: r.source, workspaces: r.workspaces, workspaces_off: r.workspaces_off });
           const wsText = ws === "granted" ? "  workspaces" : ws === "default" ? "  workspaces by default" : ws === "off" ? "  workspaces off" : "";
           const limits = `${r.agent_workspaces_max !== null ? `  workspaces max ${Number(r.agent_workspaces_max)}` : ""}${r.agent_build_slots_max !== null ? `  builds max ${Number(r.agent_build_slots_max)}` : ""}`;
-          console.log(`${r.login.padEnd(40)} ${r.role.padEnd(10)} added ${r.added_at?.slice(0, 10) ?? "-"} by ${r.added_by ?? "-"}${wsText}${limits}${r.note ? `  ${r.note}` : ""}`);
+          console.log(`${r.login.padEnd(40)} ${r.role.padEnd(10)} added ${r.added_at?.slice(0, 10) ?? "-"} by ${r.added_by ?? "-"}${via}${wsText}${limits}${r.note ? `  ${r.note}` : ""}`);
         }
+        for (const b of blocks) console.log(`${b.login.padEnd(40)} ${"blocked".padEnd(10)} removed ${b.at.slice(0, 10)} by ${b.by}; GitHub write access does not add it again`);
         return;
       }
       case "add": {

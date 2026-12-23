@@ -10,7 +10,7 @@ import type { HiddenRepos } from "../src/hidden-sql.ts";
 
 test("caches report: placement against the published version, stale nodes and hidden repos", async () => {
   const d = await connectDb(":memory:");
-  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('secret', 1); INSERT INTO repos (name, owner, visibility) VALUES ('app', 'storytold', 'public'), ('secret', 'storytold', 'private')");
+  await d.script("INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('secret', 1); INSERT INTO repos (name, owner, visibility) VALUES ('app', 'home-org', 'public'), ('secret', 'home-org', 'private')");
   const now = Date.parse("2026-11-20T12:00:00Z");
   const at = (min: number) => new Date(now - min * 60_000).toISOString();
   const task = (repo: string, head: string, state: string, endedMin: number) => d.run(d.k.insertInto("build_tasks").values({

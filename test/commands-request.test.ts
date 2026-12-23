@@ -12,6 +12,10 @@ import { availableEntries } from "../src/skills/registry.ts";
 import { failedTwiceAsk } from "../src/item/next.ts";
 import type { Db } from "../src/db/index.ts";
 import { SerializationGaveUp } from "../src/db/write-mode.ts";
+import { ownersOnly, TEST_OWNER } from "./helpers/repos.ts";
+
+// Bare names in these commands are the home owner's repos; soundcraft is another owner's.
+ownersOnly({ photocraft: TEST_OWNER, lib: TEST_OWNER, soundcraft: "acme" });
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-11-29T10:00:00.000Z";
@@ -34,10 +38,12 @@ function recommendation(): Question {
 }
 
 const factsOf = (row: ItemRow, question: Question | null, asker: Task | null = null): Facts =>
-  ({ item: ITEM, kind: "pr", row, question, asker, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts;
+  ({ item: ITEM, kind: "pr", row, question, asker, live: { pushing: null, readOnly: [] }, github: { head: "h1", author: "dev" }, review: { fullCovered: false, recommendation: null }, merge: {} }) as unknown as Facts;
 
 /** A store over one item; the reducer stand-in applies a command or answer the way the reducer does and records the event. */
-function world(row: ItemRow, question: Question | null, o: { asked?: Question; asker?: Task } = {}) {
+function world(row: ItemRow, question: Question | null, o: { asked?: Question; asker?: Task; disabled?: boolean; trainOff?: string } = {}) {
+  const disabled = new Set(o.disabled ? ["photocraft"] : []);
+  const trainOff = o.trainOff ?? null;
   const events: ItemEvent[] = [];
   const tasks: TaskSpec[] = [];
   const notes: string[][] = [];
@@ -46,6 +52,8 @@ function world(row: ItemRow, question: Question | null, o: { asked?: Question; a
   const store: Partial<RequestStore> = {
     enabled: async () => true,
     tracked: async () => new Set(["photocraft"]),
+    disabled: async () => disabled,
+    trainOff: async () => trainOff,
     facts: async () => factsOf(state.row, state.question, o.asker),
     question: async (_db, id) => (o.asked?.id === id ? o.asked : null),
     questions: async () => (o.asked ? [o.asked] : []),
@@ -95,6 +103,27 @@ test("merge approves without a full review; review and merge asks for one first"
   const b = world(rowOf(), null);
   await send("review and merge", b);
   assert.deepEqual([b.now().row.goal, b.now().row.approved?.login, b.now().row.fullReview], ["merge", "mira", true]);
+});
+
+test("with the merge train off a merge command or a yes to a merge is refused and the approval given before stays; with AutoCraft off every command is refused", async () => {
+  const off = "The merge train is off for photocraft (switched off by ola)";
+  const a = world(rowOf(), null, { trainOff: off });
+  const ra = await send("merge", a);
+  assert.equal(ra.kind, "refused");
+  assert.ok(ra.kind === "refused" && ra.code === "train-off" && ra.line.includes("switched off by ola"));
+  assert.deepEqual([a.events.length, a.now().row.approved], [0, null], "nothing is recorded or approved");
+
+  const b = world(rowOf({ goal: "review", state: "asking", parts: [part(1, "Seam normals"), part(2, "Export dialog")] }), recommendation(), { trainOff: off });
+  assert.equal((await send("yes", b)).kind, "refused", "a yes to a recommendation that ends in a merge is a merge approval");
+
+  const approved = { login: "mira", at: AT, via: "github" as const };
+  const c = world(rowOf({ goal: "merge", approved }), null, { trainOff: off });
+  assert.equal((await send("review", c)).kind, "applied", "a command that approves no merge runs");
+
+  const d = world(rowOf(), null, { disabled: true });
+  const rd = await send("review", d);
+  assert.ok(rd.kind === "refused" && rd.code === "repo-disabled");
+  assert.equal(d.events.length, 0);
 });
 
 test("a command whose write gives up on contention is run again and recorded once", async (t) => {
@@ -365,6 +394,26 @@ test("ignore drops a link to a pull request the item waits on, and is refused fo
   const other = await send("ignore lib#213", a);
   assert.notEqual(other.kind, "applied", "a pull request the item does not wait on is refused");
   assert.equal(a.events.length, 1);
+});
+
+test("another owner's repo of a tracked name is never the tracked item: its ignore drops no link, and refusing it skips no tracked item", async (t) => {
+  const a = world(rowOf(), null);
+  a.store.facts = async () => ({ ...factsOf(a.now().row, null), links: { waitsOn: [{ item: { repo: "lib", number: 212 }, source: "body", state: "open", pin: null, head: null, atHead: true, repinRan: false }], neededBy: [], neededByPeople: [], depsUnread: false } }) as Facts;
+  assert.notEqual((await send("ignore other/lib#212", a)).kind, "applied");
+  assert.equal(a.events.length, 0);
+  assert.equal((await send("ignore home-org/lib#212", a)).kind, "applied");
+
+  const b = world(rowOf(), null);
+  const r = await send("hold", b, { on: null, items: [{ repo: "other/photocraft", number: 12 }, ITEM] });
+  assert.equal(r.kind, "applied");
+  const results = r.kind === "applied" ? r.items : [];
+  assert.ok(results.some((x) => !x.ok && x.code === "not-tracked"));
+  assert.ok(results.some((x) => x.ok && x.item.repo === "photocraft"), "the tracked item still runs");
+
+  const c = world(rowOf(), null);
+  c.store.tracked = async () => new Set(["photocraft", "soundcraft"]);
+  assert.equal((await send("merge #5", c, { on: { repo: "soundcraft", number: 9 } })).kind, "applied");
+  assert.deepEqual(c.events.map((e) => e.item), [{ repo: "soundcraft", number: 5 }], "a bare #n on another owner's tracked repo is that repo's item");
 });
 
 test("review and implement on an issue reviews it first, and implement: words become the implementation's instructions", async () => {
@@ -715,7 +764,7 @@ test("free text answering a plan question changes the plan on every surface, wit
   const github = planned();
   const r = await send(`@autocraftbot ${words}`, github, {}, { readers, slug: "autocraftbot" });
   assert.equal(r.kind, "applied");
-  assert.deepEqual(r.kind === "applied" && r.reading.commands, [{ word: "plan", instructions: words }], "the words as written, without the mention");
+  assert.deepEqual(r.kind === "applied" && r.reading.commands, [{ word: "plan", instructions: words, issueText: "kept" }], "the words as written, without the mention, for the issue's text the plan had");
   const e = github.events[0]!;
   assert.equal(e.kind === "answer" && e.questionId, 8, "the words answer the plan's question");
   assert.deepEqual(github.tasks.map((x) => x.kind), ["plan"]);
@@ -744,7 +793,7 @@ test("free text answering a plan question changes the plan on every surface, wit
   const quoted = planned();
   const said = "> Someone else's idea: rewrite everything.\n<!-- hidden note -->\nKeep the parser where it is.\n```\ncode block\n```";
   const qd = await send(said, quoted, {}, { readers });
-  assert.deepEqual(qd.kind === "applied" && qd.reading.commands, [{ word: "plan", instructions: "Keep the parser where it is." }]);
+  assert.deepEqual(qd.kind === "applied" && qd.reading.commands, [{ word: "plan", instructions: "Keep the parser where it is.", issueText: "kept" }]);
 
   // A plain command and a question read as they always did.
   const yes = planned();

@@ -7,19 +7,16 @@
 // account has a verified link to a GitHub login (the public /verify pages, or a dashboard code). With no channel or no role set,
 // nobody qualifies. Anyone else gets one line naming what is missing, and `setup` gives them no steps.
 //
-// `connect <code>` shows the runner login waiting under the code that `autocraft setup` (or `autocraft login`) showed: its name,
-// computer, address and start time, with Approve and Deny buttons that only the caller can use (the button carries a signature of the
-// caller and the code). Approve, while the login still waits and the caller still qualifies, approves it as the login's one restricted
-// Task Runner, bound to the caller's keyed hash and the server and roles they hold (src/remote/device-login.ts approveRestrictedLogin):
-// whoever types a code someone else sent them sees that the computer is not theirs before anything is approved. Code entries are
-// limited per user like link codes. `remove` ends the caller's restricted Task Runner and the posting authorization kept for it,
-// wherever it is sent. Every approval, denial and removal is audited (`discord-runner-connect`, `discord-runner-deny`,
-// `discord-runner-remove`).
+// `connect` makes the login's one restricted Task Runner, bound to the caller's keyed hash and the server and roles they hold
+// (src/remote/restricted.ts connectRestricted), and replies, to the caller only, with the one-time `autocraft login --stdin` command
+// that stores its credential on their computer; the credential is not shown again. Connects are limited per user per minute.
+// `remove` ends the caller's restricted Task Runner and the posting authorization kept for it, wherever it is sent. Every connect and
+// removal is audited (`discord-runner-connect`, `discord-runner-remove`).
 import type { Db } from "../db/index.ts";
 import { loadRunnerChannels, loadRunnerRoles } from "../data/discord/index.ts";
-import { approveRestrictedLogin, denyLogin, normalizeCode, pendingLogin, showCode } from "../remote/device-login.ts";
 import type { RestrictedHeld } from "../data/access/index.ts";
-import { removeRestricted, removeUnqualified } from "../remote/restricted.ts";
+import { connectRestricted, removeRestricted, removeUnqualified } from "../remote/restricted.ts";
+import { revokeAnyToken } from "../dash/mcp/tokens.ts";
 import { listRestrictedMembers, setRestrictedRoles } from "../data/access/index.ts";
 import { exclusive } from "../async-seq.ts";
 import { ROUTES } from "../remote/protocol.ts";
@@ -36,12 +33,10 @@ const MEMBER_CHECK_MS = 15 * 60_000;
 /** What a restricted Task Runner's sealed Discord user id is bound to: the keyed hash stored beside it. */
 export const restrictedAad = (userHash: string): string => `mcp_tokens:restricted:${userHash}`;
 
-/** Code entries per Discord user within a minute, so a waiting login's code cannot be guessed by repeating the command. */
+/** Connects per Discord user within a minute: each mints a credential. */
 const TRIES = { n: 5, ms: 60_000 };
 const VERIFY_PATH = "/verify";
 const AUTHORIZE_PATH = "/verify/runner";
-/** The custom_id prefix of the Approve and Deny buttons: `rconn:<a|d>:<code>:<signature>`. */
-export const RUNNER_BUTTON = "rconn";
 
 export type RunnerConnectDeps = { db: Db; keys: DiscordKeys; baseUrl: string | null; now?: () => number };
 
@@ -87,8 +82,8 @@ export function setupSteps(baseUrl: string | null, platform: string | undefined)
     t("**Connect your own Task Runner** ({platform})", { platform: mac ? "macOS" : "Linux" }),
     t("It reviews only the pull requests and issues you post in a review channel, with AutoCraft's prompts and steps, on your own Claude subscription."),
     t("1. Download it: `mkdir -p \"{dir}\" && curl -fsSL -o \"{dir}/autocraft.mjs\" {url}`", { dir, url: `${base}${ROUTES.helperMcp}` }),
-    t("2. Set it up (it installs what is missing, asking first, and shows a code): `node \"{dir}/autocraft.mjs\" setup {base}`", { dir, base }),
-    t("3. Send the code it shows here: `/autocraft runner connect code:<code>`"),
+    t("2. Set it up (it installs what is missing, asking first): `node \"{dir}/autocraft.mjs\" setup`", { dir }),
+    t("3. Send `/autocraft runner connect` here: it replies, to you only, with a command that stores your Task Runner's credential. Run it on the same computer."),
     t("4. Let AutoCraft post its reviews as you: {url}", { url: `${base}${AUTHORIZE_PATH}` }),
     t("Updates download from {url}; `autocraft doctor` says which update path applies. `/autocraft runner remove` disconnects it.", { url: `${base}${ROUTES.helperMcp}` }),
   ].join("\n");
@@ -112,9 +107,7 @@ export function installRunnerCommands(ix: Interactions, d: RunnerConnectDeps): v
         { type: 1, name: "setup", description: "How to set up your own Task Runner", options: [
           { type: 3, name: "platform", description: "Your computer", choices: [{ name: "linux", value: "linux" }, { name: "macos", value: "macos" }] },
         ] },
-        { type: 1, name: "connect", description: "Connect your Task Runner with the code its setup shows", options: [
-          { type: 3, name: "code", description: "The code autocraft setup shows, like BCDF-GHJK", required: true, max_length: 20 },
-        ] },
+        { type: 1, name: "connect", description: "Connect your Task Runner: replies with a one-time command for your computer" },
         { type: 1, name: "remove", description: "Disconnect your Task Runner and remove AutoCraft's authorization to post as you" },
       ] },
     ],
@@ -124,57 +117,29 @@ export function installRunnerCommands(ix: Interactions, d: RunnerConnectDeps): v
     if (!q.ok) return void (await call.edit({ content: q.line }));
     await call.edit({ content: setupSteps(d.baseUrl, call.option("platform")).slice(0, 1990) });
   });
-  const signOf = (userId: string, code: string): string => d.keys.sign("runner-connect", `${userId}:${code}`).slice(0, 32);
   ix.command("autocraft runner connect", null, async (call) => {
     if (call.userId && !allow(d.keys.hash("author", call.userId))) return void (await call.edit({ content: t("Too many tries. Wait a minute.") }));
     const q = await qualify(d, call);
     if (!q.ok) return void (await call.edit({ content: q.line }));
-    const code = normalizeCode(call.option("code") ?? "");
-    if (!code) return void (await call.edit({ content: t("That is not a Task Runner code: it looks like BCDF-GHJK.") }));
-    const p = await pendingLogin(db, code, "", (d.now ?? Date.now)());
-    if (!p) return void (await call.edit({ content: t("That code is not valid, was already used, or has expired.") }));
-    const at = Math.floor(Date.parse(p.startedAt) / 1000);
-    const sig = signOf(call.userId!, code);
-    await call.edit({
-      content: [
-        t("A Task Runner waits to connect as yours:"),
-        t("- Name: {label}", { label: plain(p.label) || "-" }),
-        t("- Computer: {hostname} ({platform}, {arch})", { hostname: plain(p.machine.hostname) || "-", platform: plain(p.machine.platform) || "-", arch: plain(p.machine.arch) || "-" }),
-        t("- Address: {ip}", { ip: p.ip || "-" }),
-        t("- Started: <t:{at}:f> (<t:{at}:R>)", { at }),
-        t("Approve only if you started it yourself, on your own computer, just now. Whoever runs it posts reviews as you."),
-      ].join("\n"),
-      components: [{ type: 1, components: [
-        { type: 2, style: 3, label: t("Approve"), custom_id: `${RUNNER_BUTTON}:a:${code}:${sig}` },
-        { type: 2, style: 4, label: t("Deny"), custom_id: `${RUNNER_BUTTON}:d:${code}:${sig}` },
-      ] }],
-    });
-  });
-  ix.component(RUNNER_BUTTON, async (call) => {
-    const [, act, code, sig] = (call.interaction.data?.custom_id ?? "").split(":");
-    if (!call.userId || !code || (act !== "a" && act !== "d") || sig !== signOf(call.userId, code)) return void (await call.reply({ content: t("Only the person who sent the code can answer it.") }));
-    await call.ack();
-    const done = async (content: string): Promise<void> => await call.edit({ content, components: [] });
-    const now = (d.now ?? Date.now)();
-    const user = d.keys.hash("author", call.userId);
-    if (act === "d") {
-      const by = await loginOf(db, d.keys, call.userId);
-      const r = await denyLogin(db, by ?? "discord", code, now);
-      if (r) await audit(db, by ?? "discord", "discord-runner-deny", by, { code: showCode(code), user });
-      return void (await done(r ? t("Denied: that Task Runner was not connected.") : t("That code is not valid, was already used, or has expired.")));
-    }
-    const q = await qualify(d, call);
-    if (!q.ok) return void (await done(q.line));
-    const r = await approveRestrictedLogin(db, q.login, q.userHash, q.held, code, now);
-    if (r === "taken") return void (await done(t("You already have a Task Runner connected. Remove it first with /autocraft runner remove.")));
-    if (!r) return void (await done(t("That code is not valid, was already used, or has expired.")));
-    await audit(db, q.login, "discord-runner-connect", q.login, { token: Number(r.row.id), code: showCode(code), user: q.userHash, channel: call.interaction.channel_id ?? null });
+    const r = await connectRestricted(db, q.login, q.userHash, q.held, undefined, (d.now ?? Date.now)());
+    if (r === "taken") return void (await call.edit({ content: t("You already have a Task Runner connected. Remove it first with /autocraft runner remove.") }));
+    if (r === "unqualified") return void (await call.edit({ content: t("This server no longer allows connecting a Task Runner.") }));
     const base = baseOf(d.baseUrl);
-    await done([
-      t("Connected: your Task Runner reviews the pull requests and issues you post in a review channel, and nothing else."),
-      base ? t("To have its reviews posted as you, authorize AutoCraft: {url}", { url: `${base}${AUTHORIZE_PATH}` }) : t("To have its reviews posted as you, authorize AutoCraft on its /verify/runner page."),
-    ].join("\n"));
-  }, { immediate: true });
+    // The credential is shown only in this reply: when its audit or the reply fails, it is revoked again, so a retry is not "taken".
+    try {
+      await audit(db, q.login, "discord-runner-connect", q.login, { token: r.id, user: q.userHash, channel: call.interaction.channel_id ?? null });
+      await call.edit({ content: [
+        t("Your Task Runner is connected: it reviews the pull requests and issues you post in a review channel, and nothing else. Run this on its computer (use `node \"<path>/autocraft.mjs\"` for `autocraft` if it is not on your PATH), and paste the credential below when it waits for input. The credential is shown only this once:"),
+        `\`\`\`\nautocraft login ${base ?? "<AutoCraft address>"} --stdin --runner\n\`\`\``,
+        `\`\`\`\n${r.token}\n\`\`\``,
+        t("Whoever holds it posts reviews as you: do not share it. If it is lost, /autocraft runner remove and connect again."),
+        base ? t("To have its reviews posted as you, authorize AutoCraft: {url}", { url: `${base}${AUTHORIZE_PATH}` }) : t("To have its reviews posted as you, authorize AutoCraft on its /verify/runner page."),
+      ].join("\n") });
+    } catch (e) {
+      await revokeAnyToken(db, r.id).catch(() => {});
+      throw e;
+    }
+  });
   ix.command("autocraft runner remove", null, async (call) => {
     if (!call.userId) return void (await call.edit({ content: t("This command needs a Discord user.") }));
     const user = d.keys.hash("author", call.userId);

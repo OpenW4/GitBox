@@ -33,8 +33,11 @@ const REPORT = JSON.stringify({ outcome: "replied", summary: "Looks right." });
  * on when the stand-in runner takes the call: 21 to 25 in repeated runs.
  */
 const TRIPS = 25;
-/** Statements of the same on SQLite, where the runner takes each call after the wait's first look: 63. */
-const STATEMENTS = 63;
+/**
+ * Statements of the same on SQLite, where the runner takes each call after the wait's first look: 64, one of them the tracked
+ * repos read when a call is queued, so no call starts for a repo whose AutoCraft Enabled switch is off.
+ */
+const STATEMENTS = 64;
 /**
  * What K tool calls or beats may add: none. The slack covers only the wait's reads, which vary from run to run with when the
  * stand-in runner takes the call (35 to 55 statements and 21 to 25 round trips on Postgres), not with the tool calls.
@@ -78,7 +81,7 @@ const unit = (o: { tools: (k: number) => number; beats: (k: number) => number; h
   const raw = await connectDb(file);
   const db = withLocalNotify(raw);
   await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "workspace_tool_host", value: host }], "test");
-  await putRepos(db, { name: item.repo, owner: "storytold", visibility: "public" });
+  await putRepos(db, { name: item.repo, owner: "home-org", visibility: "public" });
   const now = new Date().toISOString();
   await db.run(db.k.insertInto("items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
   const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD, env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);

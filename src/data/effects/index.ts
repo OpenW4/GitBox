@@ -101,7 +101,8 @@ export const ORDERED_KINDS: readonly Effect["kind"][] = ["status-comment", "comm
 /**
  * Pending effects due at `now`, oldest first, that may be sent now: none while an older effect of its item is claimed by a
  * run (so an item's effects go out in order, one at a time), and an ordered kind (ORDERED_KINDS) not while an older one of
- * its kind on the item is waiting to be tried again. `kinds` keeps only the rows of the kinds `only` names, or leaves out those
+ * its kind on the item is waiting to be tried again, and none of an item in a repo whose AutoCraft Enabled switch is off: those stay
+ * pending, due again the moment it is switched on. `kinds` keeps only the rows of the kinds `only` names, or leaves out those
  * of the kinds `not` names; the order check still looks at every kind. 1 statement.
  */
 export async function dueEffects(db: Db, now: string, limit: number, kinds: { only?: readonly Effect["kind"][]; not?: readonly Effect["kind"][] } = {}): Promise<EffectRow[]> {
@@ -110,6 +111,7 @@ export async function dueEffects(db: Db, now: string, limit: number, kinds: { on
     .where("e.state", "=", "pending").where("e.next_at", "<=", now)
     .$if(kinds.only !== undefined, (b) => b.where(kx.inList(db, "e.kind", [...kinds.only!], "text")))
     .$if(!!kinds.not?.length, (b) => b.where(kx.inList(db, "e.kind", [...kinds.not!], "text", true)))
+    .where((eb) => eb.not(eb.exists(eb.selectFrom("main.tracked_repos as t").select("t.name").whereRef("t.name", "=", "e.repo").where("t.enabled", "=", 0))))
     .where((eb) => eb.not(eb.exists(eb.selectFrom("main.effects as o").select("o.id")
       .whereRef("o.repo", "=", "e.repo").whereRef("o.number", "=", "e.number").whereRef("o.id", "<", "e.id").where("o.state", "=", "pending")
       .where((ob) => ob.or([ob("o.leased_until", ">", now), ob.and([ob("e.kind", "in", [...ORDERED_KINDS]), ob("o.kind", "=", ob.ref("e.kind")), ob("o.next_at", ">", now)])])))))
@@ -235,6 +237,22 @@ export async function followUpCounts(db: Db, o: { repo: string; since: string; i
 export async function clearEffectError(db: Db, id: number): Promise<void> {
   const q = queryDb(db);
   await retryRows(db, () => atomically(db, 1, () => q.run(q.k.updateTable("main.effects").set({ error: null }).where("id", "=", id).where("state", "=", "pending"))));
+}
+
+/** The item's effects of `kinds` that were sent, oldest first, with their results. */
+export async function sentEffects(db: Db, item: ItemKey, kinds: readonly Effect["kind"][]): Promise<EffectRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "payload", "state", "tries", "next_at", "created_at", "done_at", "error", "result"])
+    .where("repo", "=", item.repo).where("number", "=", item.number).where("state", "=", "done").where((eb) => kx.inList(db, eb.ref("kind"), [...kinds], "text")).orderBy("id"));
+  return rows.map(rowOf);
+}
+
+/** The item's effects of `kinds` that are still pending (waiting for a send or its retry), oldest first. */
+export async function waitingEffects(db: Db, item: ItemKey, kinds: readonly Effect["kind"][]): Promise<EffectRow[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.effects").select(["id", "payload", "state", "tries", "next_at", "created_at", "done_at", "error", "result"])
+    .where("repo", "=", item.repo).where("number", "=", item.number).where("state", "=", "pending").where((eb) => kx.inList(db, eb.ref("kind"), [...kinds], "text")).orderBy("id"));
+  return rows.map(rowOf);
 }
 
 /** Effects that ended failed, newest first (the health list). */

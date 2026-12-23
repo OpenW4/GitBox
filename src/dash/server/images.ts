@@ -4,7 +4,7 @@
 // in mirrored text of tracked repos (the `repos` lookup, see image-index.ts);
 // redirects are followed by hand and re-checked; the bot's token goes only to
 // github.com. Upstream fetches are limited to a few at a time, 5 MB each.
-import { knownOwner } from "../../owners.ts";
+import { knownOwner, knownOwners } from "../../owners.ts";
 import { readEnv } from "../../github/read.ts";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -29,11 +29,12 @@ const REPO_DIR = fileURLToPath(new URL("../../..", import.meta.url));
 
 // The web renderer (web/src/ui/molecules/Markdown.tsx) keeps a copy of these rules to
 // decide which images to send through the proxy.
-const SOURCES: { host: string; path: RegExp; token?: boolean }[] = [
+// raw.githubusercontent.com serves files of any repo, so only those of an owner AutoCraft knows a repo of.
+const SOURCES: { host: string; path: RegExp; token?: boolean; ownerKnown?: boolean }[] = [
   { host: "github.com", path: /^\/user-attachments\/assets\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i, token: true },
   { host: "private-user-images.githubusercontent.com", path: /^\/./ },
   { host: "user-images.githubusercontent.com", path: /^\/./ },
-  { host: "raw.githubusercontent.com", path: /^\/storytold\/./ },
+  { host: "raw.githubusercontent.com", path: /^\/[A-Za-z0-9-]+\/./, ownerKnown: true },
   { host: "avatars.githubusercontent.com", path: /^\/./ },
 ];
 /** Text every served URL contains: the index reads only bodies that contain one of these. */
@@ -43,7 +44,13 @@ const REDIRECT_ONLY: { host: string; path: RegExp }[] = [
   { host: "github-production-user-asset-6210df.s3.amazonaws.com", path: /^\/./ },
 ];
 
-function check(raw: string, list: { host: string; path: RegExp }[]): URL | null {
+/** Whether the first path segment is the owner of a repo in `repos` (any case). */
+function ownerKnown(u: URL): boolean {
+  const owner = u.pathname.split("/")[1]!.toLowerCase();
+  return Object.values(knownOwners()).some((o) => o.toLowerCase() === owner);
+}
+
+function check(raw: string, list: { host: string; path: RegExp; ownerKnown?: boolean }[]): URL | null {
   let u: URL;
   try {
     u = new URL(raw);
@@ -55,6 +62,7 @@ function check(raw: string, list: { host: string; path: RegExp }[]): URL | null 
   if (u.hostname === "localhost" || isIP(u.hostname.replace(/^\[|\]$/g, ""))) return null;
   const rule = list.find((s) => s.host === u.hostname);
   if (!rule || !rule.path.test(u.pathname) || /%2f|%5c|\/\.\.?(\/|$)/i.test(u.pathname)) return null;
+  if (rule.ownerKnown && !ownerKnown(u)) return null;
   u.hash = "";
   return u;
 }

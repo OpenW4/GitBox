@@ -22,8 +22,8 @@ type Wf = { state: string; kind?: "pr" | "issue"; entry?: string; approved?: boo
 
 async function seed(db: Db): Promise<void> {
   const run = (sql: string, ...args: (string | number | null)[]) => db.prepare(sql).run(...args);
-  await run("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)", APP, T);
-  await run("INSERT INTO tracked_repos (name, added_by, added_at, pipeline) VALUES (?, 'op', ?, 1)", LIB, T);
+  await run("INSERT INTO tracked_repos (name, added_by, added_at, pipeline, fix_on, merge_on) VALUES (?, 'op', ?, 1, 1, 1)", APP, T);
+  await run("INSERT INTO tracked_repos (name, added_by, added_at, pipeline, fix_on, merge_on) VALUES (?, 'op', ?, 1, 1, 1)", LIB, T);
   // A maintainer's Task Runner that can review now, opted in for acme/app only; another opted in for acme/lib reports no model.
   const runner = async (login: string, repo: string, models: Record<string, string>) => {
     await run("INSERT INTO access (login, role) VALUES (?, 'maintainer')", login);

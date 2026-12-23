@@ -1,6 +1,7 @@
 // What the "new issue" helper shows and links: checks on text that came from a person or a model, the fixed draft built
 // from the form alone, and the prefilled GitHub new-issue link. The bot never posts to GitHub.
 import { ISSUE_BODY_CHARS, ISSUE_TITLE_CHARS, type FollowUpId, FOLLOW_UPS } from "./issue-prompt.ts";
+import { repoId } from "./repo-ids.ts";
 
 /** Longest encoded new-issue link: it travels inside a message of at most 2000 characters, next to the draft's title. */
 export const ISSUE_URL_MAX = 1500;
@@ -62,12 +63,12 @@ export const followUp = (id: FollowUpId) => FOLLOW_UPS.find((q) => q.id === id)!
 const SEED_MS = 15 * 60_000;
 const seeds = new Map<string, { question: string; at: number }>();
 
-/** The custom_id of the button that opens the form for `repo`, prefilled with `question`. */
+/** The custom_id of the button that opens the form for `repo` (its repoId, which the form resolves back), prefilled with `question`. */
 export function formButtonId(repo: string, question: string, now = Date.now()): string {
   for (const [k, v] of seeds) if (now - v.at > SEED_MS) seeds.delete(k);
   const seed = Math.random().toString(36).slice(2, 10);
   seeds.set(seed, { question, at: now });
-  return `inewi:open:${repo}:${seed}`;
+  return `inewi:open:${repoId(repo)}:${seed}`;
 }
 
 export function seedOf(seed: string | undefined, now = Date.now()): string {

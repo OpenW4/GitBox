@@ -6,6 +6,7 @@ import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import type { SwitchedOn } from "./types.ts";
+import { shownRepo } from "../../owners.ts";
 
 export const MAINFIX_APPROVAL_STEP = "mainfix";
 
@@ -19,20 +20,21 @@ export async function loadMainFixApprovals(db: Db, repos: readonly string[] | "a
 }
 
 /**
- * Gives or revokes Fix red main for a tracked repo (throws for an untracked one), audited as `mainfix-approve` or `mainfix-revoke`.
+ * Gives or revokes Fix red main for a tracked repo (throws for an untracked one), audited as `mainfix-approve` or `mainfix-revoke`
+ * with details `{ switch: "mainfix" }`, as the repo's other switches name theirs.
  * Returns false when it was already in that state.
  */
 export async function setMainFixApproval(db: Db, by: string, repo: string, approved: boolean): Promise<boolean> {
   const q = queryDb(db);
   return await db.write(async () => {
-    if (!await q.get(q.k.selectFrom("main.tracked_repos").select("name").where("name", "=", repo))) throw new Error(`${repo} is not tracked`);
+    if (!await q.get(q.k.selectFrom("main.tracked_repos").select("name").where("name", "=", repo))) throw new Error(`${shownRepo(repo)} is not tracked`);
     const at = new Date().toISOString();
     const changed = approved
       ? await q.all(q.k.insertInto("main.repo_step_approvals").values({ repo, step: MAINFIX_APPROVAL_STEP, by, at })
         .onConflict((oc) => oc.columns(["repo", "step"]).doNothing()).returning("repo"))
       : await q.all(q.k.deleteFrom("main.repo_step_approvals").where("repo", "=", repo).where("step", "=", MAINFIX_APPROVAL_STEP).returning("repo"));
     if (!changed.length) return false;
-    await addAudit(db, [{ login: by, action: `mainfix-${approved ? "approve" : "revoke"}`, target: repo, at }]);
+    await addAudit(db, [{ login: by, action: `mainfix-${approved ? "approve" : "revoke"}`, target: repo, at, details: { switch: "mainfix" } }]);
     return true;
   });
 }

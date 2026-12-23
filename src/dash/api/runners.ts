@@ -1,12 +1,13 @@
-// The signed-in user's runner credentials (session routes): Task Runners and CLI logins (`taskRunner`), their list, approving or
-// denying a device login (src/remote/device-login.ts), setting a credential's scopes and a runner's Max calls at once, renaming
+// The signed-in user's runner credentials (session routes): Task Runners and CLI logins (`taskRunner`), their list, adding a Task
+// Runner (its credential shown once, for `autocraft login --stdin`), approving or denying a device login (src/remote/device-login.ts), setting a credential's scopes and a runner's Max calls at once, renaming
 // and removing one. Maintainers and
-// operators approve and deny; anyone lists, sets the scopes and Max calls at once of, renames and removes their own, and operators
+// operators add, approve and deny; anyone lists, sets the scopes and Max calls at once of, renames and removes their own, and operators
 // rename anyone's. Sending commands is granted on the rule of command connector tokens
 // (mcp.ts): by an operator or a maintainer.
 // Removing deletes the credential: a lease it holds goes back to the queue at its next heartbeat (liveLease).
+import { isAddedStaff } from "./staff.ts";
 import { audit } from "../audit.ts";
-import { revokeToken, setRunnerScopes, type Scopes } from "../mcp/tokens.ts";
+import { createToken, revokeToken, setRunnerScopes, type Scopes } from "../mcp/tokens.ts";
 import { HttpError, RateLimiter, share } from "../server/util.ts";
 import type { Req } from "../types.ts";
 import { approveLogin, denyLogin, normalizeCode, pendingLogin } from "../../remote/device-login.ts";
@@ -14,6 +15,7 @@ import { loadHelpers } from "../../data/runners/index.ts";
 import { loadRunnerTokenOf, renameRunner } from "../../data/access/index.ts";
 import { parseMaxCalls, setRunnerMaxCalls } from "../../remote/max-calls.ts";
 import type { HelperInfo, PendingRunnerLogin, RunnersReply } from "../../remote/protocol.ts";
+import type { RunnerAdded } from "../../../web/src/api/types.ts";
 import type { Db } from "../../db/index.ts";
 
 /** Lookups of a user code that found no waiting login, per login: guessing codes is slow. */
@@ -27,6 +29,7 @@ const body = (req: Req): Record<string, unknown> => {
 
 const staffOnly = (req: Req): void => {
   if (req.user.role === "viewer") throw new HttpError(403, "viewers cannot add Task Runners");
+  if (!isAddedStaff(req.user)) throw new HttpError(403, "only operators and maintainers an operator added add Task Runners");
 };
 
 /** Runs `find` on a user code; a code that finds nothing counts against the login's lookups. */
@@ -47,7 +50,7 @@ async function byCode<T>(req: Req, raw: unknown, find: (code: string) => Promise
 }
 
 /** Whether the signed-in user may let a runner answer. */
-const mayGrantAnswer = (req: Req): boolean => req.user.role === "operator" || req.user.role === "maintainer";
+const mayGrantAnswer = (req: Req): boolean => isAddedStaff(req.user);
 
 /** The `agent` and `answer` ticks of a request body, checked; `hadAnswer`: the runner answers already, so keeping it grants nothing. */
 async function scopesOf(db: Db, req: Req, b: Record<string, unknown>, hadAnswer = false): Promise<Scopes> {
@@ -83,6 +86,22 @@ export async function approve(db: Db, req: Req): Promise<RunnersReply> {
   const out = await byCode(req, b.code, async (code) => await approveLogin(db, req.user.login, code, b.label, scopes, req.ip ?? "", b.otherMachine === true));
   await audit(db, req.user.login, "runner-approve", req.user.login, { id: out.row.id, label: out.row.label ?? undefined, machine: out.machine ?? undefined, ip: out.ip ?? undefined, ...scopes });
   return await list(db, req);
+}
+
+/** Adds a Task Runner: its credential, shown this once (`token`, what `autocraft login --stdin` reads; `service` behind Access). */
+export async function add(db: Db, req: Req): Promise<RunnerAdded> {
+  staffOnly(req);
+  const b = body(req);
+  const scopes = await scopesOf(db, req, b);
+  const made = await createToken(db, req.user.login, b.label, { kind: "runner", canAgent: scopes.agent, canAnswer: scopes.answer });
+  // The credential is shown only in this reply: when the audit or the list fails, it is revoked again, not left unseen in the list.
+  try {
+    await audit(db, req.user.login, "runner-approve", req.user.login, { id: made.row.id, label: made.row.label ?? undefined, via: "dashboard", ...scopes });
+    return { ...await list(db, req), id: made.row.id, token: made.token, ...(made.service && { service: made.service }) };
+  } catch (e) {
+    await revokeToken(db, req.user.login, made.row.id, "runner").catch(() => {});
+    throw e;
+  }
 }
 
 export async function scopes(db: Db, req: Req): Promise<RunnersReply> {

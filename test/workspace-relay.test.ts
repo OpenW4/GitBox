@@ -26,8 +26,11 @@ import { insertSession } from "../src/data/task/index.ts";
 import { endItemSessions } from "../src/task/stop.ts";
 import { turnTools } from "../src/task/session.ts";
 import { bundleOf } from "../src/remote/calls.ts";
-import { callTaskTool, taskLease } from "../src/remote/tools.ts";
+import { callTaskTool, taskLease, type TaskLease } from "../src/remote/tools.ts";
+import { ensureItemRow, writeItemRow } from "../src/data/item/index.ts";
+import { writeTestSnapshot } from "./test-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { savePermissions } from "../src/data/access/index.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "workspace-relay-"));
@@ -42,7 +45,7 @@ describe("workspace relay", async () => {
     allocation.pollMs = 10;
     await addLogin(db, "cli", "bob", "maintainer", null);
     const now = new Date().toISOString();
-    await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
+    await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
     caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" };
   });
@@ -56,11 +59,11 @@ describe("workspace relay", async () => {
   const request = (workspaceId: number) => ({ workspaceId, promptId: "workspace.try", promptVersion: "1", model: "opus", tier: "top" as const, effort: "medium" as const, stdin: "x", timeoutSeconds: 600, maxTurns: 50, items: [{ repo: "photocraft", number: 7 }], servers: ["items"] });
 
   /** A ready workspace with a leased session call bound to it; `promptId`: a task turn's, whose workspace tools it gets (turnTools). */
-  const session = async (promptId?: string): Promise<{ ws: number; id: number; secret: string; runId: number | null }> => {
+  const session = async (promptId?: string, writersOnly = false): Promise<{ ws: number; id: number; secret: string; runId: number | null }> => {
     const now = new Date().toISOString();
     const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: "photocraft", base_sha: "a".repeat(40), env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);
     const tools = promptId === undefined ? undefined : turnTools(promptId, true);
-    await queueWorkspaceCall(db, { ...request(ws), ...(promptId !== undefined && { promptId }), ...(tools && { tools }) });
+    await queueWorkspaceCall(db, { ...request(ws), ...(promptId !== undefined && { promptId }), ...(tools && { tools }), writersOnly });
     const r = await claimCall(db, caller, { requestId: `ws-relay-claim-${++claims}`, protocol: PROTOCOL_VERSION, helperVersion: "1.3.7", harness: "claude", harnessVersion: "2", tiers: { top: "opus" } }, async () => true);
     assert.ok(r.lease, JSON.stringify(r));
     const lease = r.lease;
@@ -122,6 +125,52 @@ describe("workspace relay", async () => {
     await submitCall(db, s.secret, ok);
   });
 
+  test("the item tools give a session that changes code no review by a person without write access", { timeout: 20_000 }, async () => {
+    const review = (id: string, author: string) => ({ repo: "photocraft", number: 7, id, kind: "review", author, created_at: "2026-01-01T00:00:00Z", body: `Words of ${author}`, review_state: "COMMENTED" });
+    await db.run(db.k.insertInto("comments").values([review("r1", "Mira"), review("r2", "sam")]));
+    const checkedAt = new Date().toISOString();
+    await savePermissions(db, [{ login: "mira", repo: "photocraft", permission: "write", checkedAt }, { login: "sam", repo: "photocraft", permission: "read", checkedAt }]);
+    process.env.AUTOCRAFT_SNAPSHOT_DIR = dir;
+    await writeTestSnapshot(join(dir, "t.db"), join(dir, "items.db"));
+    try {
+      for (const writersOnly of [false, true]) {
+        const s = await session(undefined, writersOnly);
+        const r = await callTaskTool(db, (await taskLease(db, s.secret))!, s.secret, "items", "item", { repo: "photocraft", number: 7 });
+        assert.deepEqual([r.text.includes("Words of Mira"), r.text.includes("Words of sam")], [true, !writersOnly], r.text);
+        await submitCall(db, s.secret, ok);
+      }
+    } finally {
+      delete process.env.AUTOCRAFT_SNAPSHOT_DIR;
+    }
+  });
+
+  test("the item tools show neither an implementation nor a session on its pull request the issue as it is now", { timeout: 20_000 }, async () => {
+    const now = new Date().toISOString();
+    const issue = { repo: "photocraft", number: 7 }, pr = { repo: "photocraft", number: 8 };
+    await db.run(db.k.updateTable("items").set({ title: "Zebra export", body: "Edited since" }).where("repo", "=", issue.repo).where("number", "=", issue.number));
+    await db.run(db.k.insertInto("items").values({ ...pr, kind: "pr", state: "OPEN", title: "Zebra stripes", body: "b", author: "bot", created_at: now, updated_at: now }));
+    const row = await ensureItemRow(db, issue, "issue", now);
+    process.env.AUTOCRAFT_SNAPSHOT_DIR = dir;
+    await writeTestSnapshot(join(dir, "t.db"), join(dir, "items.db"));
+    const s = await session("task.implement");
+    try {
+      const lease = (await taskLease(db, s.secret))!;
+      const shown = async (l: TaskLease): Promise<boolean[]> => {
+        const [item, found] = await Promise.all([callTaskTool(db, l, s.secret, "items", "item", issue), callTaskTool(db, l, s.secret, "items", "search_items", { query: "zebra" })]);
+        assert.match(found.text, /photocraft#8/, "the search runs");
+        return [item.text.includes("Edited since"), found.text.includes("photocraft#7")];
+      };
+      assert.deepEqual(await shown(lease), [false, false], "its own implementation");
+      const review: TaskLease = { ...lease, item: pr, promptId: "task.review.find" };
+      assert.deepEqual(await shown(review), [true, true], "a pull request that does not implement it");
+      await writeItemRow(db, { ...row, prNumber: pr.number }, row.version);
+      assert.deepEqual(await shown(review), [false, false], "the pull request that implements it");
+    } finally {
+      delete process.env.AUTOCRAFT_SNAPSHOT_DIR;
+      await submitCall(db, s.secret, ok);
+    }
+  });
+
   test("a session's screenshots serve whole from the Workspaces page up to its image limit, until their workspace has long ended", { timeout: 20_000 }, async () => {
     const s = await session();
     const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from(Array.from({ length: 4096 }, (_, i) => (i * 131 + 7) % 256))]);
@@ -161,12 +210,14 @@ describe("workspace relay", async () => {
     assert.ok((await calls(db, op({ id: String(s.ws) }))).calls.every((c) => c.notKept !== null));
   });
 
-  test("a tool call whose claim fails half way stays queued and runs at the next poll", { timeout: 20_000 }, async (t) => {
+  test("a tool call whose claim fails half way stays queued and runs at the next poll, also for a serve asked for during that claim", { timeout: 20_000 }, async (t) => {
     const s = await session();
     const fake: ToolSession = { call: async () => ({ text: "ran" }) };
     const server = (await WorkspaceServer.open(db, s.id, () => fake))!;
     const all = db.all.bind(db);
     let failed = false;
+    // A serve asked for while the failing claim is in flight, as a wake (CALL_CHANNEL) asks for one: it gets the pass after it.
+    const joined: Promise<void>[] = [];
     t.mock.method(db, "all", (async (q: Parameters<typeof db.all>[0], o?: Parameters<typeof db.all>[1]) => {
       // Enough frames to reach markCalls through the transaction and retry wrappers.
       const limit = Error.stackTraceLimit;
@@ -175,6 +226,7 @@ describe("workspace relay", async () => {
       Error.stackTraceLimit = limit;
       if (!failed && stack.includes("markCalls")) {
         failed = true;
+        joined.push(server.serve());
         throw new Error("the second write failed");
       }
       return await all(q, o);
@@ -184,6 +236,7 @@ describe("workspace relay", async () => {
     while (!await db.get(db.k.selectFrom("workspace_calls").select("id").where("workspace_id", "=", s.ws))) await new Promise((r) => setTimeout(r, 5));
     for (let i = 0; i < 100 && !failed; i++) await server.serve().catch(() => new Promise((r) => setTimeout(r, 5)));
     assert.ok(failed);
+    await Promise.all(joined);
     await server.serve();
     assert.equal((await relayed).text, "ran");
     await server.end();

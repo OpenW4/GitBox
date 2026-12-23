@@ -3,6 +3,7 @@
 import { OFF } from "../stages/registry.ts";
 import { acceptProposal, decideSuggestion, editAreas, loadAreaOverview, loadProposals, type AreaEdit } from "../data/triage/index.ts";
 import { openDb } from "../db/open.ts";
+import { repoArg } from "../cli-repo.ts";
 
 const USAGE = "areas list|propose|accept [--id N] [--names A,B]|edit add NAME DESCRIPTION|rename FROM TO|merge FROM INTO|remove NAME|describe NAME DESCRIPTION|rescan [--limit N]|suggest --repo R";
 const BY = "cli";
@@ -38,16 +39,17 @@ export const commands = {
   areas: {
     summary: `areas --repo R ${USAGE}`,
     async run(args: string[]): Promise<void> {
-      const repo = flag(args, "--repo"), words = positional(args);
+      const written = flag(args, "--repo"), words = positional(args);
       const what = words.shift();
-      if (!repo || !what) throw new Error(`usage: autocraft-server areas --repo R ${USAGE}`);
+      if (!written || !what) throw new Error(`usage: autocraft-server areas --repo R ${USAGE}`);
       const db = await openDb();
+      const repo = repoArg(written);
       switch (what) {
         case "list": {
           const { list: cur, counts: open, unassigned, proposals } = await loadAreaOverview(db, repo);
-          if (!cur) console.log(`${repo} has no area list`);
+          if (!cur) console.log(`${written} has no area list`);
           else {
-            console.log(`${repo}: version ${cur.version}`);
+            console.log(`${written}: version ${cur.version}`);
             for (const a of cur.areas) console.log(`  ${a.name} (${open.get(a.name) ?? 0} open): ${a.description}`);
             console.log(`${unassigned} open items without an area`);
           }

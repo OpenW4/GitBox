@@ -14,6 +14,13 @@ export const REFRESH_AFTER = PERM_READ_TTL - 2 * 60_000;
 /** How long after GitHub last confirmed it a write permission still counts for work under way, while it is read again. */
 export const HOLD_MAX = 60 * 60_000;
 
+/**
+ * Whether an access row's role counts now: an operator's row always; a `github` row (a maintainer by GitHub write access) while GitHub
+ * confirmed that write access within HOLD_MAX of `nowMs`. SQL: fragments.ts roleLiveExpr.
+ */
+export const roleLive = (row: { source: string | null; source_checked_at: string | null }, nowMs: number = Date.now()): boolean =>
+  row.source !== "github" || (!!row.source_checked_at && nowMs - Date.parse(row.source_checked_at) < HOLD_MAX);
+
 /** The key of a (login, repo) pair in the maps of this file: the login lower-cased. */
 export const permKey = (login: string, repo: string): PermKey => `${login.toLowerCase()}\n${repo}`;
 

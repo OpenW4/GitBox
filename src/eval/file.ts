@@ -13,6 +13,7 @@
 const HELD_STUCK_MS = 10 * 60_000;
 import type { By } from "../github/guard.ts";
 import { guardRepo, type GuardedRepo } from "../github/guard.ts";
+import { isReadOnlyRefusal } from "../github/read-only.ts";
 import { exec as realExec, type Exec } from "../github/git.ts";
 import { createIssue, ensureLabel, ghComment, IssueError, unclearWrite, type Writer } from "../github/write.ts";
 import type { Db } from "../db/index.ts";
@@ -309,7 +310,8 @@ async function fileOne(db: Db, w: Writer, g: GuardedRepo, deps: FileDeps, repo: 
       { by: "model", kind: "issue", model: c.model }, { cause: c.key, severity });
   } catch (e) {
     const reason = oneLine(e);
-    if (e instanceof IssueError && (e.later || e.unsettled)) {
+    // A create the read-only mode refused sent nothing and is no failed attempt: counted, it would mute the detector for good.
+    if (e instanceof IssueError && (e.later || e.unsettled || isReadOnlyRefusal(e))) {
       await saveEvalCauses(db, [{ ...c, state: "investigated", filedAt: null }]);
       return { labelled: true, kind: "later", reason };
     }

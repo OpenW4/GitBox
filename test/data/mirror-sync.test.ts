@@ -34,23 +34,23 @@ function both(name: string, fn: (db: Db) => Promise<unknown>): void {
 const names = (n: number) => Array.from({ length: n }, (_, i) => `r${i + 1}`);
 
 both("repo list upsert keeps the owner guard and clears not-found rows of written names", async (db) => {
-  await saveRepoList(db, [{ name: "a", owner: "storytold", default_branch: "main" }, { name: "b", owner: "storytold" }]);
+  await saveRepoList(db, [{ name: "a", owner: "home-org", default_branch: "main" }, { name: "b", owner: "home-org" }]);
   await recordRepoFailures(db, [
     { repo: "a", kind: "not-found", message: "gone", movedTo: null, at: T0 },
     { repo: "b", kind: "transient", message: "slow", movedTo: null, at: T0 },
   ]);
-  const written = await saveRepoList(db, [{ name: "a", owner: "storytold", default_branch: "trunk" }, { name: "b", owner: "someone-else" }]);
-  assert.deepEqual(written, ["a"]);
+  const written = await saveRepoList(db, [{ name: "a", owner: "home-org", default_branch: "trunk" }, { key: "b", name: "b", owner: "someone-else" }]);
+  assert.deepEqual(written, ["a", null], "a read for a key is not written over another owner's row");
   const repos = await loadRepos(db, { all: true });
   assert.equal(repos.get("a")!.default_branch, "trunk");
-  assert.equal(repos.get("b")!.owner, "storytold");
+  assert.equal(repos.get("b")!.owner, "home-org");
   const q = queryDb(db);
   const left = await q.all(q.k.selectFrom("main.sync_repo_errors").select(["repo", "kind"]).orderBy("repo"));
   assert.deepEqual(left.map((r) => r.repo), ["b"]);
 });
 
 both("read marks move the high water forward only and mark repos with no error as synced", async (db) => {
-  await saveRepoList(db, names(3).map((name) => ({ name, owner: "storytold" })));
+  await saveRepoList(db, names(3).map((name) => ({ name, owner: "home-org" })));
   await markReposRead(db, [{ name: "r1", syncedAt: T0, highWater: T1 }, { name: "r2", syncedAt: T0 }]);
   await markReposRead(db, [{ name: "r1", syncedAt: T2, highWater: T0 }, { name: "r2", syncedAt: T2, highWater: T0 }]);
   await advanceRepoHighWater(db, [{ name: "r1", t: T0 }, { name: "r3", t: T1 }, { name: "r3", t: T2 }]);
@@ -183,7 +183,7 @@ both("repo failures keep `since` while the kind is unchanged; tracked repos only
 
 both("purge deletes the repo's comments and items and resets its marks", async (db) => {
   const q = queryDb(db);
-  await saveRepoList(db, [{ name: "a", owner: "storytold" }]);
+  await saveRepoList(db, [{ name: "a", owner: "home-org" }]);
   await markReposRead(db, [{ name: "a", syncedAt: T0, highWater: T0 }]);
   await q.run(q.k.insertInto("main.items").values([{ repo: "a", number: 1, kind: "pr", state: "OPEN" }, { repo: "a", number: 2, kind: "issue", state: "OPEN" }, { repo: "b", number: 1, kind: "pr", state: "OPEN" }]));
   await q.run(q.k.insertInto("main.comments").values({ repo: "a", number: 1, id: "c1", kind: "comment" }));
@@ -290,7 +290,7 @@ async function flat(name: string, run: (db: Db, size: number) => Promise<unknown
   });
 }
 
-const repoRows = (size: number) => names(size).map((name) => ({ name, owner: "storytold" }));
+const repoRows = (size: number) => names(size).map((name) => ({ name, owner: "home-org" }));
 
 await flat("repo list and marks", async (db, size) => {
   await saveRepoList(db, repoRows(size));

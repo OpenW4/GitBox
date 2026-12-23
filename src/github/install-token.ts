@@ -7,6 +7,9 @@ import type { AppSecrets } from "../dash/server/config.ts";
 import { openAppKeys, processAppKeys } from "./app-keys.ts";
 import { AppError, appJwt, call, GITHUB_API, type AppDeps } from "./app.ts";
 
+export class AppNotRegisteredError extends AppError {
+  constructor() { super("no GitHub App is registered"); }
+}
 export class AppNotInstalledError extends Error {
   owner: string;
   constructor(owner: string) { super(`the GitHub App is not installed on ${owner}`); this.owner = owner; }
@@ -158,7 +161,7 @@ let shared: { appId: string; minter: InstallTokenMinter } | null = null;
 export async function installationToken(owner: string, repo?: string, scope?: TokenScope): Promise<string> {
   const store = processAppKeys() ?? await openAppKeys(async () => (await import("../db/open.ts")).openDb()).catch(() => null);
   const app = store ? store.current() ?? await store.fresh() : null;
-  if (!app) { shared = null; throw new AppError("no GitHub App is registered"); }
+  if (!app) { shared = null; throw new AppNotRegisteredError(); }
   if (shared?.appId !== app.id) shared = { appId: app.id, minter: new InstallTokenMinter(() => readAppSecrets() ?? app) };
   return shared.minter.token(owner, repo, scope);
 }

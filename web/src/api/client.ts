@@ -2,8 +2,8 @@ import { keepPreviousData, useInfiniteQuery, useQuery as useTanstackQuery } from
 import { createContext, useCallback, useContext, useRef } from "react";
 import { topicsFor, type Topic } from "./topics";
 import { usePageProject, withProject } from "./scope";
-import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
-import type { AgentBuildQueue, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport } from "./types";
+import type { AgentsResponse, HomeResponse, ItemEventsResponse, ItemGithubResponse, ItemResponse, ItemsQuery, ItemsResponse, QueueResponse, RequestBody, RequestReply, ReassignReply, WithdrawReply, StatsResponse, V2Enabled, CostResponse, HeadlineResponse, RatesResponse, OverviewResponse } from "./v2";
+import type { AgentBuildQueue, WorkspaceCallOutput, WorkspaceCalls, WorkspaceDetail, WorkspacePage, TranscriptStoreInput, TranscriptStoreStatus, TranscriptView, RunTranscriptView, WebErrorReport, TrustedUser } from "./types";
 import type {
   DownloadsReport,
   DownloadsRange,
@@ -24,6 +24,7 @@ import type {
   MaintainRepo,
   AccessOverview,
   McpTokenCreated,
+  RunnerAdded,
   McpTokens,
   GithubAppStatus,
   GithubSetupLink,
@@ -48,12 +49,14 @@ import type {
   PromptSaveReply,
   RepoGuidance,
   RepoName,
+  RepoNames,
   Role,
   RulePreview,
   SearchHit,
   SimilarHit,
   TrackedRepo,
   RepoSwitch,
+  SwitchName,
   User,
   WhitelistRule,
   Job,
@@ -86,8 +89,8 @@ export interface Api {
     };
   };
   repos(): Promise<RepoName[]>;
-  /** Owners of the visible repos that are not storytold's, by repo name. */
-  repoOwners(): Promise<Record<string, string>>;
+  /** Each visible repo's owner and `owner/name` on GitHub, by repo key. */
+  repoOwners(): Promise<RepoNames>;
   /** Sends a browser error report; never throws, and sends nothing before the session's token is known. */
   reportError(report: WebErrorReport): Promise<void>;
   /** What needs attention on the instance. */
@@ -111,6 +114,8 @@ export interface Api {
     notesRead(repo: RepoName, number: number): Promise<{ read: number }>;
     /** The sender, or an operator, withdraws a message (its entry's `key`) whose work waits for a Task Runner. */
     withdraw(repo: RepoName, number: number, key: string): Promise<WithdrawReply>;
+    /** Moves the open decision `question` (the id the page showed) to the login `to`; see ReassignShape for who may. */
+    reassign(repo: RepoName, number: number, body: { question: number; to: string }): Promise<ReassignReply>;
     /** The work of the last 7 days: the task half of the Stats page. */
     stats(): Promise<StatsResponse>;
     /** Merges per day and the period's reviews, implementations and backlog change, for the last 7 or 30 days. */
@@ -119,7 +124,7 @@ export interface Api {
     statsCost(days: number): Promise<CostResponse>;
     /** Model calls per step per hour (24h) or day (7d). */
     statsRates(window: "24h" | "7d"): Promise<RatesResponse>;
-    /** Whether AutoCraft is healthy or stuck: capacity, flow of work, throughput, landing queues, other queues and service. */
+    /** Whether AutoCraft is healthy or stuck: capacity, flow of work, throughput, merge trains, other queues and service. */
     overview(): Promise<OverviewResponse>;
     /** The text a person typed for one or more items; the reply is what ran or what was understood, and the item's view. */
     request(body: RequestBody): Promise<RequestReply>;
@@ -142,18 +147,22 @@ export interface Api {
   };
   repoSwitch: {
     get(repo: RepoName): Promise<RepoSwitch>;
-    set(repo: RepoName, on: boolean): Promise<RepoSwitch>;
+    set(repo: RepoName, name: SwitchName, on: boolean): Promise<RepoSwitch>;
   };
-  /** Operator only: every org repo and whether it is tracked. */
+  /** Operators and maintainers read a repo's settings; the writes answer with the repo they changed, track and untrack with every repo. */
   repoAdmin: {
-    list(): Promise<TrackedRepo[]>;
+    settings(name: RepoName): Promise<TrackedRepo>;
     track(name: RepoName): Promise<TrackedRepo[]>;
     untrack(name: RepoName): Promise<TrackedRepo[]>;
     setOptionalCheck(name: RepoName, check: string, on: boolean): Promise<TrackedRepo>;
-    /** Approves Fix red main for the repo, or revokes it (TrackedRepo.mainFixing). */
-    approveMainFixing(name: RepoName, approved: boolean): Promise<TrackedRepo>;
     /** Switches one build feature for this repo. */
     setBuildFeature(name: RepoName, feature: BuildFeatureName, on: boolean): Promise<TrackedRepo>;
+    /** The repo's trusted users: GitHub users who may send only review, investigate and fix-up from comments. Whoever runs the repo. */
+    trustedUsers(name: RepoName): Promise<TrustedUser[]>;
+    /** Adds a GitHub login (resolved to its user id now) and returns the new list. */
+    addTrustedUser(name: RepoName, login: string): Promise<TrustedUser[]>;
+    /** Removes the entry of that GitHub user id. */
+    removeTrustedUser(name: RepoName, githubId: number): Promise<TrustedUser[]>;
   };
   /** Operator only: the model families each tier accepts, and the Jev switch. */
   inference: {
@@ -168,12 +177,16 @@ export interface Api {
     /** `answer`: the token's agent may also send commands, and it lasts 7 days. */
     create(label: string, answer?: boolean): Promise<McpTokenCreated>;
     revoke(id: number): Promise<McpTokens>;
+    /** Replaces a bearer token with a Cloudflare Access service token on the same credential; the old value stops working. */
+    replace(id: number): Promise<McpTokenCreated>;
   };
   /** The signed-in user's Task Runners in the user-local inference mode, and the device logins they approve. */
   runners: {
     list(): Promise<RunnersReply>;
     /** A login waiting for approval under this user code, or null when none is (404). */
     pending(code: string): Promise<PendingRunnerLogin | null>;
+    /** Adds a Task Runner (maintainers and operators); its credential is in the reply only. */
+    add(label: string, scopes: LoginScopes): Promise<RunnerAdded>;
     /**
      * `label`: the name the runner is listed under, when the user changed it; `scopes`: the ticks the user approved.
      * `otherMachine`: the user says they started the login on another machine; required when it came from another address
@@ -336,6 +349,13 @@ export interface Api {
   guidance: {
     /** The visible repos that have guidance, and the prompts that receive it. */
     list(): Promise<PromptGuidanceList>;
+    get(repo: RepoName): Promise<RepoGuidance>;
+    check(repo: RepoName, body: PromptSaveBody): Promise<PromptCheckReply>;
+    save(repo: RepoName, body: PromptSaveBody): Promise<PromptSaveReply>;
+    rollback(repo: RepoName, body: { rev: number; note: string }): Promise<PromptSaveReply>;
+  };
+  /** Each repository's review instructions, added to its review prompts only; reads and writes as for guidance. */
+  reviewInstructions: {
     get(repo: RepoName): Promise<RepoGuidance>;
     check(repo: RepoName, body: PromptSaveBody): Promise<PromptCheckReply>;
     save(repo: RepoName, body: PromptSaveBody): Promise<PromptSaveReply>;

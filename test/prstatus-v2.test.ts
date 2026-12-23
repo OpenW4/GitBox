@@ -170,3 +170,12 @@ test("a listed part the filing does not file carries no follow-up tag: a low-sev
   assert.ok(!tagged(2), text);
   assert.ok(!tagged(3), text);
 });
+
+test("the status comment names a person's merge approval with its time and surface, and not the automatic rule's", () => {
+  const people = { ...base.people, approval: { at: "2026-12-21T10:34:56.000Z", via: "dashboard" as const } };
+  const line = statusText({ ...base, people }, o).line;
+  assert.match(line, /^Approved for merge by @ann at 2026-12-21 10:34 UTC via AutoCraft\.$/m);
+  assert.match(line, /^Started by ann\.$/m);
+  const rule = statusText({ ...base, people: { ...people, startedBy: "automatic merge rule", approvedBy: "automatic merge rule", approval: { at: people.approval.at, via: "auto" } } }, o).line;
+  assert.doesNotMatch(rule, /Approved for merge/);
+});

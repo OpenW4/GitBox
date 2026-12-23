@@ -56,7 +56,7 @@ function fake(w: World, reply: (input: GroomInput) => GroomReply, o: { querier?:
   const exec: Exec = async (_cmd, args, opts) => {
     if (args[0] === "issue" && args[1] === "comment") {
       comments.push({ number: Number(args[2]), body: String((opts as { input?: string } | undefined)?.input ?? "") });
-      return { code: 0, stdout: `https://github.com/storytold/app/issues/${args[2]}#issuecomment-1\n`, stderr: "" };
+      return { code: 0, stdout: `https://github.com/home-org/app/issues/${args[2]}#issuecomment-1\n`, stderr: "" };
     }
     return { code: 0, stdout: "", stderr: "" };
   };

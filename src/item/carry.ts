@@ -23,7 +23,7 @@ import { ownPrSelect } from "../github/adopt.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
 import { exec as realExec, failReason, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../mirror.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { ghNameOf, ghRepo, ownerOf, slugOf } from "../owners.ts";
 import { emit } from "./events.ts";
 
 type CarryEffect = Extract<Effect, { kind: "carry-pr" }>;
@@ -312,7 +312,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
   const gitOf = async (repo: string, head: string, item: ItemKey): Promise<Git> => {
     const git = new Git(run, root, repo);
     await git.init();
-    if (!(await git.fetchCommit(ownerOf(repo), repo, head))) throw new InfraError("github", `${itemId(item)}: the head ${short(head)} could not be fetched`);
+    if (!(await git.fetchCommit(ownerOf(repo), ghNameOf(repo), head))) throw new InfraError("github", `${itemId(item)}: the head ${short(head)} could not be fetched`);
     return git;
   };
   const list = async (db: Db, item: ItemKey, branch: string): Promise<{ pr: CarryOpened; head: string }[]> => {
@@ -341,7 +341,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       // A failed fetch or git read is retried; only a head with no merge base with the default branch is the head's own.
       let mainHead: string;
       try {
-        mainHead = await git.fetchBase(ownerOf(repo), repo, main);
+        mainHead = await git.fetchBase(ownerOf(repo), ghNameOf(repo), main);
       } catch (x) {
         throw x instanceof InfraError ? x : new InfraError("github", `${itemId(item)}: ${main} could not be fetched: ${x instanceof Error ? x.message : String(x)}`);
       }
@@ -386,7 +386,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       const has = async () => !!(await loadItems(db, [pr], "pr")).get(itemId(pr))?.head_oid;
       if (await has()) return true;
       const sentAt = new Date();
-      const data = await querier().query(ONE_QUERY, { owner: ownerOf(pr.repo), name: pr.repo, number: pr.number }) as { repository?: { issueOrPullRequest?: Parameters<typeof writeItemNode>[2] } };
+      const data = await querier().query(ONE_QUERY, { ...ghRepo(pr.repo), number: pr.number }) as { repository?: { issueOrPullRequest?: Parameters<typeof writeItemNode>[2] } };
       await writeItemNode(db, pr.repo, data.repository?.issueOrPullRequest, sentAt);
       return await has();
     },

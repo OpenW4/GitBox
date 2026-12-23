@@ -2,10 +2,14 @@
 // CI calls (setting `build_gate_workflow`) and the extra read-only checkouts that gate gives every offline step (setting
 // `build_ext_checkouts`). Each checkout names a repo, where its commit comes from (a gate input, or a file at the task's
 // base commit), the absolute path it is mounted at, and the env vars that name that dir and say the steps must find it.
+import { ALLOCATED_KEY, OWNER } from "../owners.ts";
 
 /** One extra checkout of the gate, as an operator configures it. */
 export type ExtCheckout = {
-  /** Repo name, resolved to `owner/name` through the owners the task carries. */
+  /**
+   * The repo: as the setting holds it, `owner/name` or a bare name of the home owner's repo; in the configuration a task or
+   * workspace gets (src/build/gate-settings.ts gateConfig), its key, resolved to `owner/name` through the slugs the task carries.
+   */
   repo: string;
   /** The gate input holding the commit; a value that is not a full commit id fails the task. */
   refInput?: string;
@@ -35,6 +39,11 @@ export type CheckoutRef = { repo: string; ref: string | null; mount: string };
 export const MAX_CHECKOUTS = 8;
 const SHA = /^[0-9a-f]{40}$/;
 const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+/** A checkout's repo: `owner/name`, a bare name, or a repo key. */
+const isCheckoutRepo = (s: string): boolean => {
+  const i = s.indexOf("/");
+  return i < 0 ? REPO_NAME.test(s) || ALLOCATED_KEY.test(s) : OWNER.test(s.slice(0, i)) && REPO_NAME.test(s.slice(i + 1));
+};
 const INPUT = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}$/;
 const FILE = /^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(\/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,9}$/;
 const ENV = /^[A-Z][A-Z0-9_]{0,63}$/;
@@ -69,7 +78,8 @@ export function parseExtCheckouts(v: unknown): ExtCheckout[] {
       if (typeof s !== "string" || !re.test(s)) throw new Error(`${at}: ${k} must be ${what}`);
       return s;
     };
-    const repo = str("repo", REPO_NAME, "a repo name (no owner)")!;
+    if (typeof o.repo !== "string" || !isCheckoutRepo(o.repo)) throw new Error(`${at}: repo must be a repo, written owner/name or as a bare name of the home owner's`);
+    const repo = o.repo;
     const refInput = str("refInput", INPUT, "a gate input name", true);
     const refFile = str("refFile", FILE, "a relative file path", true);
     if ((refInput === undefined) === (refFile === undefined)) throw new Error(`${at}: give one of refInput and refFile`);
@@ -128,7 +138,7 @@ export function checkoutsOf(o: Record<string, unknown>): CheckoutRef[] | undefin
     if (!Array.isArray(v) || v.length > MAX_CHECKOUTS) return undefined;
     const out: CheckoutRef[] = [];
     for (const x of v as Record<string, unknown>[]) {
-      if (!x || typeof x !== "object" || typeof x.repo !== "string" || !REPO_NAME.test(x.repo)) return undefined;
+      if (!x || typeof x !== "object" || typeof x.repo !== "string" || !isCheckoutRepo(x.repo)) return undefined;
       const ref = x.ref === null || x.ref === undefined ? null : typeof x.ref === "string" && SHA.test(x.ref) ? x.ref : undefined;
       const mount = x.mount === undefined ? `/${x.repo}` : typeof x.mount === "string" && isMount(x.mount) ? x.mount : undefined;
       if (ref === undefined || mount === undefined) return undefined;

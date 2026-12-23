@@ -16,19 +16,19 @@ const lock = (sources: string[]) => sources.map((s, i) => `[[package]]\nname = "
 test("derived git allowlist: new default-branch git sources of allowed owners reach the mirror, others do not", async () => {
   const db = await connectDb(":memory:");
   await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('tool', 1), ('gone', 1), ('folder', 1);
-    INSERT INTO repos (name, owner, visibility) VALUES ('app', 'storytold', 'public'), ('tool', 'storytold', 'private'), ('gone', 'storytold', 'public'), ('folder', 'storytold', 'public')`);
+    INSERT INTO repos (name, owner, visibility) VALUES ('app', 'home-org', 'public'), ('tool', 'home-org', 'private'), ('gone', 'home-org', 'public'), ('folder', 'home-org', 'public')`);
   const locks: Record<string, string> = {
     app: lock([
-      "git+https://github.com/storytold/harfbuzz?branch=main#0123456789abcdef",
+      "git+https://github.com/home-org/harfbuzz?branch=main#0123456789abcdef",
       "git+https://github.com/Listed-Org/widgets.git?rev=abc#abc",
       "git+https://github.com/outsider/payload?branch=main#fedcba",
-      "git+https://github.com/storytold/secret-dep?branch=main#1",
-      "git+https://gitlab.com/storytold/elsewhere#123",
+      "git+https://github.com/home-org/secret-dep?branch=main#1",
+      "git+https://gitlab.com/home-org/elsewhere#123",
       "registry+https://github.com/rust-lang/crates.io-index",
     ]),
-    tool: lock(["git+https://github.com/storytold/tool?branch=main#1"]),
+    tool: lock(["git+https://github.com/home-org/tool?branch=main#1"]),
   };
-  const visibility: Record<string, string> = { "storytold/secret-dep": "PRIVATE" };
+  const visibility: Record<string, string> = { "home-org/secret-dep": "PRIVATE" };
   let reads = 0;
   const client: Querier = {
     spent: 0, remaining: null,
@@ -61,7 +61,7 @@ test("derived git allowlist: new default-branch git sources of allowed owners re
   assert.ok(lines.some((l) => /folder@f1: Cargo\.lock is a tree, not a file/.test(l)), "a Cargo.lock that is not a file gets its own note");
 
   const maps = new Map<string, KConfigMap>([
-    ["crate-mirror-git-allowlist", { metadata: { name: "crate-mirror-git-allowlist" }, data: { "allowlist.txt": "storytold/craft-libs\nlisted-org/base\n" } }],
+    ["crate-mirror-git-allowlist", { metadata: { name: "crate-mirror-git-allowlist" }, data: { "allowlist.txt": "home-org/craft-libs\nlisted-org/base\n" } }],
     ["crate-mirror-git-derived", { metadata: { name: "crate-mirror-git-derived" }, data: { "allowlist.txt": "" } }],
   ]);
   const writer = new MirrorAllowlistWriter({
@@ -76,14 +76,14 @@ test("derived git allowlist: new default-branch git sources of allowed owners re
   writeFileSync(staticFile, maps.get("crate-mirror-git-allowlist")!.data!["allowlist.txt"]!);
   writeFileSync(derivedFile, maps.get("crate-mirror-git-derived")!.data!["allowlist.txt"]!);
   const served = readAllowlist(staticFile, undefined, () => {}, derivedFile)!;
-  assert.ok(served.has("storytold/harfbuzz"), "a tracked owner's new git source is served, although another repo in the same query could not be read");
-  assert.ok(!served.has("storytold/secret-dep"), "an untracked source GitHub shows as private is not served");
+  assert.ok(served.has("home-org/harfbuzz"), "a tracked owner's new git source is served, although another repo in the same query could not be read");
+  assert.ok(!served.has("home-org/secret-dep"), "an untracked source GitHub shows as private is not served");
   assert.ok(served.has("listed-org/widgets"), "a hand-listed owner's new git source is served");
   assert.ok(!served.has("outsider/payload"), "an unlisted owner's git source is not");
-  assert.ok(!served.has("storytold/elsewhere"), "only github.com sources count");
-  assert.ok(!served.has("storytold/tool"), "a tracked private repo is not served: the mirror fetches without credentials");
-  assert.ok(served.has("storytold/craft-libs"), "the hand-kept list stays");
-  assert.deepEqual([...readAllowlist(staticFile, undefined, () => {}, join(dir, "absent.txt"))!].sort(), ["listed-org/base", "storytold/craft-libs"], "a missing derived file is an empty list");
+  assert.ok(!served.has("home-org/elsewhere"), "only github.com sources count");
+  assert.ok(!served.has("home-org/tool"), "a tracked private repo is not served: the mirror fetches without credentials");
+  assert.ok(served.has("home-org/craft-libs"), "the hand-kept list stays");
+  assert.deepEqual([...readAllowlist(staticFile, undefined, () => {}, join(dir, "absent.txt"))!].sort(), ["home-org/craft-libs", "listed-org/base"], "a missing derived file is an empty list");
 });
 
 test("the mirror holds the heads of the PRs open items pin, also once merged, and a fork's only once a person started it", async () => {

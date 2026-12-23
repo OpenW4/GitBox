@@ -38,7 +38,7 @@ test("a chores round costs a fixed amount, however many repos it covers", async 
     await db.run(db.k.insertInto("settings").values({ key: "core_v2", value: "1" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "1" })));
     await saveSyncState(db, { releases_polled_at: now.toISOString() });
     // One open PR per repo whose activity was never read.
-    await db.run(db.k.insertInto("items").values(repos.map((repo, i) => ({ repo, number: 1, kind: "pr", state: "OPEN", title: "t", head_oid: sha("e", i), head_ref: "f", head_repo: `storytold/${repo}`, body: "", updated_at: ago(5) }))));
+    await db.run(db.k.insertInto("items").values(repos.map((repo, i) => ({ repo, number: 1, kind: "pr", state: "OPEN", title: "t", head_oid: sha("e", i), head_ref: "f", head_repo: `home-org/${repo}`, body: "", updated_at: ago(5) }))));
     // Every third repo's next tip ends red; its failures are already read, so no log is fetched.
     const red = (i: number) => i % 3 === 0;
     await db.run(db.k.insertInto("main_ci_failures").values(repos.flatMap((repo, i) => (red(i) ? [{ repo, head_sha: sha("b", i), state: "read", keys: "{}", reason: null, read_at: ago(1) }] : []))));

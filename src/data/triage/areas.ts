@@ -8,6 +8,7 @@ import { loadTrackedRepos } from "../control/repos.ts";
 import "../mirror/fragments.ts"; // registers the key source `mirror.openItems`
 import { areaDueRows, openTitleRows, unassignedSampleRows } from "./cross.ts";
 import type { Area, AreaDue, AreaEdit, AreaList, AreaOverview, AreaProposal, AreaVersion, AskedList, ItemArea, ItemAreaPut, ProposalArea, RefKey, SampleItem } from "./types.ts";
+import { shownRepo } from "../../owners.ts";
 
 export class AreaError extends Error {}
 
@@ -189,7 +190,7 @@ export function applyAreaEdit(current: readonly Area[], edit: AreaEdit): { areas
  * `db.write`, bounded by the list size. Returns the version. `audit` records an `areas-edit` row in the same transaction.
  */
 export async function editAreas(db: Db, repo: string, edit: AreaEdit, by: string | null, o: { audit?: boolean } = {}): Promise<number> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new AreaError(`${repo} is not tracked`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new AreaError(`${shownRepo(repo)} is not tracked`);
   const q = queryDb(db), k = q.k as any;
   return await db.write(async () => {
     const cur = (await q.get(k.selectFrom("area_lists").select(["version", "areas"]).where("repo", "=", repo).orderBy("version", "desc").limit(1))) as { version: number | string; areas: string } | undefined;

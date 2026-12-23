@@ -1,6 +1,8 @@
-// Pair input and reply handling for the duplicate checks. Pure: no I/O, no Node
-// imports, because the prompt registry (shared with the web mockup) imports it.
+// Pair input and reply handling for the duplicate checks. No I/O but the in-process owners cache, because the prompt registry
+// (shared with the web mockup) imports it.
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { answerRef } from "../classify/parse.ts";
+import { shownRepo } from "../owners.ts";
 
 export const PAIR_BODY_LIMIT = 2000;
 /** Jev's yes-probability at or above this makes a pair a duplicate; at or below 1 minus this, distinct. */
@@ -20,7 +22,7 @@ export type DupePair = { ref: string; repo: string; a: PairItem; b: PairItem };
 const itemView = (i: PairItem) => ({ ref: `#${i.number}`, kind: i.kind === "pr" ? "pull request" : "issue", state: i.state.toLowerCase(), title: i.title, body: (i.body ?? "").slice(0, PAIR_BODY_LIMIT) });
 
 /** What the models see of a pair. */
-export const pairView = (p: DupePair): Record<string, unknown> => ({ ref: p.ref, first: itemView(p.a), second: itemView(p.b) });
+export const pairView = (p: DupePair): Record<string, unknown> => ({ ref: pairRef(shownRepo(p.repo), p.a.number, p.b.number), first: itemView(p.a), second: itemView(p.b) });
 
 /** Most candidates one Jev request carries; a longer list is split over several requests. */
 export const MAX_ASK_CANDIDATES = 5;
@@ -69,7 +71,7 @@ export function parsePairReply(text: string, refs: string[]): { answers: PairAns
   if (Array.isArray(arr)) {
     for (const o of arr as Record<string, unknown>[]) {
       if (!o || typeof o !== "object") continue;
-      const ref = String(o.ref ?? "");
+      const ref = answerRef(o.ref);
       if (!refs.includes(ref) || seen.has(ref) || !(VERDICTS as readonly unknown[]).includes(o.verdict)) continue;
       seen.add(ref);
       answers.push({ ref, verdict: o.verdict as PairVerdict, reason: String(o.reason ?? "").slice(0, 200) });

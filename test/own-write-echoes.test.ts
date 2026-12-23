@@ -95,7 +95,7 @@ test("a status comment AutoCraft posted and then edited queues no re-read when i
     const row = await ensureItemRow(db, item, "pr", AT);
     assert.ok(await writeItemRow(db, { ...row, state: "working", goal: "review", started: { login: "maint", at: AT, via: "github" } }, row.version));
     // GitHub: the PR is at 09:00; the comment is posted at 09:05, which moves the PR's update time to it.
-    const comment = (body: string) => ({ id: 77, node_id: "IC_77", body, created_at: "2026-12-01T09:05:00Z", html_url: "https://github.com/storytold/app/pull/1#issuecomment-77", author_association: "NONE", user: { login: BOT, type: "Bot" } });
+    const comment = (body: string) => ({ id: 77, node_id: "IC_77", body, created_at: "2026-12-01T09:05:00Z", html_url: "https://github.com/home-org/app/pull/1#issuecomment-77", author_association: "NONE", user: { login: BOT, type: "Bot" } });
     const exec: Exec = async (_cmd, args, opts) => {
       if (args.includes(".updated_at")) return { code: 0, stdout: "2026-12-01T09:00:00Z\n", stderr: "" };
       return { code: 0, stdout: JSON.stringify(comment(opts?.input ?? "")), stderr: "" };

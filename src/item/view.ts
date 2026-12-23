@@ -335,6 +335,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
     people: {
       startedBy: row.started?.login ?? null,
       approvedBy: row.approved?.login ?? null,
+      ...(row.approved ? { approval: { at: row.approved.at, via: row.approved.via } } : {}),
       heldBy: row.parked?.kind === "hold" ? row.parked.by : null,
       answeredBy: answered?.actor ?? null,
     },
@@ -345,6 +346,7 @@ export function viewOf(o: { row: ItemRow; question: Question | null; task: Task 
       ...(planned && planQuestion(question) ? { planFeedback: true as const } : {}),
     } : null,
     parts: shownParts(row.parts, open, o.description ?? null),
+    ...(row.outsideLeft && { outsideLeft: row.outsideLeft }),
     task: task ? { id: task.id, kind: task.kind, scope: task.scope, runner: o.runner, since: task.createdAt } : null,
     queue: o.queue,
     wait: o.wait ?? null,

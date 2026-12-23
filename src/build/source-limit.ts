@@ -5,6 +5,7 @@
 // item waits on `paused` `source-size:<repo>` until the limit covers the source or the head moves (src/item/next.ts queuedHold).
 import type { Db } from "../db/index.ts";
 import { loadTrackedRepos, readConfig, REPO_SETTINGS, saveSettings, settingKey, SETTINGS, sourceLimitChanged, SOURCE_MAX_MIB_MAX } from "../data/control/index.ts";
+import { shownRepo } from "../owners.ts";
 
 const MIB = 1024 ** 2;
 const mib = (bytes: number): string => `${Math.round((bytes / MIB) * 10) / 10}`;
@@ -75,7 +76,7 @@ export async function setSourceMaxMib(db: Db, repo: string | null, mib: number |
   if (mib !== null && !(Number.isInteger(mib) && mib >= 1 && mib <= SOURCE_MAX_MIB_MAX)) throw new Error(`the source size limit is a whole number of MiB from 1 to ${SOURCE_MAX_MIB_MAX}`);
   const key = repo === null ? SETTINGS.sourceMaxMib.name : REPO_SETTINGS.sourceMaxMib.name;
   const tracked = await loadTrackedRepos(db, repo === null ? undefined : [repo]);
-  if (repo !== null && !tracked.has(repo)) throw new Error(`${repo} is not a tracked repo`);
+  if (repo !== null && !tracked.has(repo)) throw new Error(`${shownRepo(repo)} is not a tracked repo`);
   await saveSettings(db, [{ key, ...(repo !== null && { repo }), value: mib === null ? null : String(mib) }], by, { action: "source-max-mib", target: repo ?? "builds", details: { mib } });
   await sourceLimitChanged(db, [...tracked.keys()]);
   if (repo !== null) return await sourceLimit(db, repo);

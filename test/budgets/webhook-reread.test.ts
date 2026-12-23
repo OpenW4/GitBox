@@ -22,7 +22,7 @@ const TRIPS_PER_BATCH = 6;
 
 /** An open issue as GitHub's item query returns it. */
 const issue = (number: number) => ({
-  __typename: "Issue", repository: { name: "a", owner: { login: "storytold" } }, number, title: "t", body: "", url: "u", author: { login: "x" },
+  __typename: "Issue", repository: { name: "a", owner: { login: "home-org" } }, number, title: "t", body: "", url: "u", author: { login: "x" },
   authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:00:00Z", closedAt: null, state: "OPEN",
   labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null, comments: { nodes: [] },
 });

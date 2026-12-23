@@ -68,11 +68,12 @@ export async function saveFilingRepo(db: Db, row: { owner: string; name: string;
   });
 }
 
-/** `DELETE ... RETURNING` (the name matches without case) plus the `discord-filing-remove` audit row; null when no row matched. */
-export async function removeFilingRepo(db: Db, by: string, name: string): Promise<FilingRepo | null> {
+/** `DELETE ... RETURNING` (owner and name match without case) plus the `discord-filing-remove` audit row; null when no row matched. */
+export async function removeFilingRepo(db: Db, by: string, owner: string, name: string): Promise<FilingRepo | null> {
   const q = queryDb(db);
   return await db.write(async () => {
-    const row = await q.get(q.k.deleteFrom("main.discord_filing_repos").where((eb) => eb(eb.fn("lower", ["name"]), "=", name.toLowerCase())).returning(FILING_COLS));
+    const row = await q.get(q.k.deleteFrom("main.discord_filing_repos")
+      .where((eb) => eb.and([eb(eb.fn("lower", ["owner"]), "=", owner.toLowerCase()), eb(eb.fn("lower", ["name"]), "=", name.toLowerCase())])).returning(FILING_COLS));
     if (!row) return null;
     await addAudit(db, [{ login: by, action: "discord-filing-remove", target: row.name, details: { owner: row.owner } }]);
     return filingOf(row);

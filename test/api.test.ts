@@ -16,6 +16,7 @@ import { toBlob } from "../src/embed/store.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
 import { putRepos } from "./helpers/repos.ts";
+import { knownSlug } from "../src/owners.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "api-test-"));
@@ -131,6 +132,12 @@ describe("api", () => {
     assert.equal((await (await signedIn("maint")).get<User>("/api/me")).role, "maintainer");
     const page = await boss.get<{ title: string; author: string | null; state: string; history: unknown[] }>("/api/v2/items/photocraft/1");
     assert.deepEqual([page.title, page.author], ["Add wave filter", "alice"]);
+    // The web app sends a repo as `owner/name` path segments; a proxy that decodes `owner%2Fname` sends the same.
+    const slug = knownSlug("photocraft");
+    assert.ok(slug);
+    for (const repo of [slug, encodeURIComponent(slug)]) {
+      assert.equal((await boss.get<{ title: string }>(`/api/v2/items/${repo}/1`)).title, "Add wave filter", repo);
+    }
     assert.equal((await boss.req("GET", "/api/v2/items/photocraft/4")).status, 404, "an item the core has no row of");
     assert.equal((await boss.req("GET", "/api/v2/items/untracked-repo/6")).status, 404);
     const byRef = await boss.get<SearchHit[]>("/api/search?q=photocraft%231");

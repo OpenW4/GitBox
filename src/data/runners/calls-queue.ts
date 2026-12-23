@@ -203,7 +203,7 @@ export type BoundCallRefusal = { why: "stopped" } | { why: "not-live" } | { why:
  * holds its call from the statement that queued it, and a resumed run takes it back from there. The call's claim level is read in
  * the same statement from its first item (claimLevelExpr), so a weight set a moment before counts.
  */
-export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { runId: number; locks: readonly string[]; liveStates: readonly string[] }, now: number = Date.now()): Promise<{ id: number } | { refused: BoundCallRefusal }> {
+export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { runId: number; locks: readonly string[]; liveStates: readonly string[]; turnState?: string }, now: number = Date.now()): Promise<{ id: number } | { refused: BoundCallRefusal }> {
   const workspaceId = c.workspaceId;
   if (c.forLogin === undefined || workspaceId === undefined) throw new Error("enqueueBoundCall: the call needs forLogin and workspaceId");
   const q = queryDb(db);
@@ -248,7 +248,7 @@ export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { r
       ).returning("id"))
       .with("it", (kk: any) => kk.insertInto("main.remote_call_items").columns(["call_id", "pos", "repo", "number"]).expression(kk.selectFrom("ins").innerJoin(x, (j: any) => j.onTrue()).select(["ins.id", "x.pos", "x.repo", "x.number"])))
       .with("b", (kk: any) => kk.updateTable("main.workspaces").from("ins").set((eb: Eb) => ({ remote_call_id: eb.ref("ins.id"), updated_at: iso })).where("main.workspaces.id", "=", workspaceId))
-      .with("n", (kk: any) => kk.updateTable("main.task_runs").from("ins").set((eb: Eb) => ({ call_id: eb.cast("ins.id", "text"), first_call_id: eb.fn.coalesce("first_call_id", eb.cast("ins.id", "text")) })).where("main.task_runs.id", "=", o.runId).where("main.task_runs.ended_at", "is", null))
+      .with("n", (kk: any) => kk.updateTable("main.task_runs").from("ins").set((eb: Eb) => ({ call_id: eb.cast("ins.id", "text"), first_call_id: eb.fn.coalesce("first_call_id", eb.cast("ins.id", "text")), ...(o.turnState !== undefined && { turn_state: o.turnState }) })).where("main.task_runs.id", "=", o.runId).where("main.task_runs.ended_at", "is", null))
       .selectFrom("chk").select(() => [k.selectFrom("ins").select("ins.id").as("id"), "chk.task_state", "chk.live", "chk.other_id", "chk.other_state"]);
     const [r] = await q.batch([stmt], { locks: o.locks });
     const got = r!.rows[0] as { id: unknown; task_state: string | null; live: unknown; other_id: unknown; other_state: string | null };
@@ -264,7 +264,7 @@ export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { r
     const id = Number(ins!.id);
     if (c.items.length) await q.run(q.k.insertInto("main.remote_call_items").values(c.items.map((it, pos) => ({ call_id: id, pos, repo: it.repo, number: it.number }))));
     await q.run(q.k.updateTable("main.workspaces").set({ remote_call_id: id, updated_at: iso }).where("id", "=", workspaceId));
-    await q.run(q.k.updateTable("main.task_runs").set((eb) => ({ call_id: String(id), first_call_id: eb.fn.coalesce("first_call_id", eb.val(String(id))) })).where("id", "=", o.runId).where("ended_at", "is", null));
+    await q.run(q.k.updateTable("main.task_runs").set((eb) => ({ call_id: String(id), first_call_id: eb.fn.coalesce("first_call_id", eb.val(String(id))), ...(o.turnState !== undefined && { turn_state: o.turnState }) })).where("id", "=", o.runId).where("ended_at", "is", null));
     return { id };
   });
   return "refused" in out ? out : { id: queued(db, c, out.id) };

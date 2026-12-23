@@ -45,6 +45,26 @@ export async function loadSessionParents(db: Db, ids: number[], nowMs: number): 
   }]));
 }
 
+/**
+ * What follow-up `callId` of call `parentId` takes its own share of its harness session's totals from (src/remote/calls.ts
+ * ownUsage): the parent's session and stored usage, the tokens and cost the follow-up's earlier attempts counted on their runs (all
+ * but `runId`, the attempt now ending), and the harness of the follow-up's lease. Null when the parent is gone. 1 statement.
+ */
+export async function loadSessionBase(db: Db, parentId: number, callId: number, runId: number | null): Promise<{ sessionId: string | null; usage: string | null; harness: string | null; earlier: { input: number; output: number; cacheRead: number; cacheWrite: number }; earlierCost: number } | null> {
+  const q = queryDb(db);
+  const sum = (eb: any, col: string) => eb.selectFrom("main.agent_runs as a").select((e: any) => e.fn.coalesce(e.fn.sum(`a.${col}`), e.lit(0)).as("s"))
+    .where("a.call_id", "=", callId).$if(runId !== null, (b: any) => b.where("a.id", "!=", runId));
+  const r = await q.get(q.k.selectFrom("main.remote_calls as p").select((eb) => ["p.session_id", "p.usage",
+    eb.selectFrom("main.remote_calls as c").select("c.harness").where("c.id", "=", callId).as("harness"),
+    sum(eb, "input_tokens").as("input"), sum(eb, "output_tokens").as("output"), sum(eb, "cache_read_tokens").as("cache_read"), sum(eb, "cache_write_tokens").as("cache_write"), sum(eb, "cost_usd").as("cost")]).where("p.id", "=", parentId), { label: "runners.loadSessionBase" });
+  if (!r) return null;
+  const n = (v: unknown): number => Number(v ?? 0) || 0;
+  return {
+    sessionId: r.session_id, usage: r.usage, harness: (r.harness as string | null) ?? null,
+    earlier: { input: n(r.input), output: n(r.output), cacheRead: n(r.cache_read), cacheWrite: n(r.cache_write) }, earlierCost: n(r.cost),
+  };
+}
+
 /** The prompt version and system prompt a call was queued with, or null; `alone` because the bundle holds the whole stdin. */
 export async function loadCallPrompt(db: Db, id: number): Promise<{ promptVersion: string; system: string | null } | null> {
   const q = queryDb(db);

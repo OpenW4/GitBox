@@ -18,6 +18,8 @@ const EXEMPT: Record<string, string> = {
   "POST /api/build/features": "operator-only parts: instance-wide features, PR build scope and daily cap; the per-repo part is set_build_feature",
   // A credential cannot approve, refuse or widen another one: a Task Runner's device login and its scopes are confirmed in the browser.
   "POST /api/runners/approve": "browser only: approving a Task Runner's device login",
+  "POST /api/runners/add": "browser only: a new Task Runner's credential is shown once, to the person",
+  "POST /api/mcp/tokens/replace": "browser only: the replacing service token is shown once, to the person, who puts it in their agent",
   "POST /api/runners/deny": "browser only: refusing a Task Runner's device login",
   "POST /api/runners/scopes": "browser only: what a Task Runner credential may do",
   // Linking a Discord account to the GitHub login is an identity step of the signed-in user.

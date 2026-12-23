@@ -8,7 +8,8 @@ import { loadItems } from "../data/mirror/index.ts";
 import { loadItemRows } from "../data/item/index.ts";
 import { liveTasksMany, triesAtMany } from "../data/task/index.ts";
 import { isSessionEnvProblem } from "../build/envs.ts";
-import { loadTrackedRepos, loadTrips, readConfig } from "../data/control/index.ts";
+import { loadTrackedRepos, loadTrips, readConfig, repoGates } from "../data/control/index.ts";
+import type { RepoGates } from "../core/scope.ts";
 import { loadEnvs } from "../data/build/index.ts";
 import { loadQuiet } from "../data/security/index.ts";
 import { aheadFor, type AheadView } from "../runner/core-route.ts";
@@ -21,7 +22,7 @@ import { redMainHead } from "./red-main.ts";
  * What next() (queuedHold) checks before the pod and the runner of a queued task, read for the item: its live tasks, the pipeline
  * and repo switches, the active trips and its tries.
  */
-type Holds = { live: readonly Task[]; pipelineOn: boolean; repoOn: boolean; trips: ReadonlySet<string>; tries: Partial<Record<TriesKey, Tries>> };
+type Holds = { live: readonly Task[]; /** The repo's AutoCraft Enabled switch; absent: on. */ enabled?: boolean; pipelineOn: boolean; gates: RepoGates; trips: ReadonlySet<string>; tries: Partial<Record<TriesKey, Tries>> };
 
 /**
  * What a woken item's wait depends on, read for its key alone (readWaitState):
@@ -33,7 +34,8 @@ type Holds = { live: readonly Task[]; pipelineOn: boolean; repoOn: boolean; trip
  * - `infra`: whether the layer's check passes, whether it has a stored check, the newest release of new code, and on the pod and
  *   workspace layers the session environment's stalled volume provisioner and whether the pool is misconfigured; and the holds
  *   next() checks before it (Holds).
- * - `paused`: the pipeline switch, the repo's switch, the active trips, and whether its branch is a red-main branch.
+ * - `paused`: the repo's AutoCraft Enabled switch, the pipeline switch, the repo's switches as gates, the active trips, and whether
+ *   its branch is a red-main branch.
  * - `access`: nothing; no access wait holds (waitHolds).
  */
 export type WaitState =
@@ -41,7 +43,7 @@ export type WaitState =
   | ({ kind: "pod"; pods: PodFacts } & Holds)
   | ({ kind: "runner"; ahead: AheadView; quiet: boolean; redBranch: boolean; pods: PodFacts } & Holds)
   | ({ kind: "infra"; healthy: boolean; checked: boolean; releasedAt: string | null; volumes?: string; misconfigured?: string } & Holds)
-  | { kind: "paused"; pipelineOn: boolean; repoOn: boolean; trips: ReadonlySet<string>; redBranch: boolean }
+  | { kind: "paused"; enabled?: boolean; pipelineOn: boolean; gates: RepoGates; trips: ReadonlySet<string>; redBranch: boolean }
   | { kind: "access" };
 
 /** `<repo>#<n>` as an item; null for any other ref (a batch). */
@@ -86,10 +88,10 @@ export function waitReads(db: Db, keyed: readonly { item: ItemKey; on: RecheckKe
       return { item, head: row?.kind === "pr" ? m.get(itemId(item))?.head_oid ?? null : null, since: row?.triesSince ?? null };
     }), h.releasedAt ?? null);
   });
-  /** The pipeline switch, the item's repo switch and the active trips. */
-  const switches = async (item: ItemKey): Promise<Pick<Holds, "pipelineOn" | "repoOn" | "trips">> => {
+  /** The item's repo AutoCraft Enabled switch, the pipeline switch, the item's repo switches as gates and the active trips. */
+  const switches = async (item: ItemKey): Promise<Pick<Holds, "enabled" | "pipelineOn" | "gates" | "trips">> => {
     const [c, t, tr] = await Promise.all([cfg(), tracked(), trips()]);
-    return { pipelineOn: c.pipelineEnabled, repoOn: t.get(item.repo)?.on ?? false, trips: new Set(tr.keys()) };
+    return { enabled: t.get(item.repo)?.enabled !== false, pipelineOn: c.pipelineEnabled, gates: repoGates(t.get(item.repo)), trips: new Set(tr.keys()) };
   };
   return {
     pool: once(() => loadPool(db, nowMs)),
@@ -231,8 +233,8 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
     case "paused": {
       if (state.kind !== "paused" || state.redBranch) return false;
       const d = w.detail;
-      if ((d.by !== "switch" && d.by !== "breaker") || d.step === undefined) return false;
-      const pauses = pausesOf({ row, repo: row.item.repo, repoOn: state.repoOn, pipelineOn: state.pipelineOn, trips: state.trips, mergeLimit: null });
+      if ((d.by !== "switch" && d.by !== "breaker" && d.by !== "disabled") || d.step === undefined) return false;
+      const pauses = pausesOf({ row, repo: row.item.repo, enabled: state.enabled, gates: state.gates, pipelineOn: state.pipelineOn, trips: state.trips, mergeLimit: null });
       const p = pauses[d.step as TaskKind | "merge"];
       return !!p && p.ref === w.ref && p.by === d.by;
     }
@@ -246,7 +248,7 @@ export function waitHolds(row: ItemRow, on: RecheckKey, state: WaitState | null,
  * toolchain image lacks.
  */
 function pausedOrHeld(row: ItemRow, task: Task, h: Holds): boolean {
-  if (pausesOf({ row, repo: row.item.repo, repoOn: h.repoOn, pipelineOn: h.pipelineOn, trips: h.trips, mergeLimit: null })[task.kind]) return true;
+  if (pausesOf({ row, repo: row.item.repo, enabled: h.enabled, gates: h.gates, pipelineOn: h.pipelineOn, trips: h.trips, mergeLimit: null })[task.kind]) return true;
   return Object.values(h.tries).some((t) => t && (t.lastSource || t.lastClone || t.lastPackages));
 }
 

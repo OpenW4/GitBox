@@ -18,7 +18,7 @@ import { ownPrSelect } from "../github/adopt.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
 import { exec as realExec, fixupDir, Git, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, ONE_QUERY, writeItemNode, type Querier } from "../mirror.ts";
-import { ownerOf, slugOf } from "../owners.ts";
+import { ghNameOf, ghRepo, ownerOf, slugOf } from "../owners.ts";
 
 type OpenEffect = Extract<Effect, { kind: "open-red-main-pr" }>;
 type CloseEffect = Extract<Effect, { kind: "close-red-main-pr" }>;
@@ -127,7 +127,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       if (found) return found;
 
       const git = new Git(run, root, repo);
-      if (!(await git.fetchCommit(ownerOf(repo), repo, head))) throw new InfraError("github", `${repo}: the default-branch head ${head.slice(0, 12)} could not be fetched`);
+      if (!(await git.fetchCommit(ownerOf(repo), ghNameOf(repo), head))) throw new InfraError("github", `${repo}: the default-branch head ${head.slice(0, 12)} could not be fetched`);
       const tree = (await git.must(["rev-parse", `${head}^{tree}`])).trim();
       const date = new Date(Date.parse(at) || Date.now()).toISOString();
       const env = { GIT_AUTHOR_NAME: who.name, GIT_AUTHOR_EMAIL: who.email, GIT_COMMITTER_NAME: who.name, GIT_COMMITTER_EMAIL: who.email, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date };
@@ -149,7 +149,7 @@ export function githubOf(o: { exec?: Exec; root?: string; querier?: () => Querie
       const has = async () => !!(await loadItems(db, [pr], "pr")).get(itemId(pr))?.head_oid;
       if (await has()) return true;
       const sentAt = new Date();
-      const data = await querier().query(ONE_QUERY, { owner: ownerOf(pr.repo), name: pr.repo, number: pr.number }) as { repository?: { issueOrPullRequest?: Parameters<typeof writeItemNode>[2] } };
+      const data = await querier().query(ONE_QUERY, { ...ghRepo(pr.repo), number: pr.number }) as { repository?: { issueOrPullRequest?: Parameters<typeof writeItemNode>[2] } };
       await writeItemNode(db, pr.repo, data.repository?.issueOrPullRequest, sentAt);
       return await has();
     },

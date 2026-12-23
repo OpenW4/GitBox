@@ -42,3 +42,14 @@ export async function openDecisions(db: Db): Promise<OpenDecisions> {
   }
   return { total: rows.length, logins: [...logins.values()], repos };
 }
+
+/** One open decision of a repo as the control panel lists it: its id, item number, kind, ask time and inbox. No question text. */
+export type OpenDecision = { id: number; number: number; kind: string; askedAt: string; inbox: string[] };
+
+/** The open decisions of `repo`, oldest first. 1 statement. */
+export async function openDecisionsOf(db: Db, repo: string): Promise<OpenDecision[]> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("questions").select(["id", "number", "kind", "asked_at", "inbox"])
+    .where("repo", "=", repo).where("state", "=", "open").orderBy("asked_at").orderBy("id"), { label: "discord.openDecisionsOf" });
+  return rows.map((r) => ({ id: r.id, number: r.number, kind: r.kind, askedAt: r.asked_at, inbox: inboxOf(r.inbox) }));
+}

@@ -5,6 +5,8 @@
 import type { StandingReview } from "../item/contract.ts";
 import { INFRA_BACKOFF_MS, type Task, type TakeoverPoint } from "./contract.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { shownOf } from "../owners.ts";
+import { t } from "../i18n/index.ts";
 
 const HOUR_MS = 3_600_000;
 
@@ -19,6 +21,12 @@ export function takeoverAtOf(clock: string | null | undefined, hours: number): s
   const at = Date.parse(clock);
   return Number.isFinite(at) ? new Date(at + hours * HOUR_MS).toISOString() : null;
 }
+
+/**
+ * The version of the rules a takeover reads a review by: whose words count, and what it says was left out. The points of a reading are
+ * stored with it (TakeoverResult.reading), and points stored with another are never proven or dismissed on: raise it when the rules change.
+ */
+export const TAKEOVER_READING = 2;
 
 const idsOf = (reviews: readonly Pick<StandingReview, "id">[]): string => reviews.map((r) => r.id).sort().join(",");
 
@@ -43,15 +51,19 @@ export function takeoverRan(tasks: readonly Pick<Task, "id" | "kind" | "trigger"
   const newest = dos.reduce<(typeof dos)[number] | null>((a, t) => (!a || (t.endedAt ?? "") > (a.endedAt ?? "") || ((t.endedAt ?? "") === (a.endedAt ?? "") && t.id > a.id) ? t : a), null);
   const tk = newest?.result?.takeover;
   const end = newest?.endedAt ? Date.parse(newest.endedAt) : NaN;
+  const again = newest?.result?.cannot?.rule === "infra-repeats" ? newest.trigger.takeover?.proof : undefined;
+  // What another version read, with a proof or a dismissal still to come: the takeover has not run by this one.
+  const pending = tk?.classification === "changes" && (tk.infra || (tk.points.length > 0 && tk.points.every((p) => p.proven)));
+  if ((pending && tk.reading !== TAKEOVER_READING) || (again && again.reading !== TAKEOVER_READING)) return { updated, ran: false };
   const unproven = tk?.infra && tk.commit
-    ? { taskId: newest!.id, commit: tk.commit, points: tk.points.map((p) => p.text) }
-    : newest?.result?.cannot?.rule === "infra-repeats" ? newest.trigger.takeover?.proof : undefined;
+    ? { taskId: newest!.id, commit: tk.commit, points: tk.points.map((p) => p.text), reading: TAKEOVER_READING, ...(tk.leftOut && { leftOut: tk.leftOut }) }
+    : again;
   if (unproven && Number.isFinite(end)) return { updated, ran: false, proof: { ...unproven, at: new Date(end + INFRA_BACKOFF_MS[0]!).toISOString() } };
   return { updated, ran: dos.length > 0 };
 }
 
 /** What ran for a takeover (takeoverRan). */
-export type TakeoverRan = { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; at: string } };
+export type TakeoverRan = { updated: boolean; ran: boolean; proof?: { taskId: number; commit: string; points: string[]; reading?: number; leftOut?: string[]; at: string } };
 
 /** The reviewers of a takeover, as its texts name them. */
 export const reviewersOf = (reviews: readonly Pick<StandingReview, "login">[]): string => [...new Set(reviews.map((r) => r.login))].join(", ");
@@ -70,23 +82,40 @@ export function takeoverInstruction(reviews: readonly Pick<StandingReview, "logi
 
 // ---- the classification (takeover.classify) ----------------------------------------------------------------------------------
 
-/** One review as the classification and the session read it: its body and the reviewer's unresolved threads. */
-export type TakeoverReviewInput = { reviewer: string; body: string; threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[] }[] };
-/** The classification's input: the pull request, and the standing reviews. */
-export type TakeoverClassifyInput = { ref: string; title: string; reviews: TakeoverReviewInput[] };
-/** How the classification read the reviews: concrete changes, numbered, or an objection to the scope or design. */
-export type TakeoverClass = { kind: "changes"; points: string[] } | { kind: "objection"; why: string };
+/** One review as the classification reads it: its body and the reviewer's standing threads, in the words of people with write access. */
+export type TakeoverReviewInput = { reviewer: string; body: string; threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[]; leftOut?: string[]; hidden?: number }[] };
+/** The classification's input: the pull request's reference (its title is its author's words), and the standing reviews. */
+export type TakeoverClassifyInput = { ref: string; reviews: TakeoverReviewInput[] };
+/** How the classification read the reviews: concrete changes, numbered (`cut`: one was cut at POINT_MAX), or an objection to the scope or design. */
+export type TakeoverClass = { kind: "changes"; points: string[]; cut?: true } | { kind: "objection"; why: string };
 
 /** A review body or comment cut for a prompt. */
 const BODY_MAX = 6_000;
+const COMMENT_MAX = 2_000;
+/** The most of one requested change the session and the proof get. */
+const POINT_MAX = 1_000;
 const cut = (s: string, n = BODY_MAX): string => (s.length > n ? `${s.slice(0, n)}\n[cut at ${n} characters]` : s);
 
 /** The classification's input as its prompt shows it: JSON with `<` escaped, so no text closes the block. */
 export const takeoverClassifyValue = (c: TakeoverClassifyInput): string =>
   JSON.stringify({
-    ref: c.ref, title: c.title,
-    reviews: c.reviews.map((r) => ({ ...r, body: cut(r.body), threads: r.threads.map((t) => ({ ...t, comments: t.comments.map((x) => ({ ...x, body: cut(x.body, 2_000) })) })) })),
+    ref: shownOf(c.ref),
+    reviews: c.reviews.map((r) => ({ ...r, body: cut(r.body), threads: r.threads.map((t) => ({ ...t, comments: t.comments.map((x) => ({ ...x, body: cut(x.body, COMMENT_MAX) })) })) })),
   }, null, 1).replace(/</g, "\\u003c");
+
+/**
+ * What the classification does not see of the maintainers' words, in words: comments the reading left out, and texts the prompt cuts.
+ * Comments by apps and by people without write access (`hidden`) have no say, so they are none of it.
+ */
+export function leftOutOf(reviews: readonly TakeoverReviewInput[]): string[] {
+  return reviews.flatMap((r) => [
+    ...(r.body.length > BODY_MAX ? [t("the review of {login} past {max} characters", { login: r.reviewer, max: String(BODY_MAX) })] : []),
+    ...r.threads.flatMap((x) => [
+      ...(x.leftOut ?? []).map((what) => `${x.path}: ${what}`),
+      ...x.comments.filter((c) => c.body.length > COMMENT_MAX).map((c) => t("{path}: a comment of {login} past {max} characters", { path: x.path, login: c.author, max: String(COMMENT_MAX) })),
+    ]),
+  ]);
+}
 
 const oneLine = (s: string, n: number): string => s.replace(/\s+/g, " ").trim().slice(0, n);
 
@@ -99,11 +128,12 @@ export function readClassification(text: string): TakeoverClass | null {
     return why ? { kind: "objection", why } : null;
   }
   if (v.kind !== "changes" || !Array.isArray(v.points)) return null;
-  const points = v.points.flatMap((p) => (typeof p === "string" && p.trim() ? [oneLine(p, 1_000)] : []));
+  const whole = v.points.flatMap((p) => (typeof p === "string" && p.trim() ? [oneLine(p, Infinity)] : []));
+  const points = whole.map((p) => (p.length > POINT_MAX ? `${p.slice(0, POINT_MAX)} [cut at ${POINT_MAX} characters]` : p));
   if (!points.length) return null;
   // More than a takeover makes on its own is the reviewer's to agree with the author.
   if (points.length > TAKEOVER_POINTS_MAX) return { kind: "objection", why: `the review asks for ${points.length} changes, more than AutoCraft makes on its own` };
-  return { kind: "changes", points };
+  return { kind: "changes", points, ...(whole.some((p) => p.length > POINT_MAX) && { cut: true as const }) };
 }
 
 // ---- the proof (takeover.proof) -------------------------------------------------------------------------------------------
@@ -157,7 +187,7 @@ export const takeoverProofValue = (c: TakeoverProofInput): string => {
     files.push({ path: f.path, content: n.text });
   }
   return JSON.stringify({
-    ref: c.ref, head: c.head, points: c.points.map((text, i) => ({ n: i + 1, text })), ...(diffCut && { diffCut }), diff,
+    ref: shownOf(c.ref), head: c.head, points: c.points.map((text, i) => ({ n: i + 1, text })), ...(diffCut && { diffCut }), diff,
     ...(!!c.claims?.length && { claims: c.claims }), ...(files.length > 0 && { files }), ...(left.length > 0 && { filesLeftOut: left }),
   }, null, 1).replace(/</g, "\\u003c");
 };

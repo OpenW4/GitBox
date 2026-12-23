@@ -3,7 +3,8 @@
 // outputs and its test, and the conflicts the item page shows) may not name the reference folder, the maintainers'
 // documents or a reference page, quote the repo's reference documentation, repeat an owner statement the prompt showed, or (for a
 // repo with reference documentation and for words, not code) refer to outside documentation, which Jev and then Haiku judge.
-// Problems go back to the session as one fix turn; what is left after it is removed from the report (src/task/session.ts).
+// Problems go back to the session as one fix turn; what is left after it is removed from the report, and when the fix turn gives
+// no report (its call withdrawn or lost), the refused texts are removed from the report as it was (src/task/session.ts turns).
 import type { Db } from "../../db/index.ts";
 import { defaultSemanticDeps, referenceProblems, statementProblems, type PublicText, type SemanticDeps } from "../../reference-lint.ts";
 import { referenceDir } from "../../reference.ts";
@@ -20,7 +21,9 @@ export function reportTexts(report: SessionReport): PublicText[] {
   const out: PublicText[] = [];
   const add = (field: string, v: unknown, code = false): void => { const s = str(v); if (s) out.push({ field, text: s, ...(code && { code }) }); };
   add("summary", r.summary);
-  list(r.findings).forEach((f, i) => { add(`findings.${i}.title`, obj(f)?.title); add(`findings.${i}.detail`, obj(f)?.detail); });
+  // A suggested change is code: it gets the checks code gets, not the outside documentation one.
+  list(r.findings).forEach((f, i) => { add(`findings.${i}.title`, obj(f)?.title); add(`findings.${i}.detail`, obj(f)?.detail); add(`findings.${i}.fix`, obj(f)?.fix); add(`findings.${i}.suggestion.code`, obj(obj(f)?.suggestion)?.code, true); });
+  add("checked", r.checked);
   add("recommendation.text", obj(r.recommendation)?.text);
   const q = obj(r.question);
   add("question.text", q?.text);
@@ -60,7 +63,8 @@ export async function lintReview(db: Db, task: Task, report: SessionReport, o: {
 }
 
 /**
- * The report without the texts the fix turn left: a summary or a finding's detail is emptied, a finding whose title is refused is
+ * The report without the texts the fix turn left: a summary, what was checked, or a finding's detail or fix is emptied, its
+ * suggested change dropped, a finding whose title is refused is
  * dropped, a recommendation keeps its commands as its text, an option or a conflict is dropped, and a question's text is emptied,
  * so the review kind fails the try as one with no readable question.
  */
@@ -69,11 +73,13 @@ export function stripReview(report: SessionReport, problems: TextProblem[]): Ses
   if (!bad.size) return report;
   const r = structuredClone(report) as SessionReport & Raw;
   if (bad.has("summary")) r.summary = "";
+  if (bad.has("checked")) r.checked = "";
   if (Array.isArray(r.findings)) {
     r.findings = (r.findings as unknown[]).flatMap((f, i) => {
       const x = obj(f);
       if (!x || bad.has(`findings.${i}.title`)) return [];
-      return [bad.has(`findings.${i}.detail`) ? { ...x, detail: "" } : x];
+      const { suggestion, ...rest } = x;
+      return [{ ...rest, ...(bad.has(`findings.${i}.detail`) && { detail: "" }), ...(bad.has(`findings.${i}.fix`) && { fix: "" }), ...(suggestion !== undefined && !bad.has(`findings.${i}.suggestion.code`) && { suggestion }) }];
     }) as SessionReport["findings"];
   }
   const rec = obj(r.recommendation);

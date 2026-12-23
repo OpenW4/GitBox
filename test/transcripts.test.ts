@@ -49,7 +49,7 @@ async function signIn(login: string) {
 let runId = 0;
 before(async () => {
   const now = new Date().toISOString();
-  await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
+  await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft" }));
   await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "Export loses quality", body: "b", author: "alice", created_at: now, updated_at: now }));
   await addLogin(db, "cli", "bob", "maintainer", null);

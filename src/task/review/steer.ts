@@ -11,6 +11,7 @@ import { loadSteerRecord, loadTask, saveSteerRecord, updateSteerRecord } from ".
 import { loadCalls, loadSteers } from "../../data/runners/index.ts";
 import { getWorkspace } from "../../build/workspaces.ts";
 import { readConfig, SETTINGS } from "../../data/control/index.ts";
+import { enqueueJobs } from "../../data/jobs/index.ts";
 import { steerCall, type SteerResult } from "../../remote/steer.ts";
 import { liveWorkOf } from "../stop.ts";
 import { placeInputs, type InputFile, type WorkspaceRef } from "../workspace.ts";
@@ -60,6 +61,21 @@ export function steerNote(record: Pick<ReviewSteer, "from" | "to">, scope: strin
     `Before you report, check each of your findings against the new head and drop those the new commits fix, and review the new commits as part of this review, with the same care: report what you find in them as you report the rest, naming the file and the line the new commits give them.`,
     ...(scope === "delta" ? ["Your verdict on whether the commits are accepted covers the new commits too."] : []),
   ].join("\n\n");
+}
+
+/** The job step that steers one kept review (src/runner/steps.ts). */
+export const STEER_STEP = "steer";
+
+/**
+ * For someone else's push to `head` that kept the running reviews `taskIds`: queues one `steer` job per review. The steer reads
+ * git and writes into the review's workspace pod, which only the runner and the job workers can reach, and a fetch of a large
+ * repository takes minutes; the item core's step that kept the reviews may run anywhere and must not wait for it.
+ */
+export async function queueSteers(db: Db, item: ItemKey, taskIds: readonly number[], head: string): Promise<void> {
+  if (!taskIds.length) return;
+  await enqueueJobs(db, [...new Set(taskIds)].map((task) => ({
+    step: STEER_STEP, params: { repo: item.repo, number: item.number, task, head, lane: "approved" }, repo: item.repo, by: "core",
+  })));
 }
 
 /**
@@ -133,7 +149,7 @@ export async function steerReview(db: Db, taskId: number, to: string, deps: Stee
  * What a review run's executor knows of its own calls under a steer record: `wrap` wraps the session's turn, and `steeredTo` reads
  * at the run's end the head its result covers.
  */
-export type SteerTracker = { wrap(turn: SessionDeps["turn"]): SessionDeps["turn"]; steeredTo(): Promise<string | null> };
+export type SteerTracker = { wrap(turn: SessionDeps["turn"]): SessionDeps["turn"]; steeredTo(): Promise<string | null>; lintFixLost(callId: string): Promise<void> };
 
 /**
  * The steering of one review run's executor. A turn asked while the run has a steer record (and its commits change the PR's own
@@ -143,7 +159,9 @@ export type SteerTracker = { wrap(turn: SessionDeps["turn"]): SessionDeps["turn"
  * a turn whose calls all took the note marks it `informed`. The marks are kept in the record, so a run that parked or restarted
  * in between still knows them. An adopted call (queued before a restart) is informed only when the record steered it; the fresh
  * call it falls back to gets the note, so a turn that ran as that one is informed. A record that cannot be read or marked counts
- * as not covered: `steeredTo` then claims nothing.
+ * as not covered: `steeredTo` then claims nothing. A run that ends with the report of an earlier call because the lint fix turn
+ * asked of it gave none (`lintFixLost`, SessionDeps.lintFixLost) covers only what that call read: the record in force marks
+ * `untaken` unless that call was steered by it or took its note.
  *
  * `steeredTo`: the record's new head when its writing ended (`done`) and the commits leave the own diff as it was, or else nothing was
  * missed, no call ran past it uninformed, every steered call's message was delivered to the lease that produced the call's reply
@@ -202,6 +220,11 @@ export function steerTracker(db: Db, task: Task, runId: number, read: () => Prom
   };
   return {
     wrap,
+    lintFixLost: async (callId) => {
+      const r = await active();
+      const id = Number(callId);
+      if (r && !steered(r, id) && informed.get(id) !== r.at) await mark(r.at, { untaken: true });
+    },
     steeredTo: async () => {
       const r = await loadSteerRecord(db, runId).catch(() => null);
       if (!r?.done) return null;

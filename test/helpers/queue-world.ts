@@ -19,6 +19,8 @@ export async function setup(n: number): Promise<World> {
     await w.db.prepare("UPDATE items SET base_ref = 'main' WHERE repo = 'app' AND number = ?").run(i);
     await w.db.prepare(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, accepted_head, wait_kind, wait_ref, wait_since, wait_detail, merge_head, merge_mode, merge_queued_at, updated_at)
       VALUES ('app', ?, 'pr', 'waiting', 'merge', ?, ?, ?, 'ci', 'queue:app', ?, ?, ?, 'direct', ?, ?)`).run(i, AUTO_RULE, T0, head, T0, JSON.stringify({ head, running: 0, total: 1 }), head, T0, T0);
+    // Queued at its head after its other reviewers' open findings were read there: none.
+    await w.db.prepare("INSERT INTO outside_reads (repo, number, head, read_at, open, failures) VALUES ('app', ?, ?, ?, '[]', 0)").run(i, head, T0);
   }
   return w;
 }

@@ -14,13 +14,11 @@ import { outsideState } from "../../outside.ts";
 import { mergeBreakerRepo, resumeStage, TripError } from "../../data/control/index.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
-import { blankIfHidden, hiddenRepos, visibleRepos } from "./visible.ts";
+import { blankIfHidden, hiddenRepos, quietHidden, visibleRepos } from "./visible.ts";
 import { isHiddenRepo, type HiddenRepos } from "../../data/control/index.ts";
 import { loadPipelineOverview } from "../../data/views/pipeline.ts";
-import { loadQuiet } from "../../data/security/index.ts";
-import { canSeeInternals } from "./staff.ts";
+import { canSeeInternals, isAddedStaff } from "./staff.ts";
 import { SECURITY_PREFIX, SECURITY_STEP } from "../../security/rules.ts";
-import { mapSeq } from "../../async-seq.ts";
 import type { Db } from "../../db/index.ts";
 import { stageOfStep, stagesInOrder } from "../../stages/registry.ts";
 
@@ -149,13 +147,17 @@ const jobId = (req: Req): number => {
 export const job = async (db: Db, req: Req) => wrap(async () => {
   const hidden = await hiddenRepos(db, req);
   const id = jobId(req);
-  const d = await jobDetail(db, id, { hidden, logs: canSeeInternals(req) });
   const repo = jobRepo((await jobRow(db, id))?.repo);
+  // A job tied to no repo logs items of every repo, left out by name only: its log is for operators and the maintainers they added.
+  const internals = canSeeInternals(req) && (isAddedStaff(req.user) || repo !== null);
+  const d = await jobDetail(db, id, { hidden, logs: internals });
   d.canCancel = req.user.role === "operator" || (!!repo && await mayRunRepo(req.user, repo));
-  if (canSeeInternals(req)) return forViewer(req, hidden)(d) as typeof d;
-  // An item's outcome reads "failed: <reason>" or carries notes: viewers get the leading state word, and nothing for a quiet pull request.
-  const items = await mapSeq(d.items, async (i) => ({ ...i, outcome: (await loadQuiet(db, [`${i.repo}#${i.number}`])).size > 0 ? null : /^[A-Za-z-]+/.exec(i.outcome ?? "")?.[0] ?? null }));
-  return { ...forViewer(req, hidden)(d) as typeof d, items };
+  const quiet = await quietHidden(db, req, d.items.map((i) => `${i.repo}#${i.number}`));
+  if (internals && !quiet.size) return forViewer(req, hidden)(d) as typeof d;
+  // An item's outcome reads "failed: <reason>" or carries notes: a reader without the log gets the leading state word, and nothing
+  // for a quiet pull request it may not see. A job that handled one gives no log either.
+  const items = d.items.map((i) => ({ ...i, outcome: quiet.has(`${i.repo}#${i.number}`) ? null : /^[A-Za-z-]+/.exec(i.outcome ?? "")?.[0] ?? null }));
+  return { ...forViewer(req, hidden)(d) as typeof d, items, log: null, logTruncated: false, db: null };
 });
 
 function body(req: Req): Record<string, unknown> {
@@ -220,7 +222,7 @@ export async function putLimit(db: Db, req: Req) {
 /** An operator, or a maintainer with write permission on its repo, clears a repo's merge breaker. */
 export async function resumeTrip(db: Db, req: Req) {
   const repo = mergeBreakerRepo(req.params.stage);
-  if (repo !== null && !(await mayRunRepo(req.user, repo))) throw new HttpError(403, "only an operator, or a maintainer of its repo, resumes a merge breaker");
+  if (repo !== null && !(await mayRunRepo(req.user, repo))) throw new HttpError(403, "only an operator, or a maintainer of its repo, switches its merge train on");
   try {
     await resumeStage(db, req.params.stage, req.user.login);
   } catch (e) {

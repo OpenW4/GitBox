@@ -69,6 +69,19 @@ export function jsonValid(d: D, e: Ex): RawBuilder<SqlBool> {
 }
 
 /**
+ * The JSON text `e` as the helpers above can read it: NULL when it is not valid JSON, and with U+FFFD for each escaped NUL and
+ * lone surrogate. JSON allows both and `jsonValid` accepts them, but on Postgres reading any field of a document that holds
+ * one, in whatever field, fails the statement. For text written by JSON.stringify, whose escapes are lower case and which
+ * escapes a surrogate only when it is alone.
+ */
+export function jsonReadable(d: D, e: Ex): RawBuilder<string | null> {
+  if (!pgOf(d)) return sql`(CASE WHEN json_valid(${x(e)}) THEN ${x(e)} END)`;
+  // An escape counts only after an even number of backslashes: `\\u0000` is a backslash and the text "u0000".
+  return sql`(CASE WHEN (${x(e)}) IS JSON THEN CASE WHEN strpos(${x(e)}, '\\u0000') > 0 OR strpos(${x(e)}, '\\ud') > 0
+    THEN regexp_replace(${x(e)}, '(?<!\\\\)((?:\\\\\\\\)*)\\\\u(?:0000|d[89a-f][0-9a-f]{2})', '\\1\\\\ufffd', 'g') ELSE ${x(e)} END END)`;
+}
+
+/**
  * The JSON object `e` without its top-level `key`, as text. Postgres goes through jsonb, so key order and spacing of the
  * text may differ from SQLite's (the parsed value is the same); guard text that may not be valid JSON.
  */

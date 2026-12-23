@@ -11,6 +11,7 @@
 // item whose state or close reason changed sends it to the items that hold their work behind it (tellDependants), here and in
 // `emitLocal`. That link work runs once the write committed (relinkAfterMirror), after the write's events are applied: it reads
 // every open item and writes items outside the write's own.
+// A PR opened ready for review or marked ready gets its automatic review decided after the write (emitAutoReviewSoon).
 // The local writes after a GitHub write and the reconcile's gone items send theirs the same way (`emitLocal`). Nothing is
 // sent while core_v2 is off. `mirrorBefore` and `emitLocal` then read only the switch; `coreView`, called for every sync
 // write, still reads the core's rows and the pushes in one wave with it. Each event carries a key that names the change, so a
@@ -117,7 +118,11 @@ export async function emitSaved(db: Db, keys: ItemKey[], saved: SavedItems, core
  * the events were applied; a request a stopped process left is found by the relinks chore (drainRelinkRequests).
  */
 async function hand(db: Db, c: { events: ItemEvent[]; links: LinkChanges; at: string }, send: (events: ItemEvent[]) => Promise<void>): Promise<void> {
-  if (c.events.length) await send(c.events);
+  if (c.events.length) {
+    await send(c.events);
+    // A PR that became ready for review gets its automatic review decided once these events are applied (src/item/auto-review.ts).
+    await (await import("./item/auto-review.ts")).emitAutoReviewSoon(db, c.events);
+  }
   const links = await import("./deps/links.ts");
   if (links.noLinkChanges(c.links)) return;
   const ids = await addRelinkRequests(db, links.relinkRows(c.links, c.at));
@@ -154,12 +159,13 @@ function changes(keys: ItemKey[], before: MirrorBefore, after: Seen, core: CoreV
     if (reopened) add({ item, at, key: `reopened:${now.updatedAt ?? at}`, kind: "reopened" });
     if (now.kind === "pr" && now.head && was?.head !== now.head && was) {
       const own = (core.pushes.get(id) ?? []).some((p) => p.to === now.head);
-      // The mirror does not say who pushed: someone other than AutoCraft is taken to be the author.
-      add({ item, at, kind: "head-moved", head: now.head, own, pusher: own ? null : now.author });
+      // The mirror does not record who pushed: a move AutoCraft did not make names no one, since the author need not have made it.
+      add({ item, at, kind: "head-moved", head: now.head, own, pusher: null });
     }
     if (was && now.kind === "pr" && now.head) {
       if (now.base && was.base !== now.base) add({ item, at, key: `base:${now.base}:${now.head}`, kind: "base-changed", base: now.base });
-      if (was.draft !== now.draft) add({ item, at, key: `draft:${now.draft}:${now.head}`, kind: "draft-changed", draft: now.draft });
+      // A PR marked ready again at the same head is a new ready mark (ItemRow.readyAt): its key names the time it was seen.
+      if (was.draft !== now.draft) add({ item, at, key: now.draft ? `draft:true:${now.head}` : `draft:false:${now.head}:${at}`, kind: "draft-changed", draft: now.draft });
       if (was.mergeable !== now.mergeable) add({ item, at, key: `mergeable:${now.mergeable}:${now.head}`, kind: "mergeable-changed", mergeable: mergeableOf(now.mergeable) });
       if (was.ci !== now.ci) add({ item, at, key: `ci:${now.head}:${now.ci}`, kind: "checks-changed", head: now.head });
       // GitHub's review decision, which a review changes: an approval clears a merge refusal that only a review clears.

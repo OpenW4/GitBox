@@ -140,11 +140,11 @@ both("author permissions: a success clears the failures, failures count up and k
 
 both("branches: default branch, every PR base and shared same-repo heads; merged closures name the lowest PR", async (db) => {
   const q = queryDb(db);
-  await putRepos(q, [{ name: "app", owner: "storytold", default_branch: "main" }, { name: "lib", owner: "acme", default_branch: "dev" }]);
+  await putRepos(q, [{ name: "app", owner: "home-org", default_branch: "main" }, { name: "lib", owner: "acme", default_branch: "dev" }]);
   await seedItems(db, [
-    { repo: "app", number: 1, base_ref: "rel-1", head_ref: "topic", head_repo: "storytold/app", author_association: "MEMBER" },
-    { repo: "app", number: 2, base_ref: "main", head_ref: "topic", head_repo: "Storytold/App", author_association: "OWNER" },
-    { repo: "app", number: 3, base_ref: "main", head_ref: "solo", head_repo: "storytold/app", author_association: "MEMBER" },
+    { repo: "app", number: 1, base_ref: "rel-1", head_ref: "topic", head_repo: "home-org/app", author_association: "MEMBER" },
+    { repo: "app", number: 2, base_ref: "main", head_ref: "topic", head_repo: "Home-Org/App", author_association: "OWNER" },
+    { repo: "app", number: 3, base_ref: "main", head_ref: "solo", head_repo: "home-org/app", author_association: "MEMBER" },
     { repo: "app", number: 4, base_ref: "main", head_ref: "fork", head_repo: "x/app", author_association: "MEMBER" },
     { repo: "app", number: 5, base_ref: "main", head_ref: "fork", head_repo: "x/app", author_association: "MEMBER" },
     { repo: "lib", number: 1, base_ref: "dev", head_ref: "same", head_repo: "acme/lib", author_association: "MEMBER" },

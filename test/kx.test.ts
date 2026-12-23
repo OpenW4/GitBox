@@ -67,6 +67,19 @@ both("JSON fields read as SQLite's json_extract, json_type, json_valid and json_
   return [row, valid];
 });
 
+both("jsonReadable lets a field be read next to a NUL or a lone surrogate, and gives NULL for text that is not JSON", async (db) => {
+  const read = async (text: string) => {
+    const j = kx.jsonReadable(db, "v.j");
+    return await db.get(k(db).selectFrom(kx.valuesTable(db, [{ j: text }], { j: "text" }, "v")).select([kx.jsonNum(db, j, "$.n").as("n"), kx.jsonText(db, j, "$.s").as("s")]));
+  };
+  for (const bad of ["a\0b", "\0\0", "\ud800", "x\udc00\udc00", "\\\0", "\\\\\ud83d"]) assert.equal((await read(JSON.stringify({ n: 5, x: bad, [bad]: 1 })))?.n, 5, JSON.stringify(bad));
+  const kept = await read(JSON.stringify({ n: 5, s: "\\u0000 \\ud800 😀", x: "\0" }));
+  assert.deepEqual(kept, { n: 5, s: "\\u0000 \\ud800 😀" }, "text that only spells an escape stays as it is");
+  assert.deepEqual(await read("not json"), { n: null, s: null });
+  if (db.dialect === "postgres") assert.equal((await read(JSON.stringify({ s: "a\0b\\\0" })))?.s, "a\ufffdb\\\ufffd");
+  return kept;
+});
+
 both("jsonEachField reads one key of each object and takes any other text for an empty list", async (db) => {
   const of = async (text: string) => {
     const f = kx.jsonEachField(db, "v.j", "name", "e");

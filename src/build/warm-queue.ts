@@ -27,6 +27,7 @@ import { scopeRepos } from "../runner/scope.ts";
 import { trackedNames } from "../repos.ts";
 import { toolchainImage, type KubeSettings } from "./pods.ts";
 import { repoToolchain, repoToolchains } from "./toolchain-choice.ts";
+import { isRepoKey, shownRepo } from "../owners.ts";
 
 export { recordTrimmedPublish, WARM_PRIORITY };
 export const WARM_INTERVAL_KEY = "warm_min_interval_minutes";
@@ -68,11 +69,11 @@ export async function warmCoverage(db: Db): Promise<WarmCoverage> {
 }
 
 /**
- * An operator's override for `repo` (as it is tracked): `add` builds it before every pipeline repo is covered, `exclude`
+ * An operator's override for `repo` (its key): `add` builds it before every pipeline repo is covered, `exclude`
  * never builds it, `remove` takes either back. Returns the coverage after the change.
  */
 export async function changeWarmRepos(db: Db, action: "add" | "remove" | "exclude", repo: string, by: string): Promise<WarmCoverage> {
-  if (!/^[\w.-]+(\/[\w.-]+)?$/.test(repo)) throw new BuildError(400, "a repo is written as it is tracked, e.g. owner/name");
+  if (!isRepoKey(repo)) throw new BuildError(400, `not a repo: ${repo}`);
   const c = await readConfig(db, CONFIG_KEYS);
   const lists: [string, string[], boolean][] = [[WARM_REPOS_KEY, c.warmRepos, action === "add"], [WARM_EXCLUDED_KEY, c.warmReposExcluded, action === "exclude"]];
   const changes = lists.flatMap(([key, was, has]) => {
@@ -169,7 +170,7 @@ export function warmTaskImage(r: { sandbox_env: string | null; warm_image: strin
 export async function rebuildWarm(db: Db, repo: string, by: string): Promise<number> {
   const w = (await writers(db))[0]?.s;
   if (!w) throw new BuildError(409, "no enabled warm writer environment");
-  if (!(await warmCoverage(db)).repos.some((r) => r.repo === repo)) throw new BuildError(400, `${repo} is not tracked in the pipeline scope or not covered by warm builds`);
+  if (!(await warmCoverage(db)).repos.some((r) => r.repo === repo)) throw new BuildError(400, `${shownRepo(repo)} is not tracked in the pipeline scope or not covered by warm builds`);
   const tc = await repoToolchain(db, repo);
   if (tc.toolchain !== WARM_TOOLCHAIN) throw new BuildError(400, `${repo} builds in ${tc.toolchain}; warm builds are made for ${WARM_TOOLCHAIN} repos only`);
   const id = await queueWarm(db, repo, w, true);

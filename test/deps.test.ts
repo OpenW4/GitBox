@@ -98,6 +98,7 @@ test("a PR that pins a commit or branch of an open upstream PR, or says it depen
   const UP = "b".repeat(40), OLD = "c".repeat(40);
   await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
     INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO settings (key, value) VALUES ('home_owner', 'acme') ON CONFLICT (key) DO UPDATE SET value = excluded.value;
     INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '2026-11-30T00:00:00Z');
     INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
       ('app', 5, 'pr', 'OPEN', '${"a".repeat(40)}', 'use-lib', 'acme/app', 'Bumps the lib.'),
@@ -151,6 +152,7 @@ test("a pin's link moves off a closed PR to one holding the same commit, ignore 
   const PIN = "b".repeat(40), H = "a".repeat(40);
   await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1), ('tool', 1);
     INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main'), ('tool', 'acme', 'public', 'main');
+    INSERT INTO settings (key, value) VALUES ('home_owner', 'acme') ON CONFLICT (key) DO UPDATE SET value = excluded.value;
     INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', 't');
     INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
       ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''), ('app', 7, 'pr', 'OPEN', '${H}', 'idle', 'acme/app', ''), ('tool', 3, 'pr', 'OPEN', '${H}', 'first-pin', 'acme/tool', ''),
@@ -410,6 +412,7 @@ test("a cycle through the manifest link of a head that only inherits its pins is
   const H = "a".repeat(40), UP = "b".repeat(40), at = "2026-12-01T10:00:00.000Z";
   await db.script(`INSERT INTO tracked_repos (name, pipeline) VALUES ('app', 1), ('lib', 1);
     INSERT INTO repos (name, owner, visibility, default_branch) VALUES ('app', 'acme', 'public', 'main'), ('lib', 'acme', 'public', 'main');
+    INSERT INTO settings (key, value) VALUES ('home_owner', 'acme') ON CONFLICT (key) DO UPDATE SET value = excluded.value;
     INSERT INTO repo_deps (repo, upstream, sha, pins, read_at) VALUES ('app', 'lib', 'm1', '[]', '${at}'), ('lib', 'app', 'm2', '[]', '${at}');
     INSERT INTO items (repo, number, kind, state, head_oid, head_ref, head_repo, body) VALUES
       ('app', 5, 'pr', 'OPEN', '${H}', 'use-lib', 'acme/app', ''),

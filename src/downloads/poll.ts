@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { saveHalving } from "../async-seq.ts";
 import { readEnv } from "../github/read.ts";
 import { trackedNames } from "../repos.ts";
-import { ownerOf } from "../owners.ts";
+import { ghNameOf, ownerOf } from "../owners.ts";
 import { appNameOf, classifyAsset } from "./classify.ts";
 import * as mirror from "../data/mirror/index.ts";
 import type { ReleaseAssetIn, ReleaseReading, ReleaseState } from "../data/mirror/index.ts";
@@ -181,7 +181,7 @@ export async function pollReleases(db: Db, fetcher: Fetcher = ghFetcher(db), now
     while (next < order.length && Date.now() < deadline) {
       const repo = order[next++]!;
       try {
-        readings.push(readingOf(repo, await fetcher(ownerOf(repo), repo), now, state));
+        readings.push(readingOf(repo, await fetcher(ownerOf(repo), ghNameOf(repo)), now, state));
       } catch (e) {
         log(`releases: ${repo}: ${String((e as Error)?.message ?? e).replace(/\s+/g, " ").slice(0, 200)}`);
       }

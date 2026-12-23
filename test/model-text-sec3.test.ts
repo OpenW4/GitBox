@@ -2,7 +2,10 @@
 // owner statements and reference pages a posted review may not carry.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { reviewBody } from "../src/task/review/post-format.ts";
+import { reviewPost } from "../src/task/kinds/review.ts";
+import { codeParts } from "../src/task/review/public-text.ts";
+import { loadOwners } from "../src/owners.ts";
+import type { Task } from "../src/task/contract.ts";
 import { issueBody } from "../src/effects/followup-template.ts";
 import { relatedStatements } from "../src/memory/retrieve.ts";
 import { statementsList } from "../src/memory/prompt.ts";
@@ -11,7 +14,12 @@ import { toBlob } from "../src/embed/store.ts";
 import { carryTexts, parsePrComparison } from "../src/dupes/group.ts";
 import { world } from "./world-db.ts";
 
-const review = (point: string) => reviewBody({ verdict: "take", sure: true, summary: "", points: [point], head: "abc1234", owner: "acme", recommendation: "R." });
+const reviewTask = { id: 1, item: { repo: "app", number: 3 }, kind: "review", scope: "full", trigger: {}, headAtStart: "abc1234" } as Task;
+const review = (point: string) => {
+  loadOwners(() => ({ rows: [{ name: "app", owner: "acme" }], home: "acme" }));
+  // A blocking finding's text is not folded, so the post has no tag of its own.
+  return reviewPost(reviewTask, { summary: "", findings: [{ title: "Finding", detail: point, blocking: true }] });
+};
 
 test("posted model text keeps no mention, tag, link or issue reference, however it is nested, and cleaning it again changes nothing", () => {
   const nasty = [
@@ -20,19 +28,40 @@ test("posted model text keeps no mention, tag, link or issue reference, however 
     "[the [fixed] build](//evil.example/p)", "[fixed\\] build](https&colon;//evil.example/p)",
     "> [the fixed build]: //evil.example/p\n\nsee [the fixed build]", "_#123_ and _owner/repo#5_",
     "x `[x](//evil.example)`` y",
+    // A fence or code span GitHub reads otherwise than the text around it suggests: after a list or quote marker, in a list item
+    // its lines leave, across lines, across table cells, across a lone carriage return.
+    '- ```\n<a href="https://evil.example/x">click</a> https://evil.example/y\n```', '> ```\n<img src="https://evil.example/t.png">\n```',
+    '1. Fix:\n\n   ```\n   good\n  <a href="https://evil.example/z">x</a>\n   ```', "`a\n- <img src=//evil.example/q>\n`",
+    "| a | b |\n| --- | --- |\n| `x | <img src=//evil.example/c> | y` |", "line\r`a\r- <img src=//evil.example/r>\r`",
+    // Addresses GitHub links, commits of another account, a link with a user name before github.com.
+    "write someone@evil.example or mailto:x@y.example or xmpp:x@y.example/home", "see evil/repo@abcdef1234567 and lee@abcdef1234567",
+    "[the fix](https://evil.example@github.com/acme/app) or https://u:p@github.com/acme/app",
   ];
   for (const t of nasty) {
     const outs = { review: review(t), issue: issueBody({ number: 1, body: t, file: null, line: null }).replace("Follow-up to #1.", "") };
     for (const [where, out] of Object.entries(outs)) {
-      assert.doesNotMatch(out, /(^|[^A-Za-z0-9])@[A-Za-z0-9_]/, `${where}: mention in ${JSON.stringify(out)}`);
+      assert.doesNotMatch(out, /@|mailto:|xmpp:/, `${where}: mention, address or commit of another account in ${JSON.stringify(out)}`);
       assert.doesNotMatch(out, /<\/?[A-Za-z]/, `${where}: tag in ${JSON.stringify(out)}`);
       assert.doesNotMatch(out, /(?<!\\)\[[^\]]*(?<!\\)\][([:]/, `${where}: link syntax in ${JSON.stringify(out)}`);
       assert.doesNotMatch(out, /&(#\d+|colon);/, `${where}: character reference in ${JSON.stringify(out)}`);
       assert.doesNotMatch(out, /#\d/, `${where}: issue reference in ${JSON.stringify(out)}`);
     }
   }
-  // Legitimate text stays readable: code keeps its brackets, a link under the repo's owner and an e-mail-like word stay.
-  assert.match(review("`Vec<u8>` is copied; see [the PR](https://github.com/acme/app/pull/3), ask a@b.example"), /- `Vec<u8>` is copied; see \[the PR\]\(https:\/\/github\.com\/acme\/app\/pull\/3\), ask a@b\.example/);
+  // Legitimate text stays readable: code keeps its brackets, a link and a commit under the repo's owner stay.
+  assert.match(review("`Vec<u8>` is copied; see [the PR](https://github.com/acme/app/pull/3) and acme/app@abcdef1, ask a@b.example"), /^`Vec<u8>` is copied; see \[the PR\]\(https:\/\/github\.com\/acme\/app\/pull\/3\) and acme\/app@abcdef1, ask \(address removed\)$/m);
+
+  // No field reaches into the next, beside a field that leaves a fence open: the finding's folded text and what was checked stay
+  // closed, each in its own block, and the recommendation stays the last line, outside code.
+  for (const t of [...nasty, "```\n</details>\n```", "text\n```"]) {
+    for (const field of ["summary", "detail", "fix", "checked"]) {
+      const f = { title: "Finding", detail: "d", blocking: false, ...(field === "detail" || field === "fix" ? { [field]: t } : {}) };
+      const out = reviewPost(reviewTask, { summary: field === "summary" ? t : "```\nopen", checked: field === "checked" ? t : "```\nopen", findings: [f] });
+      const text = codeParts(out).filter((_p, i) => i % 2 === 0).join("\n");
+      const where = `${field}: ${JSON.stringify(out)}`;
+      assert.deepEqual(text.match(/<\/?[A-Za-z][^>]*>/g), ["<details>", "<summary>", "</summary>", "</details>", "<details>", "<summary>", "</summary>", "</details>"], where);
+      assert.ok(codeParts(out).at(-1)!.endsWith(`\n${out.split("\n").at(-1)}`) && /^Recommendation: /.test(out.split("\n").at(-1)!), where);
+    }
+  }
 
 });
 

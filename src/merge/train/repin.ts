@@ -35,7 +35,7 @@ import { DEFAULT_TOOLCHAIN, isRustToolchain, repoToolchain } from "../../build/t
 import { branchOf } from "../../github/fork.ts";
 import { pipelineActor } from "../../github/pipeline-account.ts";
 import { Git } from "../../github/git.ts";
-import { ownerOf, slugOf } from "../../owners.ts";
+import { ghNameOf, ownerOf, slugOf } from "../../owners.ts";
 import { REPIN_LOCK_MAX_MS } from "../../stages/registry.ts";
 import { fetchScript } from "../../worker/rust.ts";
 import type { TaskStep } from "../../data/build/types.ts";
@@ -47,10 +47,12 @@ import type { PassCtx } from "./types.ts";
 export const REPIN_STEP = "merge-repin";
 /**
  * The `refused` reason start of the question a repeated repin failure asks (src/item: CannotRule repin-failed, which the refusal's
- * `repin` picks, not this text). Reasons stored before the rename say "the merge train could not repin"; src/item/next.ts
- * (REPIN_ASK_BEFORE) reads those with these words.
+ * `repin` picks, not this text). Reasons stored while the page was named "Landing queue" say "the landing queue could not repin"; this
+ * file (REPIN_ASK_BEFORE) and src/item/next.ts read those with these words.
  */
-export const REPIN_ASK = "the landing queue could not repin";
+export const REPIN_ASK = "the merge train could not repin";
+/** The start of the same reason as stored while the page was named "Landing queue"; the train still reads it. */
+const REPIN_ASK_BEFORE = "the landing queue could not repin";
 
 const short = (sha: string): string => sha.slice(0, 8);
 const oneLine = (s: string, n = 200): string => s.replace(/\s+/g, " ").trim().slice(0, n);
@@ -245,7 +247,7 @@ export async function pinnedTree(git: BatchGit, tip: string, targets: readonly R
 async function repinCommit(git: BatchGit, tip: string, plan: RepinPlan, locks: ReadonlyMap<string, string>, who: { name: string; email: string }): Promise<string> {
   const tree = await pinnedTree(git, tip, plan.targets, [...locks].map(([path, content]) => ({ path, content })));
   const lines = plan.targets.map((t) => `- ${t.slug} at ${t.commit}`);
-  const message = `Repin ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")}\n\nThe landing queue pins each upstream that this car's pull requests pin at different commits once, at the oldest default-branch commit that holds all of them:\n\n${lines.join("\n")}\n`;
+  const message = `Repin ${plan.targets.map((t) => `${t.upstream} to ${short(t.commit)}`).join(", ")}\n\nThe merge train pins each upstream that this car's pull requests pin at different commits once, at the oldest default-branch commit that holds all of them:\n\n${lines.join("\n")}\n`;
   return await git.mergeCommit(tree, [tip], message, who, await git.fixedDate([tip]));
 }
 
@@ -420,10 +422,11 @@ async function endedRepins(env: RepinEnv): Promise<Ended> {
 
 /** The upstreams a repin-failed reason (repinFailedText) names. */
 function askedUpstreams(reason: string): string[] {
-  if (!reason.startsWith(`${REPIN_ASK} `)) return [];
+  const ask = [REPIN_ASK, REPIN_ASK_BEFORE].find((a) => reason.startsWith(`${a} `));
+  if (!ask) return [];
   const end = reason.indexOf(" for its car:");
   if (end < 0) return [];
-  return reason.slice(REPIN_ASK.length + 1, end).split(", ").map((p) => p.replace(/ to [0-9a-f?]+$/, "")).filter(Boolean);
+  return reason.slice(ask.length + 1, end).split(", ").map((p) => p.replace(/ to [0-9a-f?]+$/, "")).filter(Boolean);
 }
 
 /** Whether open repin-failed questions of `repo` already name every upstream of `plan`. */
@@ -630,7 +633,7 @@ export async function defaultRepinEnv(ctx: PassCtx, root: string, who: { name: s
       const p = (async () => {
         const git = new Git(ctx.deps.exec, ctx.deps.root, name);
         try {
-          return { git, head: await git.fetchBase(ownerOf(name), name, await branchOf(ctx.db, name), "refs/train/upstream") };
+          return { git, head: await git.fetchBase(ownerOf(name), ghNameOf(name), await branchOf(ctx.db, name), "refs/train/upstream") };
         } catch (e) {
           ctx.log(`  the default branch of ${name} could not be fetched for a repin: ${oneLine(String((e as Error).message ?? e), 160)}`);
           return null;

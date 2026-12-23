@@ -58,7 +58,7 @@ afterEach(() => { for (const w of current) w.close(); current = []; installFacts
 
 /**
  * Tracked repo "app" with open PRs 1..n, approved for merge, each by its own author: three commits, two comments, five changed
- * files, a done review and a failed CI fix with two runs at its head, a pending comment effect and a done rerun, and on every
+ * files, a done review, a reading of other reviewers' findings (none) and a failed CI fix with two runs at its head, a pending comment effect and a done rerun, and on every
  * other PR an open question. Every fifth PR's head is red.
  */
 async function setup(n: number, way: "loaders" | "one"): Promise<World> {
@@ -77,6 +77,7 @@ async function setup(n: number, way: "loaders" | "one"): Promise<World> {
     ]), i);
     await run(`INSERT INTO item_state (repo, number, kind, state, goal, approved_by, approved_at, approved_via, accepted_head, updated_at)
       VALUES ('app', ?, 'pr', 'working', 'merge', 'op', ?, 'github', ?, ?)`, i, T0, head, T0);
+    await run("INSERT INTO outside_reads (repo, number, head, read_at, open, failures) VALUES ('app', ?, ?, ?, '[]', 0)", i, head, T0);
     for (const [c, oid] of [`${i}`.padEnd(40, "c"), `${i}`.padEnd(40, "d"), head].entries()) {
       await run("INSERT INTO pr_commits (repo, number, oid, committed_at, author, first_seen_at) VALUES ('app', ?, ?, ?, ?, ?)", i, oid, at(c), author, at(c));
     }
@@ -127,6 +128,17 @@ for (const way of ["loaders", "one"] as const) test(`a reducer step that writes 
   assert.ok(value.changed, "the command changed the item");
   console.log(`reducer step (${way}): ${shown(stats)}`);
   assert.ok(stats.statements <= BUDGET[way].step, `reducer step (${way}): ${stats.statements} statements, budget ${BUDGET[way].step}`);
+});
+
+for (const way of ["loaders", "one"] as const) test(`a reducer step of an approved PR with no outside reading at its head sends the read within the step's budget (${way})`, async () => {
+  const w = await setup(3, way);
+  await w.db.prepare("DELETE FROM outside_reads WHERE repo = 'app' AND number = 1").run();
+  const event: ItemEvent = { item: { repo: "app", number: 1 }, at: T1, key: "checks:cost-1", kind: "checks-changed", head: "1".padEnd(40, "a") };
+  const { stats } = await w.db.meter(() => reduceItem(w.db, event, { emit: async () => {} }));
+  const sent = await w.db.prepare("SELECT count(*) AS n FROM effects WHERE repo = 'app' AND number = 1 AND kind = 'outside-read'").get();
+  assert.equal(Number(sent?.n), 1, "the step sent the read of the head");
+  console.log(`reducer step sending an outside read (${way}): ${shown(stats)}`);
+  assert.ok(stats.statements <= BUDGET[way].step, `reducer step sending an outside read (${way}): ${stats.statements} statements, budget ${BUDGET[way].step}`);
 });
 
 for (const way of ["loaders", "one"] as const) test(`a task job's first, unbound and resumed runs (${way}) stay within their statement budgets`, async () => {

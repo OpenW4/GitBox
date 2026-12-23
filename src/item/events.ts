@@ -241,9 +241,12 @@ export function eventKeyOf(event: ItemEvent): string | null {
     case "closed": return `closed:${event.at}`;
     case "reopened": return `reopened:${event.at}`;
     case "auto-eligible": return `auto-eligible:${event.at}`;
+    case "auto-review": return `auto-review:${event.at}`;
     case "effect-failed": return `effect-failed:${event.effectId}`;
     case "comment": return `comment:${event.commentId}`;
     case "files-read": return `files:${event.head}`;
+    case "outside-read": return `outside-read:${event.head}:${event.readAt}`;
+    case "outside-listed": return `outside-listed:${event.taskId}`;
     case "merge-event": {
       const m = event.event;
       if (m.kind === "merged") return `merge:merged:${m.sha}`;
@@ -284,6 +287,11 @@ export function closeWords(kind: CloseWaitKind): string {
   }
 }
 
+/** A head move AutoCraft did not make: it names a pusher only when a source recorded one. */
+export function headMoveWords(event: Extract<ItemEvent, { kind: "head-moved" }>): string {
+  return event.pusher ? `${event.pusher} pushed ${short(event.head)}` : `The branch moved to ${short(event.head)} (not pushed by AutoCraft)`;
+}
+
 const STATE_WORDS: Record<State, string> = {
   idle: "Not started", working: "Working", waiting: "Waiting", asking: "Needs answer", parked: "Parked", merged: "Merged", closed: "Closed",
 };
@@ -291,9 +299,11 @@ const STATE_WORDS: Record<State, string> = {
 function what(event: ItemEvent): string {
   switch (event.kind) {
     case "opened": return event.itemKind === "pr" ? "Pull request opened" : "Issue opened";
-    case "head-moved": return event.own ? `AutoCraft pushed ${short(event.head)}` : `${event.pusher ?? "Someone"} pushed ${short(event.head)}`;
+    case "head-moved": return event.own ? `AutoCraft pushed ${short(event.head)}` : headMoveWords(event);
     case "checks-changed": return `Checks changed at ${short(event.head)}`;
     case "files-read": return `Files read at ${short(event.head)}`;
+    case "outside-read": return `Outside review findings read at ${short(event.head)}`;
+    case "outside-listed": return `Task ${event.taskId} listed outside review findings`;
     case "draft-changed": return event.draft ? "Marked as draft" : "Marked ready for review";
     case "base-changed": return `Base changed to ${event.base}`;
     case "mergeable-changed": return event.mergeable === "mergeable" ? "GitHub reports the branch can merge" : event.mergeable === "conflicting" ? "GitHub reports a conflict" : "GitHub has no merge state yet";
@@ -310,6 +320,7 @@ function what(event: ItemEvent): string {
     case "proposal": return `${event.by.login}: ${event.text}`;
     case "withdraw": return `${event.by.login} withdrew ${event.from === event.by.login ? "their" : `${event.from}'s`} message`;
     case "auto-eligible": return "Started by the automatic merge rule";
+    case "auto-review": return event.skipped ? "Automatic review: author not a writer, trusted user or listed contributor" : "Taken up for AutoCraft's automatic review";
     case "permissions-granted": return `GitHub permissions on ${event.owner} changed; the refused push is tried again`;
     case "carried": return `Carries ${event.from.repo}#${event.from.number} by ${event.author ?? "its author"}, whose commits it keeps`;
     case "carry-ended": return `Not carried to a pull request of AutoCraft's own: ${event.why}`;
@@ -329,16 +340,17 @@ function what(event: ItemEvent): string {
         case "refused": return `Merge refused: ${m.reason}`;
         case "merge-started": return `Merge started at ${short(m.head)}`;
         case "dry-run": return `Dry run: ${m.would}`;
-        case "joined-car": return `Joined car ${m.place.index} of the landing queue`;
+        case "joined-car": return `Joined car ${m.place.index} of the merge train`;
         case "left-car": return `Left its merge car: ${m.reason}`;
         case "ejected": return `Ejected from its merge car: ${m.reason}`;
-        case "needs-resolution": return `Does not merge onto ${short(m.base)} in the landing queue: its conflict is resolved there`;
+        case "needs-resolution": return `Does not merge onto ${short(m.base)} in the merge train: its conflict is resolved there`;
         case "car-fix-ended": return `Its merge car no longer waits for the triage of its failure: ${m.reason}`;
         case "needs-car-fix": return `Its merge car failed with no pull request named in the log: a model triages the failure on the car and fixes it where the fix is clear, kept with this pull request`;
-        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the landing queue`
-          : m.place.wait.kind === "unreadable" ? `In the landing queue: cars are built without it because ${m.place.wait.why}`
-          : m.place.wait.kind === "resolution" ? `In the landing queue: its conflict resolution waits for #${m.place.wait.behind}'s, whose changes conflict with its own`
-          : `In the landing queue: the next car waits for ${closeWords(m.place.wait.kind)}`;
+        case "car-place": return m.place.in === "car" ? `Car ${m.place.index} in the merge train`
+          : m.place.wait.kind === "unreadable" ? `In the merge train: cars are built without it because ${m.place.wait.why}`
+          : m.place.wait.kind === "resolution" ? `In the merge train: its conflict resolution waits for #${m.place.wait.behind}'s, whose changes conflict with its own`
+          : m.place.wait.kind === "next-pass" ? "In the merge train: the next merge pass closes a car"
+          : `In the merge train: the next car waits for ${closeWords(m.place.wait.kind)}`;
       }
     }
   }

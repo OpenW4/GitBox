@@ -2,15 +2,14 @@
 // (src/deps/links.ts) and the facts (src/item/facts.ts). A failed read is tried again on the infra retry series. Pure.
 import type { PrDeps } from "../data/deps/index.ts";
 import { INFRA_BACKOFF_MS, INFRA_FAILURES_MAX } from "../task/contract.ts";
-import { ensureOwner } from "../owners.ts";
+import { ensureOwner, slugOf } from "../owners.ts";
 import { DEP_FILES } from "./reader.ts";
 
 /** The `owner/name` of each repo whose owner is known (read again on a miss, as ensureOwner does), by name. */
 export async function slugsOf(names: Iterable<string>): Promise<Map<string, string>> {
   const out = new Map<string, string>();
   for (const name of new Set(names)) {
-    const o = await ensureOwner(name);
-    if (o) out.set(name, `${o}/${name}`);
+    if (await ensureOwner(name)) out.set(name, slugOf(name));
   }
   return out;
 }

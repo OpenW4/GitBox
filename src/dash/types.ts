@@ -8,6 +8,9 @@ export type Role = "operator" | "maintainer" | "viewer";
 export type User = {
   login: string;
   role: Role;
+  // A maintainer because GitHub grants write access to a tracked repo (src/dash/server/write-access.ts), not added by an
+  // operator: the maintainer's rights on the repos it may write, none of the account-level ones (src/dash/api/staff.ts).
+  auto?: boolean;
   // write, maintain or admin on <owner>/<repo>, checked against GitHub
   // (cached; re-checked when older than a minute). Handlers call this
   // before every write a person starts.

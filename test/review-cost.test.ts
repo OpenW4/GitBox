@@ -36,7 +36,7 @@ const script = (target: string, ...args: string[]) =>
 test("review-cost finds reviews by owner/name and lists the tasks of a pull request without an ended full review", { skip: sqliteOnly("the script reads the test's SQLite file") }, async () => {
   const { t, ids } = await seeded();
   try {
-    const { stdout } = await script(t.target, "storytold/designcraft", "11", "12", "--json");
+    const { stdout } = await script(t.target, "home-org/designcraft", "11", "12", "--json");
     const out = JSON.parse(stdout) as { reviews: { task: number; variant: string; costTotal: number; floored: number; checked: number }[]; unmatched: { number: number; tasks: { id: number; kind: string; scope: string; state: string }[] }[] };
     assert.deepEqual(out.reviews.map((r) => r.task), [ids.done], "the owner is dropped: the ended full review is found");
     assert.equal(out.reviews[0]!.variant, "auto");
@@ -47,7 +47,7 @@ test("review-cost finds reviews by owner/name and lists the tasks of a pull requ
     assert.ok(tasks.some((x) => x.id === ids.running && x.kind === "review" && x.scope === "full" && x.state === "running"), "the running full review is listed with its state");
     assert.ok(tasks.some((x) => x.id === ids.delta && x.scope === "delta" && x.state === "done"), "the ended delta review is listed with its scope");
 
-    const text = (await script(t.target, "storytold/designcraft", "12")).stdout;
+    const text = (await script(t.target, "home-org/designcraft", "12")).stdout;
     assert.match(text, /no ended full reviews match/);
     assert.ok(text.includes("designcraft#12") && text.includes("running") && text.includes("delta"), `the text names the pull request and its tasks:\n${text}`);
   } finally {

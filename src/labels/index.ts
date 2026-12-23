@@ -7,8 +7,10 @@ import { loadRepoSwitches } from "../data/control/index.ts";
 import { applyLabels, ensureLabels, LabelsError } from "./github.ts";
 import { countPlan, planCsv, planLabels } from "./plan.ts";
 import { openDb } from "../db/open.ts";
+import { shownRef, shownRepo } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 
-const USAGE = `usage: autocraft-server labels <command> --repo NAME [options]
+const USAGE = `usage: autocraft-server labels <command> --repo [OWNER/]NAME [options]
   ensure --repo R [--apply]                       create the missing labels of the set (dry run without --apply)
   plan   --repo R [--run RUN] [--csv FILE|-]      labels to add per open item; counts on stdout, CSV to FILE
   apply  --repo R --run RUN [--limit N] [--apply] add the planned labels; dry run without --apply;
@@ -28,7 +30,7 @@ function parse(args: string[]): { repo: string; run?: string; limit?: number; cs
   }
   if (!o.repo) fail("missing --repo");
   if (o.limit !== undefined && !(o.limit > 0)) fail("--limit must be a positive number");
-  return o as { repo: string; run?: string; limit?: number; csv?: string; apply: boolean };
+  return { ...o, repo: repoArg(o.repo!) } as { repo: string; run?: string; limit?: number; csv?: string; apply: boolean };
 }
 
 function fail(msg: string): never {
@@ -41,8 +43,8 @@ const cacheDir = () => join(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cach
 async function ensure(args: string[]): Promise<void> {
   const o = parse(args);
   const missing = await ensureLabels(new Client(500), o.repo, o.apply, { db: await openDb(), login: "cli" });
-  if (!missing.length) return console.log(`${o.repo}: all labels exist`);
-  for (const l of missing) console.log(`${o.repo}: ${o.apply ? "created" : "would create"} "${l.name}" #${l.color} (${l.description})`);
+  if (!missing.length) return console.log(`${shownRepo(o.repo)}: all labels exist`);
+  for (const l of missing) console.log(`${shownRepo(o.repo)}: ${o.apply ? "created" : "would create"} "${l.name}" #${l.color} (${l.description})`);
   if (!o.apply) console.log("dry run; add --apply to create them");
 }
 
@@ -50,15 +52,15 @@ async function plan(args: string[]): Promise<void> {
   const o = parse(args);
   const rows = await planLabels(await openDb(), o.repo, o.run);
   const c = countPlan(rows);
-  const csv = planCsv(o.repo, rows);
+  const csv = planCsv(shownRepo(o.repo), rows);
   if (o.csv === "-") return void process.stdout.write(csv);
   const path = o.csv ?? join(cacheDir(), `labels-plan-${o.repo}.csv`);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, csv);
   const a = (await loadRepoSwitches(await openDb(), [o.repo])).get(o.repo);
-  console.log(`${o.repo}: ${rows.length} open items; to add ${c.toAdd}, already labelled ${c.already}, unsettled ${c.unsettled}, conflicts ${c.conflicts}`);
+  console.log(`${shownRepo(o.repo)}: ${rows.length} open items; to add ${c.toAdd}, already labelled ${c.already}, unsettled ${c.unsettled}, conflicts ${c.conflicts}`);
   console.log(`AutoCraft ${a?.on ? "on" : "off"} for the repo; csv: ${path}`);
-  for (const r of rows.filter((x) => x.status === "conflict")) console.log(`  conflict ${o.repo}#${r.number}: settled ${r.settled}, ${r.note}`);
+  for (const r of rows.filter((x) => x.status === "conflict")) console.log(`  conflict ${shownRef(o.repo, r.number)}: settled ${r.settled}, ${r.note}`);
 }
 
 async function apply(args: string[]): Promise<void> {
@@ -85,6 +87,8 @@ export const commands = {
     run: async (args: string[]) => {
       const f = args[0] ? sub[args[0]] : undefined;
       if (!f) fail("unknown or missing subcommand");
+      // The repo owners load with the database, before --repo is read.
+      await openDb();
       await f!(args.slice(1));
     },
   },

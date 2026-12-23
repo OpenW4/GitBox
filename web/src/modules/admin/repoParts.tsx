@@ -1,9 +1,6 @@
 import { useApi } from "../../api/client";
 import type { TrackedRepo } from "../../api/types";
-import { t } from "../../../../src/i18n/index.ts";
-import { Badge } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
-import { Switch } from "../../ui/atoms/Switch";
 import { num, eventTime } from "../../lib/format";
 import { useUser } from "../../shell/UserContext";
 import { ConfirmButton } from "../../ui/molecules/ConfirmButton";
@@ -29,9 +26,12 @@ export type Write = Omit<ReturnType<typeof useWrite>, "run"> & {
 
 const isRepo = (x: unknown): x is TrackedRepo => !!x && typeof x === "object" && !Array.isArray(x) && "name" in x;
 
+/** The cached repo settings: each repo page's (`repo-admin:<name>`, a list of that repo), all of them lists of TrackedRepo. */
+const ADMIN = { predicate: (q: { queryKey: readonly unknown[] }) => String(q.queryKey[0]).startsWith("repo-admin") };
+
 /**
  * useWrite for the repo-admin writes. An endpoint answers with the one repo it changed; that repo replaces its entry in
- * the cached list (only the optimistic fields when there is a patch, so presses in flight keep their own state).
+ * the cached lists (only the optimistic fields when there is a patch, so presses in flight keep their own state).
  * Presses on one switch are sent in order.
  */
 export function useRepoWrite(): Write {
@@ -43,7 +43,7 @@ export function useRepoWrite(): Write {
   const queue = useRef(new Map<string, Promise<unknown>>());
   const pending = useRef(new Map<string, number>());
   const edit = useCallback(
-    (fn: (list: TrackedRepo[]) => TrackedRepo[]) => qc.setQueriesData<TrackedRepo[]>({ queryKey: ["repo-admin"] }, (list) => (list ? fn(list) : list)),
+    (fn: (list: TrackedRepo[]) => TrackedRepo[]) => qc.setQueriesData<TrackedRepo[]>(ADMIN, (list) => (list ? fn(list) : list)),
     [qc],
   );
   const run = useCallback(
@@ -55,7 +55,7 @@ export function useRepoWrite(): Write {
         if (Array.isArray(out)) {
           // Owners first: the views that re-render with the new list build links from them.
           await api.repoOwners().then(setRepoOwners, () => {});
-          qc.setQueriesData({ queryKey: ["repo-admin"] }, out);
+          qc.setQueriesData(ADMIN, out);
         } else if (isRepo(out)) {
           const fields = opt ? settled(Object.keys(opt.patch(out)).filter((k) => k in out)) : null;
           edit((l) => l.map((x) => (x.name !== out.name ? x : fields ? { ...x, ...Object.fromEntries(fields.map((k) => [k, out[k as keyof TrackedRepo]])) } : out)));
@@ -64,7 +64,7 @@ export function useRepoWrite(): Write {
       };
       if (!opt) return base(key, send);
       // A refetch that started before this press would bring back the old state.
-      void qc.cancelQueries({ queryKey: ["repo-admin"] });
+      void qc.cancelQueries(ADMIN);
       let before: Partial<TrackedRepo> = {};
       edit((l) =>
         l.map((x) => {
@@ -89,7 +89,7 @@ export function useRepoWrite(): Write {
           } finally {
             for (const k of fields) pending.current.set(slot(k), (pending.current.get(slot(k)) ?? 1) - 1);
             // A refetch that landed while presses were in flight may carry old state; once none is, read the truth again.
-            if (![...pending.current.values()].some((n) => n > 0)) void qc.invalidateQueries({ queryKey: ["repo-admin"] });
+            if (![...pending.current.values()].some((n) => n > 0)) void qc.invalidateQueries(ADMIN);
           }
         }),
       );
@@ -104,13 +104,15 @@ export function Toggle({ r, write }: { r: TrackedRepo; write: Write }) {
   const api = useApi();
   const operator = useUser().role === "operator";
   const key = `${r.tracked ? "untrack" : "track"}:${r.name}`;
+  // A bare name is the home owner's repo; a repo without an owner row has only its name.
+  const written = r.owner ? `${r.owner}/${r.name}` : r.name;
   if (!operator) return null;
   if (!r.tracked)
     return (
       <Button
         size="sm"
         loading={write.busy === key}
-        onClick={() => void write.run(key, () => api.repoAdmin.track(r.name))}
+        onClick={() => void write.run(key, () => api.repoAdmin.track(written))}
         className="max-md:h-11"
       >
         Track
@@ -121,7 +123,7 @@ export function Toggle({ r, write }: { r: TrackedRepo; write: Write }) {
       label="Untrack"
       confirmLabel="Untrack: hides its items"
       loading={write.busy === key}
-      onConfirm={() => void write.run(key, () => api.repoAdmin.untrack(r.name))}
+      onConfirm={() => void write.run(key, () => api.repoAdmin.untrack(written))}
     />
   );
 }
@@ -167,46 +169,6 @@ export function OptionalChecks({ r, write }: { r: TrackedRepo; write: Write }) {
           </Button>
         </div>
       )}
-    </Block>
-  );
-}
-
-/** Fix red main: its own approval beside the repo switch; a person gives it, so it acts whether or not automatic work is on. A switch for whoever may manage the repo, the state for others. */
-export function MainFixing({ r, write }: { r: TrackedRepo; write: Write }) {
-  const api = useApi();
-  const me = useUser().login;
-  const m = r.mainFixing;
-  if (!m) return null;
-  const name = t("Fix red main");
-  const key = `mainFixing:${r.name}`;
-  return (
-    <Block className="mt-4" flush title={name}>
-      <div className="flex items-center gap-x-4 gap-y-2 px-4 py-3">
-        <div className="min-w-0 flex-1">
-          <div className="text-sm text-ink/60">{t("Reruns flaky failed jobs on a red default branch, pushes a fix pull request and opens an issue for an infrastructure failure")}</div>
-          {m.approved && (
-            <div className="num text-xs text-ink/50">
-              {m.approvedBy} {m.approvedAt ? eventTime(m.approvedAt) : ""}
-            </div>
-          )}
-        </div>
-        {r.canManage ? (
-          <Switch
-            on={m.approved}
-            label={name}
-            onChange={(on) =>
-              void write.run(key, () => api.repoAdmin.approveMainFixing(r.name, on), {
-                repo: r.name,
-                patch: () => ({ mainFixing: { approved: on, approvedBy: on ? me : null, approvedAt: null } }),
-              })
-            }
-          />
-        ) : m.approved ? (
-          <Badge tone="ok">{t("Approved")}</Badge>
-        ) : (
-          <Badge>{t("Not approved")}</Badge>
-        )}
-      </div>
     </Block>
   );
 }

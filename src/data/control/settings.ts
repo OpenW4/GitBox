@@ -8,18 +8,19 @@ import { parseDomainClasses } from "../../db/domains.ts";
 import { parseWriteMode, type WriteMode } from "../../db/write-mode.ts";
 import { parsePoolSteps, poolStepsText } from "../../runner/pool-steps.ts";
 import * as kx from "../../db/kx.ts";
+import { ALLOCATED_KEY, shownRepo } from "../../owners.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
 import { loadStageLimits } from "./limits.ts";
 import { loadTrackedRepos } from "./repos.ts";
-import { dropHeld, holdSettings, processSettings, readingMark, type Held } from "./held.ts";
+import { dropHeld, holdSettings, processSettings, processTracked, readingMark, type Held } from "./held.ts";
 import { loadTrips } from "./trips.ts";
 import { DEFAULT_OPTIONAL_CHECKS } from "../../core/rules.ts";
 import { SESSION_LIMIT_DEFAULTS } from "../../task/contract.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout } from "../../worker/ext-checkouts.ts";
 import { parseExtraScripts, type ExtraScript } from "../../worker/node.ts";
 import { SOURCE_MAX_MIB_DEFAULT } from "../../worker/tarball.ts";
-import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType } from "./types.ts";
+import type { Config, ControlSnapshot, LiveConfig, RepoConfig, SettingDef, SettingKey, SettingPatch, SettingRow, SettingType, TrackedRepo } from "./types.ts";
 import { outsideJob } from "../../runner/job-scope.ts";
 
 // ---- the registry ------------------------------------------------------------------------------------------------------
@@ -47,6 +48,7 @@ export const SOURCE_MAX_MIB_MAX = 16_384;
 /** GitHub's login rules: letters, digits and single hyphens, not starting or ending with one, at most 39 characters. */
 const MENTION = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9]))*$/;
 const REPO_LIST_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const repoListKey = (s: string): boolean => REPO_LIST_NAME.test(s) || ALLOCATED_KEY.test(s);
 const stepParallelText = (raw: string | undefined): string => {
   if (raw === "none") return raw;
   const n = Number(raw);
@@ -218,7 +220,7 @@ export const SETTINGS = {
   warmReposExcluded: reg<string[]>("warm_repos_excluded", "json", [], { owner: "build" }, (r) => strings(jsonOf(r ?? "[]")).sort()),
   workspaceExclude: reg<string[]>("workspace_exclude", "json", [], { owner: "sandbox" }, (r) => {
     const v = jsonOf(r);
-    return Array.isArray(v) && v.every((x) => typeof x === "string" && REPO_LIST_NAME.test(x)) ? [...new Set((v as string[]).map((n) => n.trim()))].sort() : [];
+    return Array.isArray(v) && v.every((x) => typeof x === "string" && repoListKey(x)) ? [...new Set((v as string[]).map((n) => n.trim()))].sort() : [];
   }),
   /** The reusable workflow a repo's CI calls for its build environment (`owner/repo/.github/workflows/<file>.yml`); null: no repo has a gate. */
   buildGateWorkflow: reg<string | null>("build_gate_workflow", "text", null, { owner: "build" }, (r) => { const v = r?.trim(); return v && parseGateWorkflow(v) ? v : null; }),
@@ -258,6 +260,11 @@ export const SETTINGS = {
   remotePickMinutes: reg("remote_pick_minutes", "int", 15, { owner: "runners" }, (r) => intIn(r, 0, 24 * 60, 15)),
   /** The most calls one restricted Task Runner (src/remote/restricted.ts) holds at once, whatever Max calls at once it reports. */
   restrictedRunnerMaxCalls: reg("restricted_runner_max_calls", "int", 4, { owner: "runners" }, (r) => intIn(r, 1, 20, 4)),
+  /**
+   * The apps whose reviews and review threads count as outside findings, which a fix-up works through (src/task/review/outside-access.ts),
+   * by account name; an empty list: no app's do. A value that is not a list counts none.
+   */
+  outsideReviewApps: reg<string[]>("outside_review_apps", "json", ["coderabbitai"], { owner: "review" }, (r) => (r === undefined ? ["coderabbitai"] : strings(jsonOf(r)).map((x) => x.trim()).filter(Boolean))),
   /** An item session's turn is stopped after this long without progress (src/task/contract.ts SESSION_LIMIT_DEFAULTS). */
   sessionIdleMinutes: reg("session_idle_minutes", "int", SESSION_LIMIT_DEFAULTS.idleMinutes, { owner: "core" }, (r) => intIn(r, 1, 24 * 60, SESSION_LIMIT_DEFAULTS.idleMinutes)),
   /** The hard cap of an item session's turn, however it progresses. */
@@ -273,7 +280,7 @@ export const SETTINGS = {
   /** Where model-call transcripts are stored (src/transcripts): JSON with the bucket's secret sealed; read through src/transcripts only. */
   transcriptStore: reg<string | null>("transcript_store", "json", null, { owner: "inference", shown: false }, (r) => r ?? null),
   /** The tracked repo the hourly self-evaluation reads and files its issues on (src/eval); null: the evaluation is off. */
-  evalRepo: reg<string | null>("eval_repo", "text", null, { owner: "eval" }, (r) => { const v = r?.trim(); return v && REPO_LIST_NAME.test(v) ? v : null; }),
+  evalRepo: reg<string | null>("eval_repo", "text", null, { owner: "eval" }, (r) => { const v = r?.trim(); return v && repoListKey(v) ? v : null; }),
   /** Issues the self-evaluation's grooming closes in one run, as fixed or as duplicates together (src/eval/groom.ts); 0: it closes none. */
   evalGroomCloses: reg("eval_groom_closes", "int", 5, { owner: "eval" }, (r) => intIn(r, 0, 100, 5)),
   /** The instance-wide build feature switch (`build_feature:scan-tests`). */
@@ -389,6 +396,8 @@ type Store = {
   writes: number;
   /** The reading of each open transaction that found the snapshot due, for that transaction alone; `writes` as of that reading. */
   tx: WeakMap<object, { read: Promise<SettingsSnapshot>; map?: SettingsSnapshot; writes: number }>;
+  /** The tracked repos read for this reading of the snapshot (snapshotTrackedRepos); dropped when the snapshot is read again. */
+  tracked?: Promise<Map<string, TrackedRepo>>;
 };
 
 /** The snapshot of the pass running in the current async context, for the handle it was read on. */
@@ -399,8 +408,9 @@ const pass = new AsyncLocalStorage<Store>();
 // wrote. A planner pass writes its cursors through writeSetting, which keeps its map current.
 onControlWrite((db, table) => {
   dropHeld(db);
-  if (table !== "settings") return;
   const s = pass.getStore();
+  if (s?.db === db) s.tracked = undefined;
+  if (table !== "settings") return;
   if (s?.watch && s.db === db) {
     s.dirty = true;
     s.writes++;
@@ -427,6 +437,7 @@ const snapshotOf = async (db: Db, ...keys: string[]): Promise<Map<string, string
       s.map = new Map(held.value);
       s.from = held;
       s.at = held.at;
+      s.tracked = undefined;
     }
   }
   const read = (): Promise<SettingsSnapshot> => db.fresh(() => readSettingsSnapshot(db));
@@ -444,7 +455,7 @@ const snapshotOf = async (db: Db, ...keys: string[]): Promise<Map<string, string
   while (s.dirty || s.reread) {
     if (!s.reread) {
       s.dirty = false;
-      s.reread = read().then((m) => { s.map = m; s.at = Date.now(); s.from = undefined; }, (e) => { s.dirty = true; throw e; }).finally(() => { s.reread = undefined; });
+      s.reread = read().then((m) => { s.map = m; s.at = Date.now(); s.from = undefined; s.tracked = undefined; }, (e) => { s.dirty = true; throw e; }).finally(() => { s.reread = undefined; });
     }
     await s.reread;
   }
@@ -522,6 +533,24 @@ export async function settingsReading(db: Db): Promise<SettingsSnapshot> {
  */
 const servedOf = async (db: Db, keys: readonly string[]): Promise<ReadonlyMap<string, string | null> | undefined> =>
   (await snapshotOf(db, ...keys)) ?? processSettings(db, keys)?.value;
+
+/**
+ * The tracked repos for a check made before each of many writes: the process's held reading while it is current (no statement),
+ * else one reading per reading of the settings snapshot serving `db` here, which is read again when due and after a write to the
+ * settings or the tracked repos on its handle. Outside a snapshot, and inside a transaction, loadTrackedRepos.
+ */
+export async function snapshotTrackedRepos(db: Db): Promise<Map<string, TrackedRepo>> {
+  const s = pass.getStore();
+  if (s?.db !== db || db.transaction() || processTracked(db)) return await loadTrackedRepos(db);
+  await snapshotOf(db);
+  const read = s.tracked ??= loadTrackedRepos(db);
+  try {
+    return await read;
+  } catch (e) {
+    if (s.tracked === read) s.tracked = undefined;
+    throw e;
+  }
+}
 
 /** The stored value, undefined when the key has no row. */
 export async function setting(db: Db, key: string): Promise<string | undefined> {
@@ -729,7 +758,7 @@ export async function setTestRepo(db: Db, repo: string, on: boolean, by: string)
       q.get(q.k.selectFrom("main.tracked_repos").select("name").where("name", "=", repo)),
       q.get(q.k.selectFrom("main.settings").select("key").where("key", "=", settingKey("test_repo", repo))),
     ]));
-    if (!tracked) throw new Error(`${repo} is not tracked`);
+    if (!tracked) throw new Error(`${shownRepo(repo)} is not tracked`);
     if ((flagged !== undefined) === on) return;
     await saveSettings(db, [{ key: "test_repo", repo, value: on ? "1" : null }], by, { action: "test-repo", target: repo, details: { on } });
   });

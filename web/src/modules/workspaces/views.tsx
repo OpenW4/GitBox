@@ -23,6 +23,8 @@ import { Page } from "../../ui/organisms/Page";
 import { useUrlState } from "../../lib/hooks";
 import { useUser } from "../../shell/UserContext";
 import { t } from "../../../../src/i18n/index.ts";
+import { addedStaff } from "../../registry/permissions";
+import { repoLabel } from "../../lib/links";
 
 const STATE_TONE: Record<WorkspaceState, Tone> = { requested: "neutral", starting: "accent", seeding: "accent", ready: "ok", parked: "neutral", ended: "neutral", failed: "bad" };
 const STATE_LABEL: Record<WorkspaceState, string> = { requested: "Requested", starting: "Starting", seeding: "Seeding", ready: "Ready", parked: "Parked", ended: "Ended", failed: "Failed" };
@@ -41,7 +43,7 @@ function WorkspaceRow({ w }: { w: WorkspaceSummary }) {
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <Link to={`/workspaces/${w.id}`} className="flex min-w-0 items-center gap-2 text-sm font-medium after:absolute after:inset-0">
           <CubeIcon className="shrink-0 text-ink/50" aria-hidden />
-          <span className="code">{w.repo}</span>
+          <span className="code">{repoLabel(w.repo)}</span>
           <span className="code text-ink/50">{sha(w.baseSha)}</span>
         </Link>
         <Badge tone={STATE_TONE[w.state]}>{STATE_LABEL[w.state]}</Badge>
@@ -131,7 +133,7 @@ function AgentBuilds() {
 /** The workspace list without its page frame. */
 export function WorkspacesList() {
   const { state: f, update } = useUrlState();
-  const staff = useUser().role !== "viewer";
+  const staff = addedStaff(useUser());
   const which = f.show === "all" ? "all" : "live";
   const q = usePagedQuery(`workspaces:list:${which}`, (api, cursor) => api.workspaces.list({ state: which, cursor }), (p) => p.next);
   const rows = q.pages?.flatMap((p) => p.workspaces) ?? [];
@@ -307,7 +309,7 @@ function Detail({ id }: { id: number }) {
   const q = useQuery<WorkspaceDetail>(`workspace:${id}`, (a) => a.workspaces.get(id));
   const w = q.data;
   return (
-    <Page title={`Workspace ${id}`} sub={w && <><span className="code">{w.repo}</span> <span className="code">{sha(w.baseSha)}</span></>}>
+    <Page title={`Workspace ${id}`} sub={w && <><span className="code">{repoLabel(w.repo)}</span> <span className="code">{sha(w.baseSha)}</span></>}>
       <Link to="/workspaces" className="mt-1 inline-flex items-center text-xs text-accent-ink hover:underline max-md:min-h-11">All workspaces</Link>
       <ErrorLine error={q.error?.message} />
       {w && (
@@ -315,7 +317,7 @@ function Detail({ id }: { id: number }) {
           <Block title="Workspace" aside={<Badge tone={STATE_TONE[w.state]}>{STATE_LABEL[w.state]}</Badge>}>
             <Facts
               rows={[
-                ["Repository", <span className="code" key="r">{w.repo}</span>],
+                ["Repository", <span className="code" key="r">{repoLabel(w.repo)}</span>],
                 ["Commit", <span className="code" key="c">{w.baseSha}</span>],
                 ["Item", w.item !== null && <ItemRef key="i" repo={w.repo} number={w.item} title={null} size="sm" />],
                 ["App", w.app && <span className="code" key="a">{w.app}</span>],

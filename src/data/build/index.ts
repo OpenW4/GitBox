@@ -19,3 +19,4 @@ export { privateStepExpr } from "./fragments.ts";
 export { warmKeyOfRepo } from "./warm-key.ts";
 export { onTaskEnded, wakeWaiters } from "./ended.ts";
 export * from "./workspace-hosts.ts";
+export * from "./kubelet-unreachable.ts";

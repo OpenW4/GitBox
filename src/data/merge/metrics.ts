@@ -58,3 +58,11 @@ export async function loadBatchedEjected(db: Db, repo: string, since: string, li
   const ejected = new Set(ejections.map((e) => `${e.number}@${e.head}`).filter((k) => batched.has(k)));
   return { cars: ids.length, batched: batched.size, ejected: ejected.size };
 }
+
+/** The pull requests the mirror shows merged at or after `since`, per repo (the control panel's 24 hour count). 1 statement. */
+export async function countMergedSince(db: Db, since: string): Promise<Map<string, number>> {
+  const q = queryDb(db);
+  const rows = await q.all(q.k.selectFrom("main.items").select((eb) => ["repo", eb.fn.countAll<number>().as("n")])
+    .where("kind", "=", "pr").where("state", "=", "MERGED").where("merged_at", ">=", since).groupBy("repo"), { label: "merge.mergedSince" });
+  return new Map(rows.map((r) => [r.repo, Number(r.n)]));
+}

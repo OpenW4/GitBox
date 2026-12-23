@@ -4,13 +4,29 @@ import type { Db } from "../db/index.ts";
 import { readConfig, saveSettings, SETTINGS } from "../data/control/index.ts";
 import { parseExtCheckouts, parseGateWorkflow, type ExtCheckout, type GateConfig } from "../worker/ext-checkouts.ts";
 import { BuildError } from "./envs.ts";
+import { writtenRepo, writtenRepoOf } from "../owners.ts";
 
 const KEYS = [SETTINGS.buildGateWorkflow.name, SETTINGS.buildExtCheckouts.name];
 
-/** The gate configuration a build task or workspace runs with now. */
-export async function gateConfig(db: Db): Promise<GateConfig> {
+/** The gate configuration as the settings hold it: each checkout's repo as the operator wrote it. */
+export async function gateSettings(db: Db): Promise<GateConfig> {
   const c = await readConfig(db, KEYS);
   return { workflow: c.buildGateWorkflow, checkouts: c.buildExtCheckouts };
+}
+
+/** The key of the repo a checkout names (`owner/name`, or a bare name of the home owner's), or null when no repo is it. */
+export function checkoutRepo(written: string): string | null {
+  const i = written.indexOf("/");
+  return writtenRepo(i < 0 ? null : written.slice(0, i), written.slice(i + 1));
+}
+
+/**
+ * The gate configuration a build task or workspace runs with now: each checkout names its repo by key. One that names no known
+ * repo keeps its written name, which no task's slugs hold, so the task fails on it rather than build without the checkout.
+ */
+export async function gateConfig(db: Db): Promise<GateConfig> {
+  const g = await gateSettings(db);
+  return { ...g, checkouts: g.checkouts.map((c) => ({ ...c, repo: checkoutRepo(c.repo) ?? c.repo })) };
 }
 
 /** Sets the gate workflow (`owner/repo/.github/workflows/<file>.yml`), or clears it with "none". */
@@ -18,7 +34,7 @@ export async function setGateWorkflow(db: Db, input: string, by: string): Promis
   const v = input.trim();
   const value = v === "none" ? null : v;
   if (value !== null && !parseGateWorkflow(value)) throw new BuildError(400, "the gate workflow is written owner/repo/.github/workflows/<file>.yml");
-  const was = (await gateConfig(db)).workflow;
+  const was = (await gateSettings(db)).workflow;
   if (value !== was) await saveSettings(db, [{ key: SETTINGS.buildGateWorkflow.name, value }], by, { action: "build-gate-workflow", target: "builds", details: { workflow: value, was } });
   return value;
 }
@@ -30,9 +46,12 @@ export async function setExtCheckouts(db: Db, input: string, by: string): Promis
     let v: unknown;
     try { v = JSON.parse(input); } catch { throw new BuildError(400, "the checkouts are a JSON list"); }
     try { list = parseExtCheckouts(v); } catch (e) { throw new BuildError(400, (e as Error).message); }
+    for (const c of list) {
+      try { writtenRepoOf(c.repo); } catch (e) { throw new BuildError(400, (e as Error).message); }
+    }
   }
   const value = list.length ? JSON.stringify(list) : null;
-  const was = (await gateConfig(db)).checkouts;
+  const was = (await gateSettings(db)).checkouts;
   if (JSON.stringify(was) !== JSON.stringify(list)) await saveSettings(db, [{ key: SETTINGS.buildExtCheckouts.name, value }], by, { action: "build-ext-checkouts", target: "builds", details: { checkouts: list } });
   return list;
 }

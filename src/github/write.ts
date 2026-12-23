@@ -5,7 +5,10 @@
 // guard ran right before. Transports (querier, exec, git, merge command) stay
 // injected so tests fake them and assert the rows.
 import type { Grant, Guarded, GuardedFiling, GuardedItem, GuardedLand, GuardedRepo, Live } from "./guard.ts";
-import { auditIdentity, githubIdentity, identityFor, ownLoginTest, type WriteKind } from "./identity.ts";
+import type { PrReview } from "../task/contract.ts";
+import { isBotLogin } from "./bots.ts";
+import { auditIdentity, githubIdentity, identityFor, ownLoginTest, plainLogin, type WriteKind } from "./identity.ts";
+import { pipelineLogin } from "./pipeline-account.ts";
 
 /** The PR writes that push to a contributor's branch: a fix-up, a CI fix, a merge of the default branch. */
 export type AskKind = "fixup" | "conflict" | "cifix";
@@ -16,13 +19,15 @@ import { Client, type Querier } from "../mirror.ts";
 import { appChildEnv, AppNotInstalledError, installationToken, RepoNotInInstallationError, type TokenScope } from "./install-token.ts";
 import { type Note, withNote } from "./note.ts";
 import { isUnsent, markUnsent, rateLimited, refusedWrite, unclearWrite } from "./unsent.ts";
-import { byUs, commentMade, issueMade, type GhRead } from "./made.ts";
+import { githubReadOnly, isReadOnlyRefusal, readOnlyRefusal } from "./read-only.ts";
+import { byUs, commentMade, issueMade, reviewMade, type GhRead } from "./made.ts";
 import { scrub } from "../runner/scrub.ts";
 import { editedBody } from "./edited-body.ts";
-import { knownOwner, ownerOf, slugOf } from "../owners.ts";
+import { ghNameOf, ghRepo, knownOwner, slugOf } from "../owners.ts";
 import { AppError, appJwt, call, GITHUB_API } from "./app.ts";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
-import { currentJobId } from "../agents/call.ts";
+import { currentJobId, RepoDisabledError } from "../agents/call.ts";
+import { repoDisabledText } from "../core/scope.ts";
 import { currentScope, JobEndedError, refuseEnded, scoped } from "../runner/job-scope.ts";
 import { resumedRun } from "../runner/resuming.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -30,11 +35,12 @@ import { createHash } from "node:crypto";
 import { filterSeq, mapSeq } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { getBatch } from "../data/merge/index.ts";
-import { abandonWrites, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, type WritePace } from "../data/control/index.ts";
+import { abandonWrites, addAudit, addOwnCommits, addOwnPush, beginPacedWrite, beginWrite, beginWrites, BULK_ACTIONS, CONTENT_ACTIONS, finishWrite, finishWrites, landOwnPush, loadMadeBefore, loadPaceWaits, loadTakenWrites, loadWriteTries, releasePace, reservePace, SECONDARY_LIMIT, secondaryPause, snapshotTrackedRepos, type WritePace } from "../data/control/index.ts";
 import { effect } from "../db/effects.ts";
 import { retryRows } from "../db/rows.ts";
 
 export { GITHUB_ACTIONS } from "./actions.ts";
+export { RepoDisabledError } from "../agents/call.ts";
 export { unclearWrite } from "./unsent.ts";
 export type { Note } from "./note.ts";
 
@@ -90,15 +96,16 @@ const inAppLane = async (w: Writer, g: AnyGrant, kind: WriteKind = "other"): Pro
  * Never falls back to the box account: a failure is a clear error.
  */
 async function appEnv(w: Writer, g: AnyGrant, scope?: TokenScope): Promise<Record<string, string>> {
-  // A filing grant names its owner: a filing-only repo has no `repos` row.
-  const owner = g.scope === "filing" ? g.owner : ownerOf(g.repo);
+  // A filing grant names its owner and GitHub name: a filing-only repo has no `repos` row.
+  const { owner, name } = g.scope === "filing" ? { owner: g.owner, name: g.repo } : ghRepo(g.repo);
+  const named = scope?.also && g.scope !== "filing" ? { ...scope, also: scope.also.map((r) => ghNameOf(r)) } : scope;
   try {
-    return appChildEnv(await (w.mint ?? installationToken)(owner, g.repo, scope));
+    return appChildEnv(await (w.mint ?? installationToken)(owner, name, named));
   } catch (e) {
     const fix = "install it on the repository or set the repository's identity back to legacy";
     if (e instanceof AppNotInstalledError) throw markUnsent(new AppNoAccessError(`app identity: the GitHub App is not installed on ${owner}; ${fix}`));
-    if (e instanceof RepoNotInInstallationError) throw markUnsent(new AppNoAccessError(`app identity: ${owner}/${g.repo} is not in the GitHub App's installation; ${fix}`));
-    throw markUnsent(new Error(`app identity: no installation token for ${owner}/${g.repo}: ${oneLine(String((e as Error).message ?? e))}`));
+    if (e instanceof RepoNotInInstallationError) throw markUnsent(new AppNoAccessError(`app identity: ${owner}/${name} is not in the GitHub App's installation; ${fix}`));
+    throw markUnsent(new Error(`app identity: no installation token for ${owner}/${name}: ${oneLine(String((e as Error).message ?? e))}`));
   }
 }
 
@@ -517,6 +524,41 @@ function untrack(id: number): void {
   inFlight.delete(id);
 }
 
+/** The GitHub App's own administration, which writes to no item or repository: the read-only mode lets it through (src/github/read-only.ts). */
+const APP_ADMIN_ACTIONS: ReadonlySet<string> = new Set(["github-app-manager", "app-install-removed", "webhook-redeliver"]);
+
+/** In the read-only mode every other write is refused here, before its audit row or request: GithubReadOnlyError, marked unsent. */
+function refuseReadOnly(action: string, target: string): void {
+  if (githubReadOnly() && !APP_ADMIN_ACTIONS.has(action)) throw readOnlyRefusal(`${action} on ${target}`);
+}
+
+/**
+ * The writes whose audit target names no repo: an organization (`github-app-manager`), an account (`app-install-removed`) and a
+ * webhook delivery's GUID (`webhook-redeliver`). Every other write's target starts with the repo it writes to: `repo`, `repo#12`,
+ * `repo:branch`, `repo:<commit>`.
+ */
+const NOT_REPO_ACTIONS: ReadonlySet<string> = new Set(["github-app-manager", "app-install-removed", "webhook-redeliver"]);
+const repoOfWrite = (action: string, target: string): string | null => (NOT_REPO_ACTIONS.has(action) ? null : target.split(/[#:]/)[0]!);
+
+/**
+ * Refuses writes to a tracked repo whose AutoCraft Enabled switch is off, whoever asked for them and whatever their grant: each is
+ * audited as failed and not sent, and RepoDisabledError is thrown, a stop that job code ends on without a failure.
+ */
+async function refuseDisabled(w: Writer, action: string, rows: readonly { target: string; details: Details }[]): Promise<void> {
+  if (rows.every((r) => repoOfWrite(action, r.target) === null)) return;
+  const tracked = await snapshotTrackedRepos(w.db);
+  const off = rows.flatMap((r) => {
+    const repo = repoOfWrite(action, r.target);
+    return repo !== null && tracked.get(repo)?.enabled === false ? [{ ...r, repo }] : [];
+  });
+  if (!off.length) return;
+  await addAudit(w.db, off.map((r) => {
+    const { paceOwner: _, ...details } = r.details;
+    return { login: w.login, action, target: r.target, details: { ...details, ...jobOf(), state: "failed", sent: false, refused: "repo-disabled", error: `refused: ${repoDisabledText(r.repo)}` } };
+  }));
+  throw markUnsent(new RepoDisabledError(off[0]!.repo));
+}
+
 /**
  * Adds the row before the write, so a crash during the call leaves a "started" row: an unknown outcome. Paces the write;
  * throws WritePacedError when the wait would pass the bound. After stopWrites it parks instead, once `beforePark` has undone
@@ -524,6 +566,8 @@ function untrack(id: number): void {
  */
 async function begin(w: Writer, action: string, target: string, details: Details, owner?: string | null, beforePark?: () => Promise<void>): Promise<number> {
   refuseEnded();
+  refuseReadOnly(action, target);
+  await refuseDisabled(w, action, [{ target, details }]);
   const g = gate();
   // The caller is past the bookkeeping of its earlier write.
   g.owed = Math.max(0, g.owed - 1);
@@ -567,6 +611,8 @@ async function beginMany(w: Writer, action: string, rows: readonly { target: str
     return;
   }
   refuseEnded();
+  for (const r of rows) refuseReadOnly(action, r.target);
+  await refuseDisabled(w, action, rows);
   const g = gate();
   g.owed = Math.max(0, g.owed - 1);
   g.wake?.();
@@ -654,10 +700,10 @@ async function finish(w: Writer, id: number, details: Details, error?: string, o
  * rebuilds the result from the row of the earlier write. `lasting`: the key names one write for good (it holds the id of the card,
  * command or call the write carries out), so an earlier done row of any run is that write; without it only a done row of this job's own
  * earlier run is. `find` looks on GitHub for a write begun at `since` whose outcome was never learned, whichever run began it, leaving out
- * `taken`: what other writes are recorded to have made. Its details complete that row. Without `find` GitHub itself refuses a repeat (one open PR per head, a push over a moved branch) or the repeat does
+ * `taken`: what other writes are recorded to have made; `tried` is the details of that row, error included. Its details complete that row. Without `find` GitHub itself refuses a repeat (one open PR per head, a push over a moved branch) or the repeat does
  * no harm (a rerun).
  */
-type Once<T> = { key: string; also?: string[]; lasting?: boolean; replay: (d: Details) => T; find?: (since: string, taken: ReadonlySet<string>) => Promise<Details | null> };
+type Once<T> = { key: string; also?: string[]; lasting?: boolean; replay: (d: Details) => T; find?: (since: string, taken: ReadonlySet<string>, tried: Details) => Promise<Details | null> };
 
 /** An earlier write's outcome is unknown and could not be settled (`cause`: GitHub could not be read, or what it shows not recorded): the write was not made again. */
 export class UnsettledError extends Error {}
@@ -721,7 +767,7 @@ async function started<T>(w: Writer, identity: string, action: string, target: s
     }
     if (before && once.find) {
       try {
-        const found = await once.find(before.unknown.at, await loadTakenWrites(w.db, { target, action, since: before.unknown.at }));
+        const found = await once.find(before.unknown.at, await loadTakenWrites(w.db, { target, action, since: before.unknown.at }), before.unknown.details);
         if (found) {
           const { error: _, ...was } = before.unknown.details;
           const d = { ...was, ...found, state: "done" };
@@ -786,6 +832,8 @@ async function unaudited(w: Writer, identity: string, action: string, target: st
   const pace = identity.startsWith("user:") || unpaced ? null : { identity, owner, bulk: BULK_ACTIONS.has(action) };
   const t0 = clock();
   refuseEnded();
+  refuseReadOnly(action, target);
+  await refuseDisabled(w, action, [{ target, details: { ...details, identity } }]);
   for (;;) {
     if (gate().stoppedWhy !== null) return await park();
     if (!pace) break;
@@ -829,6 +877,11 @@ const UNASSIGN = `mutation($id: ID!, $user: ID!) {
 }`;
 const TRANSFER_ISSUE = `mutation($id: ID!, $repo: ID!) { transferIssue(input: { issueId: $id, repositoryId: $repo }) { issue { url number } } }`;
 const CREATE_LABEL = `mutation($input: CreateLabelInput!) { createLabel(input: $input) { label { id } } }`;
+/** A review thread as it is now: who opened it and who replied, and its PR's state and head. */
+const REVIEW_THREAD = `query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread {
+  isResolved pullRequest { number state headRefOid repository { nameWithOwner } } comments(first: 100) { totalCount nodes { author { login __typename } } }
+} } }`;
+const RESOLVE_THREAD = `mutation($id: ID!) { resolveReviewThread(input: { threadId: $id }) { thread { id isResolved } } }`;
 const DISMISS_REVIEW = `mutation($id: ID!, $message: String!) { dismissPullRequestReview(input: { pullRequestReviewId: $id, message: $message }) { pullRequestReview { state } } }`;
 
 /** One aliased `addLabelsToLabelable` per item, with variables `i<k>` (node id) and `l<k>` (label ids). */
@@ -927,6 +980,75 @@ export async function ghDismissReview(w: Writer, g: Guarded<"dismiss-review">, q
     (x) => ({ state: x.dismissPullRequestReview?.pullRequestReview?.state ?? null }), undefined,
     { key: onceKey(o.reviewId), replay: (d) => ({ dismissPullRequestReview: { pullRequestReview: { state: typeof d.state === "string" ? d.state : "DISMISSED" } } }) });
   return { state: r.dismissPullRequestReview?.pullRequestReview?.state ?? null };
+}
+
+/** GitHub's answer to a mutation the app has no right to make: nothing was made. */
+const NOT_ACCESSIBLE = /resource not accessible by integration/i;
+
+type ThreadNow = {
+  isResolved?: boolean; pullRequest?: { number?: number; state?: string; headRefOid?: string; repository?: { nameWithOwner?: string } } | null;
+  comments?: { totalCount?: number; nodes?: ({ author?: { login?: string; __typename?: string } | null } | null)[] };
+};
+
+/**
+ * Resolves one of AutoCraft's own review threads (GraphQL resolveReviewThread), under a grant for that PR at the head a check
+ * confirmed the fix at. The thread is read live first: `moved`, the PR is at another head; `already`, it is resolved; `refused`, the PR
+ * was closed unmerged, the thread is another account's, or a person replied in it (a reply by a deleted account counts as one, and
+ * so do replies past the first 100 comments, and a reply by a User whose name is an app's bare slug: only the box account counts as ours
+ * among Users, and a Bot's reply never counts as a person's). Only a thread none of these holds for is resolved. Made once per thread and `fix`
+ * over every try of its effect, so one a person reopened between two tries stays open; so is one found resolved already (noted as
+ * done with no request, `already` in its details). A try whose outcome was never learned (the request went out, the answer was lost)
+ * is not made again either: it is noted done (`outcomeUnknown`) and the thread is left as it is, except after a refusal for the app's
+ * rights, which a later try may go through. `still`, when given, is asked right before the mutation: when it answers no (the caller's
+ * decision about the fix changed since the effect was read) the thread is `refused` and left open. Both hold for a later effect for the same fix too: the records of the thread's earlier tries
+ * are read before anything is sent. The reads and the mutation go in the grant's lane, which reaches the PR's repo.
+ * Audited as `core-resolve-thread`.
+ */
+export async function ghResolveThread(w: Writer, g: Guarded<"resolve-thread">, q: Querier, o: { repo: string; number: number; threadId: string; head: string; fix: string; still?: () => Promise<boolean> }, details: Details = {}): Promise<"resolved" | "already" | { moved: string } | { refused: string }> {
+  covers(g, o.repo, o.number);
+  if (g.action.kind !== "resolve-thread") throw new Error(`a grant for ${g.action.kind} does not allow resolving a review thread`);
+  if (g.head !== o.head) throw new Error(`the grant holds ${o.repo}#${o.number} at ${g.head.slice(0, 7)}, not ${o.head.slice(0, 7)}`);
+  // The read has no owner variable to pick an installation by, so it goes in the grant's lane, which reaches this repo.
+  q = await laneQuery(w, g, q);
+  const t = ((await q.query(REVIEW_THREAD, { id: o.threadId })) as { node?: ThreadNow | null } | null)?.node;
+  const pr = t?.pullRequest;
+  if (!t || !pr) return { refused: "the thread is gone" };
+  if (pr.number !== o.number || pr.repository?.nameWithOwner?.toLowerCase() !== slugOf(o.repo).toLowerCase()) return { refused: "the thread is another pull request's" };
+  if (pr.state !== "OPEN" && pr.state !== "MERGED") return { refused: "the pull request was closed" };
+  if (pr.headRefOid !== o.head) return { moved: pr.headRefOid ?? "" };
+  // A try whose outcome was never learned (its request went out and the answer was lost) is not made again: the thread may have been
+  // resolved and reopened by a person since, which nothing on GitHub tells from a thread never resolved, so it is left as it is.
+  // A try GitHub refused for the app's rights is no such try: its repeat may go through once the rights are given.
+  const once = { key: onceKey(o.threadId, o.fix), lasting: true, replay: () => null, find: async (_since: string, _taken: ReadonlySet<string>, tried: Details): Promise<Details | null> => (NOT_ACCESSIBLE.test(String(tried.error ?? "")) ? null : { outcomeUnknown: true }) };
+  const target = refOf(o.repo, o.number);
+  // A later effect for the same fix (another check of it) is sent for the first time, which looks for no earlier write (started): the
+  // records of the thread's earlier tries, of any effect, are read here, so a thread left as it was stays so.
+  const earlier = await loadWriteTries(w.db, { action: "core-resolve-thread", target, keys: [once.key] });
+  if (earlier.some((r) => r.details.state === "done" || (unclearWrite(r.details) && !NOT_ACCESSIBLE.test(String(r.details.error ?? ""))))) return "already";
+  if (t.isResolved) {
+    // Found resolved: noted as done for this fix, with no request, so that a person who reopens it before a retry of the effect
+    // (another thread of it failed) has the last word, as for a thread resolved here.
+    await recorded(w, idOf(w, g), "core-resolve-thread", target, { ...details, thread: o.threadId, head: o.head, already: true }, async () => null, undefined, undefined, once);
+    return "already";
+  }
+  const own = await ownLoginTest(w.db, o.repo);
+  const [first, ...replies] = t.comments?.nodes ?? [];
+  if (!own(first?.author?.login ?? null)) return { refused: "the thread is another account's" };
+  // GitHub gives an app's login without its `[bot]`, which a person may have as their name: a reply by a User under a name that is
+  // an app slug is a person's, and only the box account (also a User) counts as ours among the Users.
+  const box = plainLogin(await pipelineLogin(w.db));
+  const person = (c: (typeof replies)[number]): boolean => {
+    const login = c?.author?.login;
+    if (!login) return true;
+    if (c?.author?.__typename === "User") return !(box !== "" && plainLogin(login) === box);
+    return !(own(login) || c?.author?.__typename === "Bot" || isBotLogin(login));
+  };
+  if (replies.some(person) || (t.comments?.totalCount ?? 0) > replies.length + 1) return { refused: "a person replied in the thread" };
+  // The caller's own decision about the fix (`still`) is asked last: the commit is the same, but AutoCraft may have put the part back on its plan.
+  if (o.still && !await o.still()) return { refused: "the part was planned again" };
+  await recorded(w, idOf(w, g), "core-resolve-thread", target, { ...details, thread: o.threadId, head: o.head },
+    () => q.query(RESOLVE_THREAD, { id: o.threadId }), undefined, undefined, once);
+  return "resolved";
 }
 
 export async function createLabel(w: Writer, g: GuardedRepo, q: Querier, repo: string, repoId: string, label: { name: string; color: string; description: string }, retry: Retry = direct, details: Details = {}): Promise<void> {
@@ -1043,6 +1165,26 @@ export async function ghComment(w: Writer, g: CommentGrant, exec: Exec, action: 
     o.stored ? ["api", "-X", "POST", `repos/${slugOf(o.repo)}/issues/${o.number}/comments`, "-F", "body=@-"] : [o.pr ? "pr" : "issue", "comment", String(o.number), "--repo", `${slugOf(o.repo)}`, "--body-file", "-"], body,
     { key: onceKey(body, ...answered(details)), lasting: answersOne(details), find: async (since, taken) => { const url = await commentMade(ghRead(exec), { repo: o.repo, number: o.number, body, since, mine: await byUs(w.db), taken }); return url === null ? null : { url }; } });
   return o.stored ? { ...r, before } : r;
+}
+
+/**
+ * Posts a review of a pull request as one GitHub pull request review (event COMMENT) at `head`, with `comments` on lines of the PR's
+ * diff (`line`, or the range `startLine` to `line`, on the new side). A live read that finds the PR closed or at another head refuses
+ * it, so no inline comment lands on code the review did not read; the caller then posts the review as a comment. The body and each
+ * comment get the note line, as each is read on its own. Made once per text and head: an earlier send's review is found by its body.
+ */
+export async function ghPrReview(w: Writer, g: CommentGrant, exec: Exec, live: Live, action: string, o: { repo: string; number: number; head: string; body: string; comments: PrReview["comments"] }, note: Note, details: Details = {}): Promise<ExecResult | { refused: string }> {
+  covers(g, o.repo, o.number);
+  if (!/^[0-9a-f]{40,64}$/.test(o.head)) return { refused: `${o.repo}#${o.number}: a pull request review is posted only at a full commit id` };
+  const read = await live(o.repo, o.number);
+  if (!read || read.state !== "OPEN") return { refused: `${o.repo}#${o.number}: ${read ? `not open on GitHub (${read.state.toLowerCase()})` : "GitHub returned no such PR"}` };
+  if (read.head !== o.head) return { refused: `${o.repo}#${o.number}: the head moved from ${o.head.slice(0, 7)} to ${read.head.slice(0, 7)}` };
+  exec = await laneExec(w, g, exec);
+  const body = posted(note, o.body);
+  const comments = o.comments.map((c) => ({ path: c.path, line: c.line, side: "RIGHT", ...(c.startLine !== undefined && { start_line: c.startLine, start_side: "RIGHT" }), body: posted(note, c.body) }));
+  return viaGh(w, idOf(w, g), exec, action, refOf(o.repo, o.number), { ...details, text: body, head: o.head, inline: comments.length, comments: comments.map((c) => ({ path: c.path, line: c.line, ...(c.start_line !== undefined && { startLine: c.start_line }), body: c.body })) },
+    ["api", "-X", "POST", `repos/${slugOf(o.repo)}/pulls/${o.number}/reviews`, "--input", "-"], JSON.stringify({ commit_id: o.head, event: "COMMENT", body, comments }),
+    { key: onceKey(body, o.head), find: async (since, taken) => { const url = await reviewMade(ghRead(exec), { repo: o.repo, number: o.number, body, since, mine: await byUs(w.db), taken }); return url === null ? null : { url }; } });
 }
 
 /**
@@ -1219,18 +1361,19 @@ export class IssueError extends Error {
   noAccess: boolean;
   /** This call sent nothing: whether an earlier try made the issue is not known (UnsettledError). */
   unsettled: boolean;
-  constructor(message: string, clear: boolean, later = false, o: { unsent?: boolean; noAccess?: boolean; unsettled?: boolean } = {}) {
-    super(message); this.clear = clear; this.later = later; this.unsent = o.unsent ?? false; this.noAccess = o.noAccess ?? false; this.unsettled = o.unsettled ?? false;
+  constructor(message: string, clear: boolean, later = false, o: { unsent?: boolean; noAccess?: boolean; unsettled?: boolean; cause?: unknown } = {}) {
+    super(message, o.cause === undefined ? undefined : { cause: o.cause }); this.clear = clear; this.later = later; this.unsent = o.unsent ?? false; this.noAccess = o.noAccess ?? false; this.unsettled = o.unsettled ?? false;
   }
 }
 
 /**
  * What a create that threw says about the issue. Only an error from before the request (marked unsent, the pacing's included) shows that this
- * call made none: anything else may have come after GitHub made it, a failed write of the audit row included.
+ * call made none: anything else may have come after GitHub made it, a failed write of the audit row included. A refusal of the read-only
+ * mode is final, not a later try's: it keeps the error as its cause.
  */
 function issueErrorOf(e: unknown): IssueError {
   const unsent = isUnsent(e), unsettled = e instanceof UnsettledError;
-  return new IssueError(oneLine(String((e as Error).message ?? e)), unsent, unsent && !(e instanceof AppNoAccessError), { unsent, noAccess: (unsettled ? e.cause : e) instanceof AppNoAccessError, unsettled });
+  return new IssueError(oneLine(String((e as Error).message ?? e)), unsent, unsent && !(e instanceof AppNoAccessError) && !isReadOnlyRefusal(e), { unsent, noAccess: (unsettled ? e.cause : e) instanceof AppNoAccessError, unsettled, cause: e });
 }
 
 /** The same of a create whose command failed. */
@@ -1331,11 +1474,11 @@ export async function createBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o:
   let r: ExecResult;
   let found: string | undefined;
   try {
-    r = await recorded(w, idOf(w, g), "discord-issue-bot", o.repo, {}, () => asBot(w, g, exec, ["issue", "create", "--repo", `${g.owner}/${g.repo}`, "--title", title, "--body-file", "-"], body),
+    r = await recorded(w, idOf(w, g), "discord-issue-bot", o.repo, {}, () => asBot(w, g, exec, ["issue", "create", "--repo", `${g.owner}/${g.ghName}`, "--title", title, "--body-file", "-"], body),
       (x) => { const m = x.stdout.match(/https:\/\/github\.com\/\S+\/issues\/(\d+)/); return m ? { url: m[0], number: Number(m[1]) } : {}; },
       (x) => (x.code === 0 && /https:\/\/github\.com\/\S+\/issues\/\d+/.test(x.stdout) ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`),
       { key: onceKey(o.repo, title, body), replay: ghReplay, find: async (since, taken) => {
-        const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: o.repo, owner: g.owner, title, body, since, mine: await byUs(w.db), taken });
+        const made = await issueMade(ghRead((_cmd, args) => asBot(w, g, exec, args)), { repo: g.ghName, owner: g.owner, title, body, since, mine: await byUs(w.db), taken });
         if (made) found = since;
         return made;
       } }, g.owner);
@@ -1353,7 +1496,7 @@ export async function labelBotIssue(w: Writer, g: GuardedFiling, exec: Exec, o: 
   try {
     covers(g, o.repo);
     const r = await recorded(w, idOf(w, g), "discord-issue-label", refOf(o.repo, o.number), { label: o.label },
-      () => asBot(w, g, exec, ["issue", "edit", String(o.number), "--repo", `${g.owner}/${g.repo}`, "--add-label", o.label]), undefined, (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`), undefined, g.owner);
+      () => asBot(w, g, exec, ["issue", "edit", String(o.number), "--repo", `${g.owner}/${g.ghName}`, "--add-label", o.label]), undefined, (x) => (x.code === 0 ? null : oneLine(x.stderr || x.stdout) || `exit code ${x.code}`), undefined, g.owner);
     return r.code === 0;
   } catch {
     return false;
@@ -1663,6 +1806,27 @@ export async function ghFastForward(w: Writer, g: GuardedLand, git: Pick<Git, "g
   if (anc.code !== 0) return refused(anc.code === 1 ? `${o.tip.slice(0, 8)} does not descend from ${o.expected.slice(0, 8)}: not a fast-forward` : `the ancestry of ${o.tip.slice(0, 8)} could not be read: ${oneLine(anc.stderr) || `exit code ${anc.code}`}`);
   return pushed(w, g, git, "main-fast-forward", `${o.repo}:${o.branch}`, { remote: slugOf(o.repo), branch: o.branch, sha: o.tip },
     `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
+}
+
+/**
+ * Moves the default branch `branch` of `repo` from `expected` to `merge`, a merge commit of `expected` and `tip` built in the bare
+ * cache, in a repo whose rules do not require up-to-date branches: refused here unless `merge`'s parents are exactly `expected`
+ * then `tip`, and refused by GitHub (the lease) when the branch is no longer at `expected`, as the fast-forward is. The push carries
+ * the objects, so a tip that was pushed to a fork lands too, and every PR whose head `tip` holds shows merged. Only a land grant
+ * (guardLand) makes it, and the audit row names the PRs it lands.
+ */
+export async function ghMergeLanding(w: Writer, g: GuardedLand, git: Pick<Git, "git">, o: { repo: string; branch: string; expected: string; tip: string; merge: string }, details: Details = {}): Promise<ExecResult> {
+  covers(g, o.repo);
+  if (!("land" in g) || g.need !== "merge") throw new Error("a merge onto the default branch needs a land grant");
+  if (![o.expected, o.tip, o.merge].every((x) => SHA_TEXT.test(x))) throw new Error("not a commit id");
+  if (!/^[A-Za-z0-9._/-]+$/.test(o.branch) || o.branch.startsWith("-") || o.branch.includes("..")) throw new Error("not a branch name");
+  const refused = (why: string): ExecResult => ({ code: 1, stdout: "", stderr: why, sent: false });
+  const read = await git.git(["rev-list", "--parents", "-n", "1", o.merge]);
+  if (read.code !== 0) return refused(`the parents of ${o.merge.slice(0, 8)} could not be read: ${oneLine(read.stderr) || `exit code ${read.code}`}`);
+  const parents = read.stdout.trim().split(/\s+/).slice(1);
+  if (parents.length !== 2 || parents[0] !== o.expected || parents[1] !== o.tip) return refused(`${o.merge.slice(0, 8)} is not a merge of ${o.expected.slice(0, 8)} and ${o.tip.slice(0, 8)}`);
+  return pushed(w, g, git, "main-merge", `${o.repo}:${o.branch}`, { remote: slugOf(o.repo), branch: o.branch, sha: o.merge },
+    `--force-with-lease=refs/heads/${o.branch}:${o.expected}`, { ...details, expected: o.expected, tip: o.tip, prs: g.land.map((m) => m.number) }, { repo: o.repo, number: null });
 }
 
 /** The HTTP status in gh's error text, or null. */

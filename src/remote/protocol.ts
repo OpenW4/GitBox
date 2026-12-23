@@ -192,9 +192,11 @@ export type HelperStatus = {
   machine?: Machine;
   /** Whether the helper runs an interactive lane beside its slots (claims with Claim.interactiveLane); absent from older helpers. */
   interactiveLane?: boolean;
+  /** The helper calls with a bearer credential and takes a Cloudflare Access service token in its place (StatusReply.credential). */
+  credentialUpgrade?: boolean;
 };
 /** The user's reserve, so a helper knows it before its first claim. */
-export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string };
+export type StatusReply = { ok: true; reserve: Reserve; /** As in ClaimReply. */ encodings?: Encoding[]; /** As in ClaimReply: the version of the Task Runner this server serves; a runner older than it may update itself. */ currentHelper?: string; /** A service token for this same credential, given once to a helper that asked (HelperStatus.credentialUpgrade): it calls with it from then on. */ credential?: { clientId: string; clientSecret: string } };
 
 /** One of the user's helpers (Task Runner credentials), for the Connect page and my_work: the session route GET /api/runners replies with these and more per runner. */
 export type HelperInfo = {
@@ -306,6 +308,11 @@ export type TaskBundle = {
    * which the dashboard enforces on each tool call (src/remote/tools.ts callTaskTool); absent, every workspace tool.
    */
   workspaceTools?: string[];
+  /**
+   * Stored with the call only, never sent (bundleOf leaves it out): the session changes code or checks a fix-up, so its item tools
+   * give it only reviews by people with checked write access (src/remote/tools.ts callTaskTool).
+   */
+  writersOnly?: true;
   maxTurns: number | null;
   /** The task budget of a call retried after it used every turn (src/remote/turn-limit.ts), in place of its prompt's; the `claude` hints carry it as they would the prompt's. */
   taskBudget?: number;
@@ -438,8 +445,8 @@ export type LoginStartReply = {
   /** Seconds until the login expires unapproved. */
   expiresIn: number;
   /**
-   * While an operator allows connecting restricted Task Runners from Discord: the bot command that approves this login there
-   * (`/autocraft runner connect <userCode>`, src/discord/runner-connect.ts). Absent otherwise.
+   * No longer sent: Discord does not approve a login code any more (`/autocraft runner connect` hands out a credential, src/discord/runner-connect.ts).
+   * A Task Runner still prints it when an older server sends it.
    */
   discordConnect?: string;
 };

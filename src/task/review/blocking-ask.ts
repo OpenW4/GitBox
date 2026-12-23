@@ -2,6 +2,7 @@
 // Haiku where Jev is unsure or unavailable (src/task/review/classify.ts). Pure; no Node imports (the prompt registry imports it).
 import { wholeReplyJson } from "../../core/reply-json.ts";
 import { FINDING_CLASSES, type FindingClass } from "../contract.ts";
+import { shownRepo } from "../../owners.ts";
 
 /** Words a reader may give for a class, after lower-casing and hyphens for spaces and underscores: the post format's words among them. */
 const CLASS_WORDS: Readonly<Record<string, FindingClass | null>> = {
@@ -46,7 +47,7 @@ export const SAMPLE_BLOCKING: BlockingAsk[] = [{
   file: "src/menu.rs",
 }];
 
-const clean = (a: BlockingAsk): BlockingAsk => ({ ...a, title: a.title.slice(0, 200), body: a.body.slice(0, BLOCKING_TEXT_CHARS), pr_title: a.pr_title.slice(0, 200) });
+const clean = (a: BlockingAsk): BlockingAsk => ({ ...a, repo: shownRepo(a.repo), title: a.title.slice(0, 200), body: a.body.slice(0, BLOCKING_TEXT_CHARS), pr_title: a.pr_title.slice(0, 200) });
 
 /** The data of one call, as one JSON string: Jev's request state and the Haiku prompt's data block. */
 export const blockingState = (a: BlockingAsk): string => JSON.stringify(clean(a), null, 1).replace(/</g, "\\u003c");

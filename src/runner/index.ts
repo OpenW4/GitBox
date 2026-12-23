@@ -33,6 +33,10 @@ import { keepSnapshot } from "../itemtools/keeper.ts";
 import { writeSync } from "node:fs";
 import { watchStalls } from "./stalls.ts";
 import { watchJobStalls } from "./job-run.ts";
+import { mergeBreakerKey } from "../item/merge-breaker.ts";
+import { repoArg } from "../cli-repo.ts";
+import { shownRepo } from "../owners.ts";
+import { TRAIN_NAME } from "../core/scope.ts";
 
 const USAGE = `usage: autocraft-server runner serve
        autocraft-server runner pool [none|core|task|all|<step>,...]
@@ -365,10 +369,12 @@ async function enqueueCmd(args: string[]): Promise<void> {
     params[k] = p.kind === "int" ? Number(rest[i + 1]) : rest[i + 1]!;
   }
   const db = await openDb();
+  // A repo parameter is written owner/name, or as a bare name of the home owner's repo; the job holds its key.
+  for (const p of step.params) if (p.kind === "repo" && typeof params[p.name] === "string" && params[p.name] !== "") params[p.name] = repoArg(params[p.name] as string);
   await scopeToTracked(db);
   try {
     const job = await enqueue(db, name, params, "cli");
-    console.log(`job ${job.id} queued: ${job.step} ${JSON.stringify(job.params)}`);
+    console.log(`job ${job.id} queued: ${job.step} ${JSON.stringify(typeof job.params.repo === "string" && job.params.repo ? { ...job.params, repo: shownRepo(job.params.repo) } : job.params)}`);
   } catch (e) {
     if (e instanceof JobError) die(e.message);
     throw e;
@@ -432,7 +438,7 @@ async function unpark(args: string[]): Promise<void> {
 const SUB: Record<string, (args: string[]) => Promise<void> | void> = { serve, exec, worker, pool, "tool-host": toolHost, park, "job-host": jobHost, admission: admissionCmd, sched: schedCmd, steps, enqueue: enqueueCmd, jobs, job: jobCmd, cancel, unpark };
 
 export const commands = {
-  pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume <stage>[:<repo>]", run: (args: string[]) => pipeline(args) },
+  pipeline: { summary: "pipeline switch and limits: on | off | drain | status | limit <step> --per-day N | resume merge:<[owner/]repo>", run: (args: string[]) => pipeline(args) },
   runner: {
     summary: "pipeline runner: serve | pool | tool-host | park | job-host | admission | sched | steps | enqueue | jobs | job | cancel | unpark",
     run: async (args: string[]) => {
@@ -448,7 +454,7 @@ const PIPELINE_USAGE = `usage: autocraft-server pipeline on [--if-draining] | of
        autocraft-server pipeline limit reset <step>|--all
        autocraft-server pipeline parallel [<N|none>]
        autocraft-server pipeline pick-minutes [<minutes>]
-       autocraft-server pipeline resume merge:<repo>`;
+       autocraft-server pipeline resume merge:<[owner/]repo>`;
 
 // Recorded as `cli`: only someone with a shell on the host can run this.
 async function pipeline(args: string[]): Promise<void> {
@@ -486,9 +492,11 @@ async function pipeline(args: string[]): Promise<void> {
     return;
   } else if (sub === "resume") {
     if (rest.length !== 1) die(PIPELINE_USAGE);
+    // `merge:<repo>`, the repo written owner/name or as a bare name of the home owner's.
+    const breaker = rest[0]!.startsWith("merge:") ? mergeBreakerKey(repoArg(rest[0]!.slice("merge:".length))) : rest[0]!;
     try {
-      await resumeStage(db, rest[0]!, "cli");
-      console.log(`${rest[0]} resumed`);
+      await resumeStage(db, breaker, "cli");
+      console.log(breaker.startsWith("merge:") ? `${TRAIN_NAME} on for ${rest[0]!.slice("merge:".length)}` : `${rest[0]} resumed`);
     } catch (e) {
       if (e instanceof TripError) die(e.message);
       throw e;

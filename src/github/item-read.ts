@@ -5,7 +5,7 @@ import { dropSyncRequestsReadBy } from "../data/mirror/index.ts";
 import { isFenced } from "../db/fence.ts";
 import type { Db } from "../db/index.ts";
 import { ONE_QUERY, writeItemNodes, type Querier } from "../mirror.ts";
-import { ownerOf } from "../owners.ts";
+import { ghRepo } from "../owners.ts";
 
 const iso = (d: Date): string => d.toISOString().replace(/\.\d+Z$/, "Z");
 
@@ -21,7 +21,7 @@ export async function readItemNow(db: Db, client: Querier, ref: { repo: string; 
   if (client.remaining !== null && client.remaining < o.reserve) return "low";
   const readAt = new Date();
   try {
-    const data = await client.query(ONE_QUERY, { owner: ownerOf(ref.repo), name: ref.repo, number: ref.number });
+    const data = await client.query(ONE_QUERY, { ...ghRepo(ref.repo), number: ref.number });
     const written = await writeItemNodes(db, [{ repo: ref.repo, n: data.repository?.issueOrPullRequest, readAt }]);
     if (!written.length) {
       o.log?.(`command read ${ref.repo}#${ref.number}: GitHub returned no item to write (missing, transferred or of another owner)`);

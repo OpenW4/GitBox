@@ -5,7 +5,7 @@ import type { Db } from "../../db/index.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "../control/audit.ts";
 import { checkEdit, normaliseBody, noteProblems, type ActiveRevision, type Problem } from "../../prompts/checks.ts";
-import { BASE_SCOPE, CLAUDE_PROMPTS, GUIDANCE_PROMPT_ID, JEV_PROMPTS, bodyVersion, codeBody, codeDefault, jevBodyVersion, type ClaudePromptId, type JevPromptId } from "../../prompts/index.ts";
+import { BASE_SCOPE, CLAUDE_PROMPTS, GUIDANCE_PROMPT_ID, JEV_PROMPTS, REVIEW_INSTRUCTIONS_ID, bodyVersion, codeBody, codeDefault, jevBodyVersion, type ClaudePromptId, type JevPromptId } from "../../prompts/index.ts";
 import { mergeEdit } from "../../prompts/locks.ts";
 import { sha256Hex } from "../../prompts/sha256.ts";
 import { invalidatePrompts } from "./active.ts";
@@ -18,7 +18,8 @@ export type SaveResult = { ok: true; rev: number; version: string } | { ok: fals
 /** The author of the revisions that hold a release default. */
 export const RELEASE_AUTHOR = "release";
 
-const isGuidance = (id: string): boolean => id === GUIDANCE_PROMPT_ID;
+/** A repository's own text (its guidance or review instructions): scope = the repo, no release default. */
+const isGuidance = (id: string): boolean => id === GUIDANCE_PROMPT_ID || id === REVIEW_INSTRUCTIONS_ID;
 const isBasePrompt = (id: string): id is ClaudePromptId | JevPromptId => id in CLAUDE_PROMPTS || id in JEV_PROMPTS;
 
 /**
@@ -59,7 +60,7 @@ async function insertActive(db: Db, id: string, scope: string, revs: PromptRevis
  * later show what a newer release changed since the edit. Guidance has no release text: its first save starts at an empty rev 1.
  */
 function releaseRow(id: string, revs: PromptRevision[]): NewRow | null {
-  if (isGuidance(id)) return revs.length ? null : { kind: "release", body: "", version: "", defaultHash: null, follows: true, fromRev: null, author: RELEASE_AUTHOR, note: "no guidance" };
+  if (isGuidance(id)) return revs.length ? null : { kind: "release", body: "", version: "", defaultHash: null, follows: true, fromRev: null, author: RELEASE_AUTHOR, note: id === GUIDANCE_PROMPT_ID ? "no guidance" : "no review instructions" };
   const d = codeDefault(id as ClaudePromptId | JevPromptId);
   if (revs.some((r) => r.follows && r.version === d.version)) return null;
   return { kind: "release", body: d.body, version: d.version, defaultHash: d.version, follows: true, fromRev: null, author: RELEASE_AUTHOR, note: "the release default" };
@@ -76,7 +77,7 @@ async function written(db: Db, fn: () => Promise<SaveResult>): Promise<SaveResul
 }
 
 /**
- * Stores an edit of a Claude or Jev prompt (scope "base") or of a repository's guidance (repo.guidance, scope = the repo) as the new
+ * Stores an edit of a Claude or Jev prompt (scope "base") or of a repository's guidance or review instructions (repo.guidance, repo.review; scope = the repo) as the new
  * active revision. `baseRev`: the active revision the editor started from (null or 1 for a prompt that has no rows yet).
  */
 export async function saveEdit(db: Db, edit: { id: string; scope: string; body: string; note: string; by: string; baseRev: number | null }): Promise<SaveResult> {

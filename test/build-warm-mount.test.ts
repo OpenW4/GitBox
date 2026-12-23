@@ -11,7 +11,7 @@ import type { WarmNode } from "../src/build/warm-status.ts";
 import type { TaskStep } from "../web/src/api/types.ts";
 import { ownersOnly } from "./helpers/repos.ts";
 
-ownersOnly({ deckcraft: "storytold" });
+ownersOnly({ deckcraft: "home-org" });
 
 test("warm starts need the key on the task's node and, on the volume, the same Cargo.lock; otherwise cold", () => {
   const prepared: Prepared = { env: { CARGO_TERM_COLOR: "always" }, mounts: [], packages: [], checkouts: [], cacheVersion: "v1", cargoLock: "a".repeat(64) };

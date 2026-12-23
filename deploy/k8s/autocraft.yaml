@@ -50,7 +50,7 @@ spec:
         fsGroup: 10001
       containers:
         - name: dashboard
-          image: ghcr.io/storytold/autocraft@sha256:070416efcd1d986541c3fc395b949b85d93ba00145fbc85f54bb8909b30080d8 # replace with your registry image
+          image: ghcr.io/<owner>/autocraft@sha256:070416efcd1d986541c3fc395b949b85d93ba00145fbc85f54bb8909b30080d8 # replace with your registry image
           args: ["dashboard"]
           env:
             - { name: AUTOCRAFT_BASE_URL, value: "https://autocraft.example.com" }
@@ -79,12 +79,12 @@ spec:
             - { name: data, mountPath: /data }
             - { name: config, mountPath: /config }
         - name: runner
-          image: ghcr.io/storytold/autocraft@sha256:070416efcd1d986541c3fc395b949b85d93ba00145fbc85f54bb8909b30080d8
+          image: ghcr.io/<owner>/autocraft@sha256:070416efcd1d986541c3fc395b949b85d93ba00145fbc85f54bb8909b30080d8
           args: ["runner"]
           env:
             - { name: AUTOCRAFT_BASE_URL, value: "https://autocraft.example.com" }
             # The image of kubernetes build environments' task, source and upload pods: this container's own image.
-            - { name: AUTOCRAFT_IMAGE, value: "ghcr.io/storytold/autocraft@sha256:070416efcd1d986541c3fc395b949b85d93ba00145fbc85f54bb8909b30080d8" }
+            - { name: AUTOCRAFT_IMAGE, value: "ghcr.io/<owner>/autocraft@sha256:070416efcd1d986541c3fc395b949b85d93ba00145fbc85f54bb8909b30080d8" }
             - name: GH_TOKEN # created by the operator; see docs/operations.md
               valueFrom:
                 secretKeyRef: { name: autocraft-github, key: token, optional: true }
@@ -115,7 +115,7 @@ spec:
         # webhook re-reads and new items; the poll, its catch-up and the daily reconcile; the chores with the
         # default-branch CI poll; and on SQLite the daily snapshot (keeping 7).
         - name: periodic
-          image: ghcr.io/storytold/autocraft@sha256:070416efcd1d986541c3fc395b949b85d93ba00145fbc85f54bb8909b30080d8
+          image: ghcr.io/<owner>/autocraft@sha256:070416efcd1d986541c3fc395b949b85d93ba00145fbc85f54bb8909b30080d8
           args: ["periodic"]
           env:
             - name: GH_TOKEN

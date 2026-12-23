@@ -12,6 +12,8 @@ import { loadAuthorHistory, loadAuthorIds } from "./data/mirror/index.ts";
 import type { Override } from "./data/access/index.ts";
 import type { AuthorHistory } from "./data/mirror/index.ts";
 import type { WhitelistInput } from "./data/intake/index.ts";
+import { shownRepo } from "./owners.ts";
+import { repoArg } from "./cli-repo.ts";
 
 export type Tier = "whitelisted" | "not" | "allow" | "deny";
 
@@ -193,8 +195,9 @@ function flag(args: string[], name: string): string | undefined {
 
 async function list(args: string[]): Promise<void> {
   const tier = flag(args, "--tier");
-  const repo = flag(args, "--repo");
-  const rows = (await contributors(await openDb(), { repo })).filter((c) => !tier || c.tier === tier)
+  const written = flag(args, "--repo");
+  const db = await openDb();
+  const rows = (await contributors(db, { repo: written === undefined ? undefined : repoArg(written) })).filter((c) => !tier || c.tier === tier)
     .sort((a, b) => b.merged - a.merged || a.login.localeCompare(b.login));
   console.log(`${"login".padEnd(28)} ${"tier".padEnd(16)} ${"merged".padStart(6)} ${"closed".padStart(6)} ${"open".padStart(5)} ${"rate".padStart(5)}`);
   for (const c of rows) {
@@ -213,7 +216,7 @@ async function show(args: string[]): Promise<void> {
     return;
   }
   const byRule = c.rule_merged ? ` (and ${c.rule_merged} merged by the automatic merge rule alone, not counted)` : "";
-  console.log(`${c.login}\n  tier: ${TIER_LABEL[c.tier]} (${w.reason})\n  merged ${c.merged}${byRule}, closed unmerged ${c.closed}, open ${c.open}\n  last merge: ${c.last_merge ?? "-"}\n  repos: ${c.repos}`);
+  console.log(`${c.login}\n  tier: ${TIER_LABEL[c.tier]} (${w.reason})\n  merged ${c.merged}${byRule}, closed unmerged ${c.closed}, open ${c.open}\n  last merge: ${c.last_merge ?? "-"}\n  repos: ${c.repos ? c.repos.split(",").map(shownRepo).join(",") : ""}`);
   if (c.override) console.log(`  override: ${c.override}${c.note ? ` — ${c.note}` : ""}`);
 }
 
@@ -246,7 +249,7 @@ const SUB: Record<string, (args: string[]) => void | Promise<void>> = {
 
 export const commands = {
   whitelist: {
-    summary: "contributor whitelist: list [--tier T] [--repo R] | show LOGIN | allow|deny LOGIN [--note T] | clear LOGIN | rule [--min-merged N] [--min-rate R]",
+    summary: "contributor whitelist: list [--tier T] [--repo [OWNER/]R] | show LOGIN | allow|deny LOGIN [--note T] | clear LOGIN | rule [--min-merged N] [--min-rate R]",
     async run(args: string[]): Promise<void> {
       const [sub, ...rest] = args;
       const fn = sub ? SUB[sub] : undefined;

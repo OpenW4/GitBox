@@ -15,7 +15,7 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   // The Stats page's spend and model-call rates come from agent_runs.
   ["v2:stats-", ["agents"]],
   ["v2:", ["core", "items"]],
-  // The Overview reads nearly every queue: items and tasks (core), the mirror's merges, the landing queues, jobs, breakers and limits, the
+  // The Overview reads nearly every queue: items and tasks (core), the mirror's merges, the merge trains, jobs, breakers and limits, the
   // Task Runners and their calls, build environments and workspaces. Its service numbers come from runner marks no topic moves,
   // so the page also reads again on a timer.
   ["v2:overview", ["core", "items", "queue", "jobs", "limits", "remote-helpers", "remote-calls", "agents", "envs", "tasks", "workspaces"]],
@@ -39,6 +39,8 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["discord-account", ["discord-links"]],
   ["repos", ["repos"]],
   ["repo-admin", ["repos", "sync", "settings", "build-features", "envs"]],
+  // A repo's trusted users: their table moves the access topic.
+  ["trusted:", ["access"]],
   ["contributors:", ["items", "settings"]],
   ["access", ["access"]],
   // Making and revoking a token writes an audit row.
@@ -47,9 +49,10 @@ const RULES: [prefix: string, topics: Topic[]][] = [
   ["runners", ["remote-helpers", "access"]],
   ["runner-pending:", ["access"]],
   ["audit:", ["access"]],
-  // Prompts, their revisions and the repos' guidance; the list also says who may edit, which follows access.
+  // Prompts, their revisions and the repos' guidance and review instructions; the list also says who may edit, which follows access.
   ["prompt", ["prompts", "access"]],
   ["guidance:", ["prompts", "access"]],
+  ["review-instructions:", ["prompts", "access"]],
   ["pipeline-state", ["settings", "jobs", "limits", "outside"]],
   ["outside-held", ["outside", "items", "repos"]],
   ["pipeline-jobs:", ["jobs", "usage"]],

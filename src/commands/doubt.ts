@@ -45,30 +45,43 @@ const AFTER_ITEMS = new RegExp(String.raw`(?<![\w-])(?:only\s+)?(?:after|once|wh
 /** Going on without an item: "without #450", "without waiting for lib#12". */
 const WITHOUT_ITEM = new RegExp(String.raw`(?<![\w-])without\s+(?:waiting\s+(?:for|on)\s+)?(${WAIT_REF})${CLAUSE_END}`, "gi");
 
-/** The items a wait clause names, as repo name ("" when not written) and number. */
-const waitRefs = (s: string): { repo: string; number: number }[] =>
-  [...s.matchAll(/(?:((?:[\w.-]+\/)?[\w.-]+)?#|(?:issue|pr|pull\s+request)\s+)(\d+)/gi)].map((m) => ({ repo: (m[1] ?? "").split("/").pop()!.toLowerCase(), number: Number(m[2]) }));
-/** Whether every item of a wait clause is one of the plan's own (`mine`, as written): the same number and repo, where none written is `repo`. */
-const allMine = (clause: string, mine: readonly string[], repo: string): boolean => {
-  const own = mine.flatMap(waitRefs);
-  const said = waitRefs(clause);
-  const here = repo.split("/").pop()!.toLowerCase();
-  return said.length > 0 && said.every((r) => own.some((o) => o.number === r.number && (o.repo || here) === (r.repo || here)));
+type WaitRef = { owner: string | null; repo: string; number: number };
+/** `owner/name` or a bare name ("" when none is written) as its owner (null when not written) and name. */
+const splitRepo = (s: string): { owner: string | null; repo: string } => {
+  const i = s.indexOf("/");
+  return i < 0 ? { owner: null, repo: s } : { owner: s.slice(0, i), repo: s.slice(i + 1) };
+};
+/** The items a wait clause names, as written owner and repo name and number. */
+const waitRefs = (s: string): WaitRef[] =>
+  [...s.matchAll(/(?:((?:[\w.-]+\/)?[\w.-]+)?#|(?:issue|pr|pull\s+request)\s+)(\d+)/gi)].map((m) => ({ ...splitRepo(m[1] ?? ""), number: Number(m[2]) }));
+/**
+ * Whether every item of a wait clause is one of the plan's own (`mine`, as written): the same number and repo, where none written is
+ * `repo`, and the same owner when both have one. A bare name's owner is `owner(name)`; without it only written owners are compared.
+ */
+const allMine = (clause: string, mine: readonly string[], repo: string, owner?: (name: string) => string | null): boolean => {
+  const here = splitRepo(repo);
+  const full = (r: WaitRef): { owner: string | null; repo: string } => {
+    const at = r.repo ? r : here;
+    return { owner: (at.owner ?? (at.repo && owner ? owner(at.repo) : null))?.toLowerCase() ?? null, repo: at.repo.toLowerCase() };
+  };
+  const own = mine.flatMap(waitRefs).map((r) => ({ ...full(r), number: r.number }));
+  const said = waitRefs(clause).map((r) => ({ ...full(r), number: r.number }));
+  return said.length > 0 && said.every((r) => own.some((o) => o.number === r.number && o.repo === r.repo && (o.owner === null || r.owner === null || o.owner === r.owner)));
 };
 
 /**
  * The text without the conditions the plan meets anyway: green CI beside a merge, the review beside a merge that reviews first, a
  * wait for exactly the items its after waits for (`after`), and going on without the item its ignore names (`ignore`). `repo`: the
- * item's, which a bare #n names.
+ * item's, which a bare #n names. `owner`: the owner of a repo named without one, so another owner's same-name repo is not the plan's.
  */
-export function withoutAccepted(text: string, o: { merges: boolean; reviews: boolean; after?: readonly string[]; ignore?: readonly string[]; repo?: string }): string {
+export function withoutAccepted(text: string, o: { merges: boolean; reviews: boolean; after?: readonly string[]; ignore?: readonly string[]; repo?: string; owner?: (name: string) => string | null }): string {
   let s = text;
   for (const { re, needs } of ACCEPTED) if (o.merges && (needs === "merge" || o.reviews)) s = s.replace(re, " ");
   // Again until nothing changes: a wait that ends the sentence only once the clause after it is gone ("after #3 without #4").
   for (let before = ""; before !== s;) {
     before = s;
-    if (o.after?.length) s = s.replace(AFTER_ITEMS, (m, refs: string) => (allMine(refs, o.after!, o.repo ?? "") ? " " : m));
-    if (o.ignore?.length) s = s.replace(WITHOUT_ITEM, (m, ref: string) => (allMine(ref, o.ignore!, o.repo ?? "") ? " " : m));
+    if (o.after?.length) s = s.replace(AFTER_ITEMS, (m, refs: string) => (allMine(refs, o.after!, o.repo ?? "", o.owner) ? " " : m));
+    if (o.ignore?.length) s = s.replace(WITHOUT_ITEM, (m, ref: string) => (allMine(ref, o.ignore!, o.repo ?? "", o.owner) ? " " : m));
   }
   return s;
 }

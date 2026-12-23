@@ -1,6 +1,7 @@
 // Reading model answers for the area prompts. Pure functions: tests feed them fake replies.
 import { AREAS_MAX, AREAS_MIN, AREA_DESCRIPTION_MAX, AREA_NAME_MAX, AREA_SURE, NONE_OF_THESE, SUGGEST_MAX, type Area } from "./types.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { answerRef } from "../classify/parse.ts";
 
 const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 // "none" names the items without an area in item filters (`area=none`), so no area may take it.
@@ -50,7 +51,7 @@ export function parseAreaReply(text: string, refs: string[], areas: Area[]): { a
   if (Array.isArray(arr)) {
     for (const o of arr as Record<string, unknown>[]) {
       if (!o || typeof o !== "object") continue;
-      const ref = String(o.ref ?? "");
+      const ref = answerRef(o.ref);
       const area = canonicalArea(o.area, areas);
       if (refs.includes(ref) && !answers.has(ref) && area !== undefined) answers.set(ref, area);
     }

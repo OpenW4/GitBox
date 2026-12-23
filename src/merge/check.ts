@@ -4,6 +4,7 @@
 // neutral with the reason once the item leaves the queue. A ruleset that requires the check from the app lets only AutoCraft
 // merge. Every write goes through src/github/write.ts with the app's installation token, which is what a ruleset pins.
 import type { Db } from "../db/index.ts";
+import { githubReadOnly } from "../github/read-only.ts";
 import { guardRepo, type Guarded, type GuardedRepo } from "../github/guard.ts";
 import { ghCheckRun, httpStatus, type Writer } from "../github/write.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/exec.ts";
@@ -24,6 +25,8 @@ import { t } from "../i18n/index.ts";
 import { envVar } from "../env.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
 import { openDb } from "../db/open.ts";
+import { shownRepo } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 
 export { MERGE_CHECK_NAME };
 
@@ -55,7 +58,7 @@ async function checkRepos(db: Db): Promise<{ on: Set<string>; dry: Set<string> }
 
 /** Turns the repo's merge check on or off, audited as `merge-check-setting`. Returns false when nothing changed. */
 export async function setMergeCheck(db: Db, by: string, repo: string, on: boolean): Promise<boolean> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${repo} is not tracked`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
   if ((await mergeCheckOn(db, repo)) === on) return false;
   await saveSettings(db, [{ key: def().name, repo, value: on ? "on" : null }], by, { action: "merge-check-setting", target: repo, details: { on } });
   if (!on) await clearMergeCheckUnseen(db, repo);
@@ -124,11 +127,11 @@ export function queueText(v: Pick<View, "public" | "label"> & { queue: View["que
   // The check run is public on GitHub: the state's public form, never its runner or infrastructure detail.
   if (!q) return clip(v.public || v.label);
   if (q.car) {
-    const car = t("Car {index} in the landing queue", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
+    const car = t("Car {index} in the merge train", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
     if (q.car.minutesLeft === null) return t("{car}: CI starts", { car });
     return q.car.minutesLeft > 0 ? t("{car}: about {minutes} minutes of CI left", { car, minutes: q.car.minutesLeft }) : t("{car}: CI ends soon", { car });
   }
-  return q.batch !== null ? t("In merge batch {batch}", { batch: q.batch }) : q.place <= QUEUE_EXACT ? t("#{place} in line", { place: q.place }) : t("In the landing queue");
+  return q.batch !== null ? t("In merge batch {batch}", { batch: q.batch }) : q.place <= QUEUE_EXACT ? t("#{place} in line", { place: q.place }) : t("In the merge train");
 }
 
 /**
@@ -251,6 +254,8 @@ export async function noteTakenBack(db: Db, at: string, item: ItemKey): Promise<
  * same state can be queued again (after a failed or skipped write, or on a return to an earlier state). Returns how many were queued.
  */
 export async function queueMergeCheckEffects(db: Db, at: string, o: CheckScope = {}): Promise<number> {
+  // The read-only mode would refuse each write, and a later pass would queue the keyless effect again.
+  if (githubReadOnly()) return 0;
   const effects: Effect[] = [];
   const wanted = await wantedOf(db, at, o);
   const pending = wanted.length ? await pendingEffects(db, "merge-check", wanted.filter((w) => w.want).map((w) => w.item)) : new Map<string, Effect>();
@@ -393,14 +398,14 @@ export const commands = {
       const db = await openDb();
       const [a, b] = args;
       if (a && a !== "--repo" && (b === "on" || b === "off") && args.length === 2) {
-        const changed = await setMergeCheck(db, "cli", a, b === "on");
+        const changed = await setMergeCheck(db, "cli", repoArg(a), b === "on");
         console.log(`${a}: merge check ${b}${changed ? "" : " (unchanged)"}`);
         return;
       }
       if (args.length && !(a === "--repo" && b && args.length === 2)) throw new Error(USAGE);
       const on = await mergeCheckRepos(db);
-      const repos = b ? [b] : [...(await loadTrackedRepos(db)).keys()].sort();
-      for (const r of repos) console.log(`${r}: merge check ${on.has(r) ? "on" : "off"}`);
+      const repos = b ? [repoArg(b)] : [...(await loadTrackedRepos(db)).keys()].sort();
+      for (const r of repos) console.log(`${shownRepo(r)}: merge check ${on.has(r) ? "on" : "off"}`);
     },
   },
 };

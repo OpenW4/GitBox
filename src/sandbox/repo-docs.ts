@@ -8,8 +8,8 @@ import { mkdir, mkdtemp, readdir, rename, rm, stat, utimes, writeFile } from "no
 import { basename, dirname, join } from "node:path";
 import { exec, fixupDir, Git } from "../github/git.ts";
 import { checkoutRoot, pruneCheckoutsSoon } from "./checkout.ts";
-import { SHARED_NAME } from "./command.ts";
-import { ownerOf } from "../owners.ts";
+import { sharedName } from "./command.ts";
+import { ghNameOf, ownerOf } from "../owners.ts";
 
 /** Repository file name -> name in the docs directory. */
 export const DOC_FILES: Record<string, string> = { "AGENTS.md": "AGENTS.txt", "ROADMAP.md": "ROADMAP.md" };
@@ -44,7 +44,7 @@ export function defaultDocsDeps(): DocsDeps {
     },
     async read(repo, branch, sha) {
       const g = new Git(exec, fixupDir(), repo);
-      return (await g.fetchBranch(ownerOf(repo), repo, branch, sha)) ? docsAt(g, sha) : {};
+      return (await g.fetchBranch(ownerOf(repo), ghNameOf(repo), branch, sha)) ? docsAt(g, sha) : {};
     },
   };
 }
@@ -65,7 +65,7 @@ const exists = async (p: string): Promise<boolean> => {
  * (or anything fails: the call then runs without the docs).
  */
 export async function repoDocsFor(repo: string, branch: string, d: DocsDeps = defaultDocsDeps(), root = docsRoot(), now = Date.now()): Promise<string | null> {
-  if (!SHARED_NAME.test(repo)) return null;
+  if (!sharedName(repo)) return null;
   try {
     const key = `${repo}@${branch}`;
     let h = heads.get(key);
@@ -99,5 +99,5 @@ export async function repoDocsFor(repo: string, branch: string, d: DocsDeps = de
 /** The repository a checkout under the checkout root belongs to (`<root>/<repo>/<sha>`), or undefined for any other directory. */
 export function repoOfCheckout(dir: string): string | undefined {
   const repo = basename(dirname(dir));
-  return dirname(dirname(dir)) === checkoutRoot() && SHARED_NAME.test(repo) ? repo : undefined;
+  return dirname(dirname(dir)) === checkoutRoot() && sharedName(repo) ? repo : undefined;
 }

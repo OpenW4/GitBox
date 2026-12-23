@@ -111,5 +111,12 @@ test("writes that create no content are neither paced nor counted against the bu
     assert.equal(s.sleeps.length, 0);
     for (let i = 0; i < PACE_PER_MINUTE - 1; i++) await s.post();
     await assert.rejects(s.post(), WritePacedError); // content-creating writes fill it
+    // The read-only mode refuses item writes, not the App's own administration: a redelivery still goes out.
+    process.env.AUTOCRAFT_GITHUB_READ_ONLY = "1";
+    try {
+      await redeliverWebhook(s.w, { app, id: "ro", guid: "g-ro", event: "issues", apiBase });
+    } finally {
+      delete process.env.AUTOCRAFT_GITHUB_READ_ONLY;
+    }
   } finally { server.close(); }
 });

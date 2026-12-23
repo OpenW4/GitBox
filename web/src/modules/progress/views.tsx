@@ -10,6 +10,7 @@ import { day, num, pct } from "../../lib/format";
 import { DoneSplit, FunnelChart, OUTCOMES, Sparkline, StackBar, Throughput, DONE_PARTS } from "./charts";
 import { useIsPhone } from "../../shell/useMedia";
 import { Headline } from "./headline";
+import { repoLabel } from "../../lib/links";
 
 const doneTotal = (d: RepoProgress["done"]) => d.mergedByPipeline + d.closedByPipeline + d.closedByOthers;
 
@@ -193,7 +194,7 @@ function RepoCards({ p }: { p: Progress }) {
       {rows.map((r) => (
         <li key={r.repo} className="border-b border-line px-4 py-2.5 last:border-0">
           <div className="flex items-baseline gap-2 text-sm">
-            <span className="font-medium">{r.repo}</span>
+            <span className="font-medium">{repoLabel(r.repo)}</span>
             <span className="num ml-auto">{num(r.funnel.open)} open</span>
           </div>
           {r.funnel.open > 0 && (

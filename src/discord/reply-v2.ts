@@ -13,9 +13,10 @@ import { parseReplyRef, publicShown, type Shown } from "./request-v2.ts";
 import { MISSING_ACCESS, RestError, UNKNOWN_CHANNEL } from "./rest.ts";
 import { answerAndFollow, sendToFollow, type ThreadRest } from "./threads.ts";
 import { discordDetail } from "./visibility.ts";
+import { keyOrWritten, shownRef } from "../owners.ts";
 
 const MARKER = /\n*<!-- autocraft-effect:[^>]*-->\s*$/;
-const refOf = (i: { repo: string; number: number }): string => `${i.repo.split("/").pop()!}#${i.number}`;
+const refOf = (i: { repo: string; number: number }): string => shownRef(keyOrWritten(i.repo), i.number);
 
 /**
  * The writer for `reply` effects. A reply on another surface, or one with no Discord target, is nothing to post here and settles.

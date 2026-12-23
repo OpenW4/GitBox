@@ -1,6 +1,7 @@
 // When the self-evaluation runs: once an hour, only while the setting eval_repo names a tracked repo.
 import type { Db } from "../db/index.ts";
 import { loadTrackedRepos, saveSettings, setting, SETTINGS } from "../data/control/index.ts";
+import { shownRepo } from "../owners.ts";
 
 export const EVAL_REPO_KEY = "eval_repo";
 /** Least time between two eval jobs (the owner asked for hourly runs). */
@@ -14,6 +15,6 @@ export async function evalRepo(db: Db): Promise<string | null> {
 
 /** Sets the eval repo (a tracked repo) or clears it with null; audited as `eval-repo`. */
 export async function setEvalRepo(db: Db, repo: string | null, by: string): Promise<void> {
-  if (repo !== null && !(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${repo} is not a tracked repo`);
+  if (repo !== null && !(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not a tracked repo`);
   await saveSettings(db, [{ key: EVAL_REPO_KEY, value: repo }], by, { action: "eval-repo", target: "pipeline", details: { repo } });
 }

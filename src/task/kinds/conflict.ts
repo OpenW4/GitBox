@@ -23,7 +23,7 @@ import { workspaceDeps, type WorkspaceDeps } from "../workspace.ts";
 import { turnText } from "./prompt-text.ts";
 import { branchOf, defaultIdentity, harnessError, landsOwnSide, lintUnclean, mergeDefault, mergeSource, mergeTitle, pushCleanMerge, pushTarget, reportEnd, upToDate, type MergeDeps, type MergeSide } from "./update.ts";
 import { addResolution } from "../../data/landing/index.ts";
-import { ownerOf, slugOf } from "../../owners.ts";
+import { ghNameOf, ownerOf, shownRef, slugOf } from "../../owners.ts";
 import { loadTrain } from "../../data/merge/index.ts";
 import { pinMergedDefault, tasksOf } from "../../data/task/index.ts";
 import { gh } from "../review/diff.ts";
@@ -75,7 +75,7 @@ export function conflictPrompt(input: SessionInput, c: ConflictContext | null): 
       ? [`/work/src holds the merge of ${onto} into the pull request's head (${short(c.head)}). These files have conflict markers:`, ...c.files.map((f) => `- ${f}`)]
       : ["/work/src holds the merge of the default branch into the pull request's head, with conflict markers in the conflicted files."];
   const lines = [
-    `# Resolve the merge conflicts of pull request ${input.task.item.repo}#${input.task.item.number}: ${input.item.title}`,
+    `# Resolve the merge conflicts of pull request ${shownRef(input.task.item.repo, input.task.item.number)}: ${input.item.title}`,
     "",
     ...merge,
     "",
@@ -125,7 +125,7 @@ export const commitOnGitHub: CommitRead = async (repo, sha) => {
 async function carBase(db: Db, side: MergeSide, repo: string, base: string, onGitHub: CommitRead): Promise<MergeSide | { gone: string }> {
   const have = async () => (await side.git.git(["cat-file", "-e", `${base}^{commit}`])).code === 0;
   if (!await have()) {
-    return await side.git.fetchCommit(ownerOf(repo), repo, base) ? { ...side, defaultHead: base } : { gone: "is no longer in AutoCraft's clone or on GitHub" };
+    return await side.git.fetchCommit(ownerOf(repo), ghNameOf(repo), base) ? { ...side, defaultHead: base } : { gone: "is no longer in AutoCraft's clone or on GitHub" };
   }
   if (await goneFromGitHub(db, repo, base, onGitHub)) return { gone: GONE };
   return { ...side, defaultHead: base };

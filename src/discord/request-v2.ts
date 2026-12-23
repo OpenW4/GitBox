@@ -12,6 +12,7 @@ import { t } from "../i18n/index.ts";
 import type { ItemKey } from "../item/contract.ts";
 import { writeAccess, type PermissionFn } from "../remote/permission.ts";
 import { discordDetail } from "./visibility.ts";
+import { keyOrWritten, shownRef } from "../owners.ts";
 
 /** The reply target a request carries: `discord:<guild>/<channel>/<message>` (the message is the interaction id for a slash command). */
 export const replyRef = (a: { guildId: string; channelId: string; messageId: string }): string => `discord:${a.guildId}/${a.channelId}/${a.messageId}`;
@@ -31,7 +32,7 @@ export type Shown = {
 
 export const coreV2On = async (db: Db): Promise<boolean> => SETTINGS.coreV2.read(await setting(db, SETTINGS.coreV2.name));
 
-const shortKey = (i: { repo: string; number: number }): ItemKey => ({ repo: i.repo.split("/").pop()!, number: i.number });
+const shortKey = (i: { repo: string; number: number }): ItemKey => ({ repo: keyOrWritten(i.repo), number: i.number });
 const refOf = (i: ItemKey): string => `${i.repo}#${i.number}`;
 
 /**
@@ -47,7 +48,7 @@ export function shownOf(result: RequestResult): Shown {
     // A question's line stays whole: the public form cuts it at its first clause.
     const shown = r.ok ? (r.view.question ? r.view.line : r.view.public) : "";
     const text = shown && !r.line.includes(shown) ? `${r.line}\n${shown}` : r.line;
-    lines.push(many ? t("{ref}: {line}", { ref: refOf(r.item), line: text }) : text);
+    lines.push(many ? t("{ref}: {line}", { ref: shownRef(shortKey(r.item).repo, r.item.number), line: text }) : text);
     items.push({ ...r.item, line: text, outcome: r.ok ? "run" : "no" });
   }
   const readOnly = result.reading.commands.length > 0 && result.reading.commands.every((c) => c.word === "do" && c.form === "read-only");
@@ -111,7 +112,7 @@ export async function publicShown(db: Db, shown: Shown): Promise<string[]> {
   const many = shown.items.length > 1;
   const lines: string[] = [];
   for (const i of shown.items) {
-    const ref = refOf(shortKey(i));
+    const ref = shownRef(shortKey(i).repo, i.number);
     if (!quiet(i)) { lines.push(many ? t("{ref}: {line}", { ref, line: i.line }) : i.line); continue; }
     const row = (await loadItems(db, [shortKey(i)], "labels")).values().next().value;
     lines.push([`${ref}: ${i.outcome === "run" ? t("ran") : t("did not run")}.`, row?.url].filter(Boolean).join(" "));

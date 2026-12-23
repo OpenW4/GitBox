@@ -8,6 +8,7 @@ import { Discord } from "./Discord";
 import { MySettings } from "./MySettings";
 import { PendingLogin, TaskRunners } from "./Runners";
 import { RunnerGuide } from "./Setup";
+import { addedStaff } from "../../registry/permissions";
 
 /** The Connect page's views, switched with chips as on the merge queue; the setup guide is a view of its own. */
 const TABS = [
@@ -17,12 +18,12 @@ const TABS = [
 
 /**
  * Connect: a login waiting for approval (`?runner=CODE`), then Agent and CLI access (agent tokens and CLI logins), Task Runners
- * (optional; My settings once there is one) and Discord. A viewer sees Agent and CLI access only.
+ * (optional; My settings once there is one) and Discord. A viewer sees Agent and CLI access only; a maintainer by GitHub write access also Discord.
  */
 export function ConnectView({ user }: ViewProps) {
   const { tab = "" } = useParams();
   const [sp] = useSearchParams();
-  const staff = user.role !== "viewer";
+  const staff = addedStaff(user);
   const runners = useQuery("runners", (a) => a.runners.list(), { enabled: staff });
   if (!TABS.some(([x]) => x === tab) || (tab && !staff)) return <Navigate to="/connect" replace />;
   const any = !!runners.data?.runners.some((r) => r.taskRunner);
@@ -46,7 +47,7 @@ export function ConnectView({ user }: ViewProps) {
           <AgentAccess user={user} />
           {staff && <TaskRunners />}
           {staff && any && <MySettings />}
-          {staff && <Discord />}
+          {user.role !== "viewer" && <Discord />}
         </>
       )}
     </Page>

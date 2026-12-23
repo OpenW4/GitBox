@@ -36,7 +36,7 @@ const calls: { args: string[]; input?: string }[] = [];
 let junk = false;
 const hooks: FileHooks = {
   box, provider, baseUrl: "https://craft.example",
-  exec: async (_cmd, args, opts) => { calls.push({ args, input: opts?.input }); return { code: 0, stdout: args[1] === "create" ? "https://github.com/storytold/photocraft/issues/41\n" : "", stderr: "" }; },
+  exec: async (_cmd, args, opts) => { calls.push({ args, input: opts?.input }); return { code: 0, stdout: args[1] === "create" ? "https://github.com/home-org/photocraft/issues/41\n" : "", stderr: "" }; },
   judge: { jev: async () => (junk ? 0.95 : 0.05), haiku: async () => junk },
 };
 const deps = { db, log: () => {} };
@@ -69,12 +69,12 @@ describe("filing from Discord", () => {
     assert.equal(calls.length, 0);
     junk = false;
     const r = await fileIssue(deps, req, hooks);
-    assert.deepEqual(r, { status: "filed", number: 41, url: "https://github.com/storytold/photocraft/issues/41", login: "octo" });
+    assert.deepEqual(r, { status: "filed", number: 41, url: "https://github.com/home-org/photocraft/issues/41", login: "octo" });
     assert.equal(calls[0]!.input, "Quality 40 gives the same size as 100.\n\nFiled from Discord with AutoCraft.");
     assert.ok(calls[1]!.args.includes("bug"), "labelled");
     const a = (await db.get(db.k.selectFrom("audit").select(["login", "target", "details"]).where("action", "=", "discord-issue-open")))!;
     const det = JSON.parse(a.details!);
-    assert.deepEqual([a.login, a.target, det.state, det.number, det.url], ["octo", "photocraft", "done", 41, "https://github.com/storytold/photocraft/issues/41"]);
+    assert.deepEqual([a.login, a.target, det.state, det.number, det.url], ["octo", "photocraft", "done", 41, "https://github.com/home-org/photocraft/issues/41"]);
     assert.ok(!a.details!.includes("Quality 40"), "the text is not kept in the audit row");
     assert.equal((await db.get(db.k.selectFrom("audit").select((eb) => eb.fn.countAll<number>().as("c")).where("action", "=", "discord-issue-label")))!.c, 1);
   });
@@ -110,7 +110,7 @@ describe("Submit for me", () => {
     const ran: { args: string[]; input?: string; token?: string }[] = [];
     const bot = {
       judge: hooks.judge, mint: async () => "ghs_install",
-      exec: (async (_cmd, args, opts) => { ran.push({ args, input: opts?.input, token: opts?.env?.GH_TOKEN }); return { code: 0, stdout: args[1] === "create" ? "https://github.com/storytold/photocraft/issues/77\n" : "", stderr: "" }; }) as NonNullable<FileHooks["exec"]>,
+      exec: (async (_cmd, args, opts) => { ran.push({ args, input: opts?.input, token: opts?.env?.GH_TOKEN }); return { code: 0, stdout: args[1] === "create" ? "https://github.com/home-org/photocraft/issues/77\n" : "", stderr: "" }; }) as NonNullable<FileHooks["exec"]>,
     };
     const ask = { ...req, reporter: "rep2", reporterName: "@ana_1", drafted: true };
     assert.equal((await fileAsBot(deps, ask, bot)).status, "refused", "the box account never files for Discord");
@@ -118,7 +118,7 @@ describe("Submit for me", () => {
 
     await setGithubIdentity(db, "test", "app");
     assert.equal(await botRefusal(db, "rep2", "photocraft"), null);
-    assert.deepEqual(await fileAsBot(deps, ask, bot), { status: "filed", number: 77, url: "https://github.com/storytold/photocraft/issues/77" });
+    assert.deepEqual(await fileAsBot(deps, ask, bot), { status: "filed", number: 77, url: "https://github.com/home-org/photocraft/issues/77" });
     assert.equal(ran[0]!.token, "ghs_install");
     assert.match(ran[0]!.input!, /\n\nReported on Discord by `@ana_1`\. Filed by AutoCraft on their behalf\.$/);
     assert.equal(creditName("Ana @everyone [x](https://evil.example)"), "Ana everyone x", "a free-form name carries no mention or link");
@@ -136,7 +136,7 @@ describe("Submit for me", () => {
     await putRepos(db, { name: "wordcraft", visibility: "public" });
     await db.run(db.k.insertInto("tracked_repos").values({ name: "wordcraft" }).onConflict((oc) => oc.doNothing()));
     const made: { title: string; body: string; at: string }[] = [];
-    const url = "https://github.com/storytold/wordcraft/issues/5";
+    const url = "https://github.com/home-org/wordcraft/issues/5";
     const bot = { judge: hooks.judge, mint: async () => "ghs_install", exec: (async (_cmd, args, opts) => {
       if (args[0] === "api") return { code: 0, stdout: made.map((m) => JSON.stringify({ number: 5, url, ...m, by: "craft-bot[bot]", pr: false })).join("\n"), stderr: "" };
       if (args[1] !== "create") return { code: 0, stdout: "", stderr: "" };

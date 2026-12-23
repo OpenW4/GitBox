@@ -4,12 +4,12 @@ import { loadOwners } from "../../src/owners.ts";
 import { reloadRepoOwners } from "../../src/repos.ts";
 import type { Db } from "./raw-db.ts";
 
-/** The owner of the repos tests insert without naming one. */
-export const TEST_OWNER = "storytold";
+import { TEST_OWNER } from "./test-owner.ts";
+export { TEST_OWNER };
 
 type RepoInsert = {
   name: string; owner?: string; visibility?: string | null; default_branch?: string | null; open_prs?: number | null; open_issues?: number | null;
-  synced_at?: string | null; high_water?: string | null; reconciled_at?: string | null;
+  synced_at?: string | null; high_water?: string | null; reconciled_at?: string | null; github_id?: number | null; gh_name?: string | null;
 };
 
 /** Inserts or updates `rows`, under TEST_OWNER unless a row names its owner, and reloads the process's owner cache. */
@@ -22,7 +22,7 @@ export async function putRepos(db: Db, rows: RepoInsert | readonly RepoInsert[])
   await reloadRepoOwners(db);
 }
 
-/** Loads the process's owner cache from `owners` (repo name to owner) alone, for a test that reads GitHub without a database. */
-export function ownersOnly(owners: Record<string, string>): void {
-  loadOwners(() => ({ rows: Object.entries(owners).map(([name, owner]) => ({ name, owner })), home: null }));
+/** Loads the process's owner cache from `owners` (repo name to owner) and `home` alone, for a test without a database. */
+export function ownersOnly(owners: Record<string, string>, home: string | null = TEST_OWNER): void {
+  loadOwners(() => ({ rows: Object.entries(owners).map(([name, owner]) => ({ name, owner })), home }));
 }

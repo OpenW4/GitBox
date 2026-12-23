@@ -5,6 +5,7 @@ import type { AgentRun, AgentRunDetail, AgentRunFilter, AgentRunPage, AgentRunTo
 import * as inference from "../data/inference/index.ts";
 import type { HiddenRepos, RunEnd as ModuleRunEnd, RunRecord, RunRow, RunStart as ModuleRunStart } from "../data/inference/index.ts";
 import { loadShown } from "../data/mirror/index.ts";
+import { isRepoKey } from "../owners.ts";
 import { loadRunnerNames, loadRunnersByLabel } from "../data/runners/index.ts";
 import { runnerLabelFor } from "../remote/runner-label.ts";
 import { scrub } from "../runner/scrub.ts";
@@ -213,7 +214,6 @@ const STEP_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
 const LOGIN_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?$/;
 // A runner label (RUNNER_LABEL_MAX in src/dash/api/runners.ts): no control characters.
 const RUNNER_RE = /^[^\u0000-\u001f\u007f]{1,64}$/;
-const REPO_RE = /^[A-Za-z0-9._-]{1,100}$/;
 const CURSOR_RE = /^[1-9][0-9]{0,15}$/;
 export const AGENT_PAGE_DEFAULT = 50, AGENT_PAGE_MAX = 200;
 
@@ -227,7 +227,7 @@ export async function listRuns(db: Db, f: AgentRunFilter, hidden: HiddenRepos = 
   if (f.person !== undefined && !LOGIN_RE.test(f.person)) throw new RunQueryError(400, "bad person");
   if (f.runner !== undefined && !RUNNER_RE.test(f.runner)) throw new RunQueryError(400, "bad runner");
   if (f.step !== undefined && !STEP_RE.test(f.step)) throw new RunQueryError(400, "bad step");
-  if (f.repo !== undefined && !REPO_RE.test(f.repo)) throw new RunQueryError(400, "bad repo");
+  if (f.repo !== undefined && !isRepoKey(f.repo)) throw new RunQueryError(400, "bad repo");
   if (f.cursor !== undefined && !CURSOR_RE.test(f.cursor)) throw new RunQueryError(400, "bad cursor");
   if (f.limit !== undefined && (!Number.isInteger(f.limit) || f.limit < 1 || f.limit > AGENT_PAGE_MAX)) throw new RunQueryError(400, `limit must be a whole number from 1 to ${AGENT_PAGE_MAX}`);
   if (f.window !== undefined && !WINDOWS.includes(f.window)) throw new RunQueryError(400, "window must be 24h, 7d or 30d");

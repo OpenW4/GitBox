@@ -4,7 +4,8 @@
 // review's non-blocking ones in files the PR changes are planned, the rest listed and filed as follow-ups at the merge); a delta
 // review says whether the new commits are accepted; a full or issue review ends with one recommendation; a named question of
 // scope, policy or architecture is a decision. The review's text is posted on the item in the post format.
-import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, STOP_CLASSES, type StopClass, type Task, type TaskResult, type ChangeType } from "../contract.ts";
+import { isIssueReview, REVIEW_SCOPES, type Break, type FailedEnd, type Finding, type FindingClass, type KindModule, type Placement, type ReviewScope, severityOf, type RunEnd, type SessionInput, type SessionReport, type StatementConflict, STOP_CLASSES, type StopClass, type Suggestion, type PrReview, type Task, type TaskResult, type ChangeType, type ItemStanding } from "../contract.ts";
+import type { Part } from "../../item/contract.ts";
 import type { Command } from "../../commands/contract.ts";
 import { parse } from "../../commands/parse.ts";
 import { COMMAND_TEXT_MAX } from "../../commands/parsed.ts";
@@ -13,7 +14,8 @@ import { issueDecision } from "../../commands/apply.ts";
 import { RECOMMENDED } from "./report.ts";
 import { t, tk } from "../../i18n/index.ts";
 import { knownOwner } from "../../owners.ts";
-import { cleanLine, stripLinks } from "../review/post-format.ts";
+import { cleanLine, outsideCode, stripLinks } from "../review/post-format.ts";
+import { codeParts, unambiguous } from "../review/public-text.ts";
 import { splitDiff } from "../review/diff.ts";
 import { firstNewPart, reviewPrompt } from "../review/prompts.ts";
 import { reviewBeforeRun, reviewContext, reviewContextDeps } from "../review/context.ts";
@@ -34,6 +36,10 @@ export const PROSE_CHARS = 20_000;
 const DETAIL_CHARS = PROSE_CHARS;
 const TEXT_CHARS = PROSE_CHARS;
 const WHY_CHARS = 300;
+/** The most lines a finding's suggested replacement may replace, and the characters of its code. */
+/** The most lines a suggested change replaces or holds: a longer one is not posted. */
+export const SUGGESTION_LINES = 10;
+const SUGGESTION_CHARS = 8_000;
 
 const scopeOf = (task: Task): ReviewScope => ((REVIEW_SCOPES as readonly unknown[]).includes(task.scope) ? task.scope as ReviewScope : "full");
 const failed = (why: string, result?: TaskResult): FailedEnd => ({ end: "outcome", outcome: "failed", why, ...(result && { result }) });
@@ -79,13 +85,31 @@ function placementOf(v: unknown, upstreams: readonly string[]): Placement | unde
   return { upstream, issueIn: typeof at === "string" && at.trim().toLowerCase() === "upstream" ? "upstream" : "here" };
 }
 
+/** Model prose kept with its paragraphs, lists and code blocks: trimmed and cut to `max` characters. */
+const prose = (v: unknown, max: number): string => (typeof v === "string" ? v.replace(/\r\n?/g, "\n").trim().slice(0, max) : "");
+
+/**
+ * A finding's suggested replacement: lines `start` to `end` of its file (a whole number each, at most SUGGESTION_LINES lines) and
+ * the code that replaces them, at most SUGGESTION_LINES lines, which may be empty (the lines go). Undefined for anything else: the
+ * finding is then posted without one, and nothing says so.
+ */
+function suggestionOf(v: unknown): Suggestion | undefined {
+  const o = v as Record<string, unknown> | null;
+  if (!o || typeof o !== "object" || typeof o.code !== "string") return undefined;
+  const { start, end = start } = o;
+  if (typeof start !== "number" || typeof end !== "number" || !Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < start || end - start >= SUGGESTION_LINES) return undefined;
+  const code = o.code.replace(/\r\n?/g, "\n").replace(/\n$/, "");
+  return code.length > SUGGESTION_CHARS || code.split("\n").length > SUGGESTION_LINES ? undefined : { start, end, code };
+}
+
 /**
  * The findings a report lists, kept to the shape and sizes a part has; one without a title is dropped. With `first`, the first
  * new part number the prompt gave, each keeps the number its place in the report's list gives it (`n`). A class makes a finding
  * blocking and null makes it not. A class word that names none keeps the finding blocking with no class, so the post-merge
  * classifier or a person reads it; with no class at all, `blocking: true` keeps it blocking with no class. A placement that
  * names one of `upstreams` (the task's list) makes a finding without a blocking class a placement finding, which never blocks.
- * A severity is kept when it is high, medium or low (case aside), and a stop as stopOf reads it.
+ * A severity is kept when it is high, medium or low (case aside), and a stop as stopOf reads it. `fix` keeps its paragraphs; a
+ * suggestion is kept only on a finding with a file (suggestionOf).
  */
 export function findingsOf(v: unknown, first?: number, upstreams: readonly string[] = []): Finding[] {
   if (!Array.isArray(v)) return [];
@@ -109,7 +133,9 @@ export function findingsOf(v: unknown, first?: number, upstreams: readonly strin
     const part = typeof o.part === "number" && Number.isInteger(o.part) && o.part > 0 ? o.part : undefined;
     const severity = severityOf(o.severity);
     const stop = stopOf(o.stop);
-    out.push({ title, detail: typeof o.detail === "string" ? o.detail.trim().slice(0, DETAIL_CHARS) : "", blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }), ...(part !== undefined && { part }), ...(severity && { severity }), ...(stop && { stop }) });
+    const fix = prose(o.fix, DETAIL_CHARS);
+    const suggestion = file ? suggestionOf(o.suggestion) : undefined;
+    out.push({ title, detail: prose(o.detail, DETAIL_CHARS), blocking, ...(cls && { class: cls }), ...(why && { why }), ...(file && { file }), ...(file && line && { line }), ...(first !== undefined && { n: first + i }), ...(placement && { placement }), ...(part !== undefined && { part }), ...(severity && { severity }), ...(stop && { stop }), ...(fix && { fix }), ...(suggestion && { suggestion }) });
   }
   return out;
 }
@@ -305,9 +331,10 @@ function posts(scope: ReviewScope, r: TaskResult): boolean {
  * The findings a scope keeps. A pre-merge review marks each non-blocking finding in a file the PR's diff changes (`inPr`): it is
  * fixed before the merge (src/item/reduce.ts addFindings). A fix-check keeps the blocking findings and any finding that names a part
  * the fix targeted (whatever its class: a recommended part not made does not block), and a finding's `part` only when the fix
- * targeted that part.
+ * targeted that part. A fix-check also keeps a finding that restates a targeted part of `parts` (its title, file and line) with no
+ * part named, whatever its class: the reducer reads it as that part not made (src/item/reduce.ts fixCheckEnds).
  */
-function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined): Finding[] {
+function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], diff: string | null | undefined, parts: readonly Part[] = []): Finding[] {
   if (scope === "pre-merge") {
     const changed = new Set(diff ? splitDiff(diff).map((f) => f.path) : []);
     return findings.map((f) => (!f.blocking && f.file && changed.has(f.file) ? { ...f, inPr: true as const } : f));
@@ -315,7 +342,9 @@ function scopedFindings(scope: ReviewScope, task: Task, findings: Finding[], dif
   if (scope === "fix-check") {
     const targeted = new Set(task.trigger.parts ?? []);
     const names = (f: Finding): boolean => f.part !== undefined && targeted.has(f.part);
-    return findings.filter((f) => f.blocking || names(f)).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
+    const keyOf = (x: { title: string; file?: string | null; line?: number | null }): string => `${x.title}\u0000${x.file ?? ""}\u0000${x.line ?? ""}`;
+    const restated = new Set(parts.filter((p) => targeted.has(p.n)).map(keyOf));
+    return findings.filter((f) => f.blocking || names(f) || restated.has(keyOf(f))).map(({ part, ...f }) => (part !== undefined && targeted.has(part) ? { ...f, part } : f));
   }
   const verifying = scope === "final" ? task.trigger.verify : undefined;
   return findings.map(({ part, ...f }) => (f.blocking && part !== undefined && verifying?.includes(part) ? { ...f, part } : f));
@@ -338,6 +367,13 @@ function verdictLine(scope: ReviewScope, task: Task, r: TaskResult): string {
 }
 
 function closingLine(scope: ReviewScope, r: TaskResult, clean: (s: string, max?: number) => string): string {
+  // Automatic work in a repo whose Fix switch is off: nothing pushes on its own, so the findings stay suggestions whatever the
+  // model recommended.
+  if (r.suggestions && !r.question && (r.findings ?? []).length) {
+    return (r.findings ?? []).some((f) => f.blocking)
+      ? t("Recommendation: fix the blocking problems above before the merge. The findings are suggestions: AutoCraft pushes no fix to this pull request on its own.")
+      : t("Recommendation: the findings above are suggestions: AutoCraft pushes no fix to this pull request on its own.");
+  }
   if (r.recommendation) return t("Recommendation: {text}", { text: clean(r.recommendation.text) });
   if (r.question?.unread) return t("Recommendation: {text}", { text: clean(r.question.unread) });
   if (scope === "delta" && r.accepted === false) return t("Recommendation: a maintainer decides whether the new commits stay.");
@@ -356,34 +392,189 @@ function classWord(c: FindingClass): string {
   }
 }
 
+/** A finding's stop as its heading names it, for a finding with no class. */
+function stopWord(s: StopClass): string {
+  switch (s) {
+    case "regression": return t("regression");
+    case "breaking-api": return t("breaking API change");
+    case "pr-text": return t("title or description");
+    case "unsure": return t("possible regression");
+  }
+}
+
+/** How much a finding matters, as its heading says it: a blocking one blocks; a non-blocking one without a severity counts as medium. */
+function severityWord(f: Finding): string {
+  if (f.blocking) return t("Blocking");
+  switch (f.severity ?? "medium") {
+    case "high": return t("High");
+    case "medium": return t("Medium");
+    case "low": return t("Low");
+  }
+}
+
+/** The order findings are posted in: blocking, then high, medium and low; the report's order within each. */
+const rank = (f: Finding): number => (f.blocking ? 0 : f.severity === "high" ? 1 : f.severity === "low" ? 3 : 2);
+
 /**
- * The review as posted. The note line that names the model is added by src/github/write.ts; the text names no product (but the label
- * line of a review run on its author's own Task Runner, restrictedLabel) and ends with the recommendation. Model text is cleaned: no mentions, raw HTML, or links outside the repo's owner.
+ * Model prose as posted, keeping its paragraphs, lists and code blocks: no mentions, raw HTML, issue references or links outside
+ * the repo's owner (stripLinks); outside code, a heading reads as a bold line, so it does not outrank the post's own lines, and
+ * blank lines and trailing spaces are tidied. A fence or backtick run GitHub might read otherwise than the cleaning is escaped
+ * (unambiguous), so every code block the text keeps is closed inside it.
  */
-export function reviewPost(task: Task, r: TaskResult): string {
+function cleanBlock(s: string, owner: string | undefined): string {
+  const parts = codeParts(unambiguous(s.replace(/\r\n?/g, "\n")));
+  // A text part between code spans starts or ends inside a line: a heading is only a whole line.
+  const bold = parts.map((p, i) => (i % 2 ? p : p.replace(/(^|\n) {0,3}#{1,6}[ \t]+([^\n]+?)(?:[ \t]+#+)?[ \t]*(?=\n|$)/g, (m: string, nl: string, text: string, at: number) =>
+    (!nl && i > 0) || (at + m.length === p.length && i < parts.length - 1) ? m : `${nl}**${text}**`))).join("");
+  return outsideCode(stripLinks(bold, owner), (x) => x.replace(/[ \t]+(?=\n)/g, "").replace(/\n{3,}/g, "\n\n")).trim();
+}
+
+/** `code` in a fenced block whose fence no backtick run in the code closes; empty code is an empty block. */
+function fenced(info: string, code: string): string {
+  const fence = "`".repeat(Math.max(3, ...[...code.matchAll(/`+/g)].map((m) => m[0].length + 1)));
+  return code ? `${fence}${info}\n${code}\n${fence}` : `${fence}${info}\n${fence}`;
+}
+
+/** The new-side line ranges of each file's hunks in a pull request's diff: the lines GitHub takes a review comment on. */
+type Hunks = Map<string, [number, number][]>;
+
+function hunksOf(diff: string): Hunks {
+  const out: Hunks = new Map();
+  for (const f of splitDiff(diff)) {
+    const ranges = f.body.flatMap((l): [number, number][] => {
+      const h = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(l);
+      const from = Number(h?.[1]), n = h?.[2] === undefined ? 1 : Number(h[2]);
+      return h && n > 0 ? [[from, from + n - 1]] : [];
+    });
+    if (ranges.length) out.set(f.path, ranges);
+  }
+  return out;
+}
+
+/**
+ * Where a finding's inline comment goes: the lines of `s`, the suggestion it posts, when one hunk holds them all (the comment
+ * then carries the suggested change), else its line when a hunk holds it; null when the diff holds neither.
+ */
+function anchorOf(f: Finding, s: Suggestion | undefined, hunks: Hunks): { line: number; startLine?: number; suggests: boolean } | null {
+  const ranges = f.file ? hunks.get(f.file) : undefined;
+  if (!ranges) return null;
+  const within = (a: number, b: number): boolean => ranges.some(([x, y]) => a >= x && b <= y);
+  if (s && within(s.start, s.end)) return { line: s.end, ...(s.start < s.end && { startLine: s.start }), suggests: true };
+  if (f.line && within(f.line, f.line)) return { line: f.line, suggests: false };
+  return null;
+}
+
+/** The parts of a review's post: the review's body, and its inline comments when it is posted on a pull request's diff. */
+type Layout = { body: string; comments: PrReview["comments"] };
+
+/**
+ * The review as posted. The note line that names the model is added by src/github/write.ts; the text names no product (but the
+ * label line of a review run on its author's own Task Runner, restrictedLabel). Layout: the verdict; the summary; for an
+ * investigation, the root cause; the findings, blocking first and then by severity, each under a heading line
+ * (`**<n>. <severity> · <class>** <title>`) with its place, explanation, fix and suggested change; what the reviewer checked,
+ * folded; the reviewed head; and the recommendation, always last. With `hunks` (a pull request's diff), a finding a hunk holds
+ * becomes an inline comment on its line and the body keeps its heading and a pointer to it; any other finding stays in the body,
+ * as a review's comments take only lines of the diff. A finding in the body shows its heading and place; its explanation, fix and
+ * suggested change are folded under them, except a blocking finding's, which show, so why the PR is held reads without a click.
+ * Without `hunks` (the review as one comment) every finding is in the body, folded the same way. Model text is cleaned (cleanBlock),
+ * and a suggested change the cleaning would change (a mention in its code) is left out, as the change applied would differ. Each
+ * run of the body's shown text between folded blocks, each folded text and each inline comment are cleaned once more as a whole,
+ * so no text of one field reaches into the next: the recommendation stays the last line and every folded block stays closed.
+ */
+function layout(task: Task, r: TaskResult, hunks: Hunks | null, standing?: ItemStanding | null): Layout {
   const scope = scopeOf(task);
   const owner = knownOwner(task.item.repo) ?? undefined;
   const clean = (s: string, max?: number): string => cleanLine(stripLinks(s.replace(/\s+/g, " "), owner), max);
-  const head = verdictLine(scope, task, r);
-  const summary = clean(r.summary);
+  const block = (s: string): string => cleanBlock(s, owner);
+  const whole = (parts: string[]): string => stripLinks(parts.filter(Boolean).join("\n\n"), owner);
   const foot = !task.headAtStart ? ""
     : r.steeredTo ? t("Reviewed at {head}, with the commits pushed up to {to}.", { head: short(task.headAtStart), to: short(r.steeredTo) })
     : t("Reviewed at {head}.", { head: short(task.headAtStart) });
-  const rec = closingLine(scope, r, clean);
-  const line = (f: Finding): string => `- ${clean(`${f.class ? `[${classWord(f.class)}] ` : ""}${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}${f.detail ? `: ${f.detail}` : ""}`)}`;
-  const findings = r.findings ?? [];
-  const blocking = findings.filter((f) => f.blocking), later = findings.filter((f) => !f.blocking);
-  const both = blocking.length > 0 && later.length > 0;
+  const comments: Layout["comments"] = [];
+  // A finding as the body shows it, and the text folded under it (whole), if any.
+  const entry = (f: Finding, finding: number): { shown: string; folded: string } => {
+    const kind = f.class ? classWord(f.class) : f.stop ? stopWord(f.stop) : "";
+    const heading = `**${f.n !== undefined ? `${f.n}. ` : ""}${severityWord(f)}${kind ? ` · ${kind}` : ""}** ${clean(f.title)}`;
+    const file = f.file?.replace(/`/g, "");
+    const where = file ? `\`${file}${f.line ? `:${f.line}` : ""}\`` : "";
+    const fix = f.fix ? block(f.fix) : "";
+    // A suggested change goes out only as the cleaning leaves it: one it would change (a mention, a NUL, a lone carriage return) is left out.
+    const s = f.suggestion && whole([fenced("suggestion", f.suggestion.code)]) === fenced("suggestion", f.suggestion.code) ? f.suggestion : undefined;
+    const lines = s ? (s.start === s.end ? t("line {n}", { n: s.start }) : t("lines {from} to {to}", { from: s.start, to: s.end })) : "";
+    const anchor = hunks && file ? anchorOf(f, s, hunks) : null;
+    const text = (inline: boolean): string[] => [
+      block(f.detail),
+      fix && (fix.includes("\n") ? `**${t("Fix")}**\n\n${fix}` : `**${t("Fix:")}** ${fix}`),
+      !s ? "" : inline && anchor?.suggests ? fenced("suggestion", s.code)
+        : s.code ? `${t("Suggested change to {lines}:", { lines })}\n\n${fenced("", s.code)}` : t("Suggested change: remove {lines}.", { lines }),
+    ];
+    if (anchor && file) {
+      comments.push({ path: file, line: anchor.line, ...(anchor.startLine !== undefined && { startLine: anchor.startLine }), body: whole([heading, ...text(true)]), finding });
+      return { shown: `${heading}\n${t("See the comment on {where}.", { where })}`, folded: "" };
+    }
+    const shown = where ? `${heading}\n${where}` : heading;
+    return f.blocking ? { shown: [shown, ...text(false)].filter(Boolean).join("\n\n"), folded: "" } : { shown, folded: whole(text(false)) };
+  };
+  const findings = (r.findings ?? []).map((f, i) => ({ f, i })).sort((a, b) => rank(a.f) - rank(b.f) || a.i - b.i).map(({ f, i }) => entry(f, i));
   // An investigation names where the bug goes wrong, and the test that shows it.
   const inv = r.investigation;
   const cause = inv?.rootCause ? [
-    clean(t("Root cause: {text}", { text: inv.rootCause.text })),
-    ...inv.rootCause.locations.map((l) => `- ${clean(`${l.file}:${l.line}${l.evidence ? `: ${l.evidence}` : ""}`)}`),
-    ...(inv.test ? ["", clean(t("Failing test: {path}", { path: inv.test.path }))] : []),
+    `**${t("Root cause")}**\n\n${block(inv.rootCause.text)}`,
+    inv.rootCause.locations.map((l) => `- \`${l.file.replace(/`/g, "")}:${l.line}\`${l.evidence ? `: ${clean(l.evidence)}` : ""}`).join("\n"),
+    inv.test ? t("Failing test: {path}", { path: `\`${inv.test.path.replace(/`/g, "")}\`` }) : "",
   ] : [];
-  const lists = [...cause, ...(both ? [t("Blocking:")] : []), ...blocking.map(line), ...(both ? ["", t("Not blocking:")] : []), ...later.map(line)];
-  // Every line is posted whole; a body over GitHub's comment limit is split into several comments (src/item/reduce.ts postReply).
-  return [restrictedLabel(task), head, summary, lists.join("\n"), foot, rec].filter(Boolean).join("\n\n");
+  // Folded text is cleaned as a whole before it is wrapped, so the wrapping tags are the post's own and its text cannot close them.
+  const fold = (summary: string, text: string): string => text ? `<details><summary>${summary}</summary>\n\n${text}\n\n</details>` : "";
+  // Each run of shown text between folded blocks is cleaned as a whole.
+  const parts: string[] = [];
+  let run: string[] = [restrictedLabel(task), verdictLine(scope, task, r), block(r.summary), ...cause];
+  for (const e of findings) {
+    run.push(e.shown);
+    if (!e.folded) continue;
+    parts.push(whole(run), fold(t("Details"), e.folded));
+    run = [];
+  }
+  const checked = r.checked ? block(r.checked) : "";
+  // A body over GitHub's comment limit is split into several comments (src/item/reduce.ts postReply, commentPieces), fenced and
+  // folded blocks closed and reopened.
+  const body = [...parts, whole(run), fold(t("What was checked"), checked && whole([checked])), whole([foot]), laterPushes(task, standing), whole([closingLine(scope, r, clean)])].filter(Boolean).join("\n\n");
+  return { body, comments };
+}
+
+/**
+ * The note on the repo's automatic review (ItemStanding.autoReview), its full review of a PR: it is the only one, and later pushes
+ * are reviewed when someone allowed to asks. It goes before the closing line, never after it. Our own text, outside the model text's cleaning, which would take the mention's `@`; the
+ * name is a valid GitHub login (src/github/slugs.ts), in a code span, which notifies nobody. Empty for any other review.
+ */
+function laterPushes(task: Task, standing: ItemStanding | null | undefined): string {
+  const mention = standing?.autoReview?.mention;
+  if (!mention || scopeOf(task) !== "full" || task.requestedBy !== null) return "";
+  return t("Later pushes are reviewed when someone with permission comments `@{mention} review`.", { mention });
+}
+
+/** The review as one comment, every finding in its body (layout). */
+export function reviewPost(task: Task, r: TaskResult, standing?: ItemStanding | null): string {
+  return layout(task, r, null, standing).body;
+}
+
+/**
+ * The review of a pull request as one GitHub pull request review at its reviewed head, the findings its diff holds as inline
+ * comments (layout). Undefined for an issue review or investigation; a post-merge review or fix check, whose PR is merged or past
+ * the reviewed head by the time it posts; a review without a head or diff; and one steered to commits pushed after its head (its
+ * lines may be of a later commit than its diff).
+ */
+export function reviewOnPr(task: Task, r: TaskResult, diff: string | null | undefined, standing?: ItemStanding | null): PrReview | undefined {
+  const scope = scopeOf(task);
+  if (scope === "issue" || scope === "investigate" || scope === "post-merge" || scope === "fix-check" || !task.headAtStart || r.steeredTo || diff == null) return undefined;
+  const { body, comments } = layout(task, r, hunksOf(diff), standing);
+  return { head: task.headAtStart, body, comments };
+}
+
+/** Sets the review's posted text on its result: the comment, and on a pull request its review form. */
+function withPost(task: Task, result: TaskResult, input?: SessionInput): void {
+  result.reply = reviewPost(task, result, input?.standing);
+  const pr = reviewOnPr(task, result, input?.diff, input?.standing);
+  if (pr) result.prReview = pr;
 }
 
 /**
@@ -412,16 +603,18 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
   if (report.outcome === "failed") return { ...failed(summary || "the review could not be done"), ...(report.cannot && { cannot: report.cannot }) };
   if (report.outcome === "pushed") return failed("a review reported a push");
   const ofIssue = scope === "issue" || scope === "investigate";
-  const findings = ofIssue ? [] : scopedFindings(scope, task, findingsOf(raw.findings, input ? firstNewPart(input.parts) : undefined, input?.context?.upstreams ?? []), input?.diff);
+  const findings = ofIssue ? [] : scopedFindings(scope, task, findingsOf(raw.findings, input ? firstNewPart(input.parts, input.standing?.outsideN) : undefined, input?.context?.upstreams ?? []), input?.diff, input?.parts);
   const accepted = typeof raw.accepted === "boolean" ? raw.accepted : report.outcome === "nothing-to-do" ? true : undefined;
   const conflicts = conflictsOf(raw.conflicts, input?.ownerStatements ?? []);
   const uncovered = ofIssue ? [] : uncoveredOf(raw.uncovered);
   const breaks = scope === "full" ? breaksOf(raw.breaks, input?.consumers ?? []) : [];
   const clear = scope === "final" && Array.isArray(raw.verified_clear) ? new Set(raw.verified_clear) : new Set();
   const verifiedClear = (task.trigger.verify ?? []).filter((n) => clear.has(n));
+  const checked = prose(raw.checked, PROSE_CHARS);
   const result: TaskResult = {
-    summary, ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
+    summary, ...(checked && { checked }), ...(findings.length && { findings }), ...(scope === "delta" && accepted !== undefined && { accepted }), ...(conflicts.length && { conflicts }), ...(uncovered.length && { uncovered }),
     ...(breaks.length && { breaks }), ...(verifiedClear.length && { verifiedClear }), ...(TYPED_SCOPES.includes(scope) && { change: changeOf(raw.change) }),
+    ...(input?.standing?.fixesOff && !ofIssue && { suggestions: true as const }),
   };
   if (scope === "full" || scope === "issue") {
     const rec = recommendationOf(raw.recommendation, repo, scope);
@@ -442,7 +635,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
       const words = o && typeof o === "object" ? text(o.text, TEXT_CHARS) : "";
       if (words) {
         result.question = unreadQuestion(scope, repo, words, raw.recommendation);
-        result.reply = reviewPost(task, result);
+        withPost(task, result, input);
         return { end: "outcome", outcome: "needs-decision", result };
       }
       return failed(`${what} gave no recommendation whose commands read${unreadCommands(raw.recommendation)}`, result);
@@ -456,7 +649,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     const q = questionOf(raw.question, repo, scope === "delta" && accepted === false ? "author-work" : "decision");
     if (!q) return failed("the review asked for a decision without a readable question", result);
     result.question = q;
-    if (posts(scope, result)) result.reply = reviewPost(task, result);
+    if (posts(scope, result)) withPost(task, result, input);
     return { end: "outcome", outcome: "needs-decision", result };
   }
   if (scope === "delta" && accepted === undefined) return failed("the review of the new commits did not say whether they are accepted", result);
@@ -467,7 +660,7 @@ export function reviewEnd(task: Task, report: SessionReport, input?: SessionInpu
     result.investigation = read.investigation;
     result.recommendation = investigationRecommendation(read.investigation, knownOwner(repo) ?? undefined);
   }
-  if (posts(scope, result)) result.reply = reviewPost(task, result);
+  if (posts(scope, result)) withPost(task, result, input);
   return { end: "outcome", outcome: "replied", result };
 }
 
@@ -491,14 +684,18 @@ export const reviewKind: KindModule & { context: typeof reviewContext } = {
     // The steering reads the run's steer record through the rows the run keeps: one look for each read.
     const rows = deps.session.rows ?? new RunRows(db, task.id, run.id);
     const steer = steerTracker(db, task, run.id, () => rows.steerRecord());
-    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, rows, turn: steer.wrap(deps.session.turn) }), await steer.steeredTo().catch(() => null));
+    return steeredEnd(task, await runTask(db, task, run, reviewKind, { ...deps.session, rows, turn: steer.wrap(deps.session.turn), lintFixLost: steer.lintFixLost }), await steer.steeredTo().catch(() => null));
   },
 };
 
-/** A review's end with the newer head its steered calls took (TaskResult.steeredTo), its posted text saying so. */
+/**
+ * A review's end with the newer head its steered calls took (TaskResult.steeredTo), its posted text saying so. It is posted as one
+ * comment: its lines may be of a later commit than the diff its inline comments would be placed on (reviewOnPr).
+ */
 export function steeredEnd(task: Task, end: RunEnd, to: string | null): RunEnd {
   if (to === null || end.end !== "outcome" || end.outcome === "failed" || end.outcome === "pushed") return end;
-  const result: TaskResult = { ...end.result, steeredTo: to };
+  const { prReview: _, ...kept } = end.result;
+  const result: TaskResult = { ...kept, steeredTo: to };
   if (end.result.reply) result.reply = reviewPost(task, result);
   return { ...end, result };
 }

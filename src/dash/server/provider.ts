@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import type { Config } from "./config.ts";
 import { pkceChallenge, randomToken, safeEqual } from "./crypto.ts";
-import { ownerOf } from "../../owners.ts";
+import { knownOwner, knownSlug, slugOf } from "../../owners.ts";
 export type Permission = "admin" | "maintain" | "write" | "triage" | "read" | "none";
 export const WRITE_PERMISSIONS: ReadonlySet<string> = new Set(["admin", "maintain", "write"]);
 
@@ -48,7 +48,18 @@ export interface Provider {
   // "unauthorized": the access token is expired or revoked. Throws on a
   // transport failure, so a GitHub outage isn't cached as "none".
   permission(access: string, repo: string): Promise<Permission | "unauthorized">;
+  /**
+   * The token's permission on each of `repos`, read together where the provider can; `readAlone`: those of them to read on their own
+   * when the listing leaves them out. A repo it could not read is left out. Throws and answers "unauthorized" like permission.
+   */
+  permissions(access: string, repos: readonly string[], readAlone: ReadonlySet<string>): Promise<Map<string, Permission> | "unauthorized">;
 }
+
+/** The most pages of GET /user/repos one permissions() reads; the repos it did not reach are read one by one. */
+const REPO_PAGES_MAX = 10;
+
+const permissionOf = (p: Record<string, boolean> | undefined): Permission =>
+  p?.admin ? "admin" : p?.maintain ? "maintain" : p?.push ? "write" : p?.triage ? "triage" : p?.pull ? "read" : "none";
 
 const UA = "autocraft-dashboard";
 
@@ -130,19 +141,49 @@ export class GitHubProvider implements Provider {
     return typeof body.login === "string" && typeof body.id === "number" && Number.isSafeInteger(body.id) ? { login: body.login, id: body.id } : null;
   }
   async permission(access: string, repo: string): Promise<Permission | "unauthorized"> {
-    const r = await this.#api(access, `/repos/${ownerOf(repo)}/${encodeURIComponent(repo)}`);
+    const r = await this.#api(access, `/repos/${slugOf(repo)}`);
     if (r.status === 401) return "unauthorized";
     // A private repo the token can't see answers 404. A 403 is usually a rate
     // limit, so it throws rather than caching "none".
     if (r.status === 404) return "none";
-    if (!r.ok) throw new Error(`GET /repos/${ownerOf(repo)}/${repo}: HTTP ${r.status}`);
-    const p = ((await r.json()) as { permissions?: Record<string, boolean> }).permissions ?? {};
-    if (p.admin) return "admin";
-    if (p.maintain) return "maintain";
-    if (p.push) return "write";
-    if (p.triage) return "triage";
-    if (p.pull) return "read";
-    return "none";
+    if (!r.ok) throw new Error(`GET /repos/${slugOf(repo)}: HTTP ${r.status}`);
+    return permissionOf(((await r.json()) as { permissions?: Record<string, boolean> }).permissions);
+  }
+  // One listing of the user's repos (owned, collaborator, organization member) instead of a request per repo. A repo the whole
+  // listing left out is one the user has no role on ("none"), unless the caller names it in `readAlone` (a private repo a token may
+  // see without the listing showing it, as when it is not authorized for an organization's SAML SSO): that one is read on its own,
+  // as is every repo past REPO_PAGES_MAX pages; a repo whose own read fails is left out.
+  async permissions(access: string, repos: readonly string[], readAlone: ReadonlySet<string>): Promise<Map<string, Permission> | "unauthorized"> {
+    const want = new Map<string, string>();
+    for (const r of repos) { const slug = knownSlug(r); if (slug) want.set(slug.toLowerCase(), r); }
+    const out = new Map<string, Permission>();
+    let path: string | null = "/user/repos?per_page=100&affiliation=owner,collaborator,organization_member";
+    let pages = 0;
+    for (; path && pages < REPO_PAGES_MAX; pages++) {
+      const r = await this.#api(access, path);
+      if (r.status === 401) return "unauthorized";
+      if (!r.ok) throw new Error(`GET /user/repos: HTTP ${r.status}`);
+      for (const x of (await r.json()) as { full_name?: unknown; permissions?: Record<string, boolean> }[]) {
+        const name = typeof x.full_name === "string" ? want.get(x.full_name.toLowerCase()) : undefined;
+        if (name) out.set(name, permissionOf(x.permissions));
+      }
+      const next = /<https:\/\/api\.github\.com(\/[^>]+)>;\s*rel="next"/.exec(r.headers.get("link") ?? "");
+      path = next ? next[1]! : null;
+    }
+    for (const repo of repos) {
+      if (out.has(repo) || !knownOwner(repo)) continue;
+      if (!path && !readAlone.has(repo)) { out.set(repo, "none"); continue; }
+      let p: Permission | "unauthorized";
+      try {
+        p = await this.permission(access, repo);
+      } catch (e) {
+        console.error(`permission of ${repo}: ${(e as Error).message}`);
+        continue;
+      }
+      if (p === "unauthorized") return p;
+      out.set(repo, p);
+    }
+    return out;
   }
   #api(access: string, path: string): Promise<Response> {
     return fetch(`https://api.github.com${path}`, {
@@ -253,6 +294,18 @@ export class FakeProvider implements Provider {
     const p = key ? all[key]?.[repo] : undefined;
     return (["admin", "maintain", "write", "triage", "read"].includes(p ?? "") ? p : "none") as Permission;
   }
+  /** Listings read, for tests: one per permissions() call. */
+  listings = 0;
+  /** Repos whose read fails, for tests: left out of permissions(); "*" makes the whole read throw. */
+  failing = new Set<string>();
+  async permissions(access: string, repos: readonly string[]): Promise<Map<string, Permission> | "unauthorized"> {
+    if (!this.#valid(access)) return "unauthorized";
+    this.listings++;
+    if (this.failing.has("*")) throw new Error("GitHub is unreachable");
+    const out = new Map<string, Permission>();
+    for (const repo of repos) if (!this.failing.has(repo)) out.set(repo, await this.permission(access, repo) as Permission);
+    return out;
+  }
 }
 
 /** The OAuth App's provider whatever the dashboard sign-in mode: the org setup link needs scopes, which a GitHub App's authorization ignores. */
@@ -288,5 +341,6 @@ export function providerFor(config: Config, identity: () => Promise<"box" | "app
     revoke: async (...a) => (await now()).revoke(...a),
     revokeGrant: async (...a) => (await now()).revokeGrant(...a),
     permission: async (...a) => (await now()).permission(...a),
+    permissions: async (...a) => (await now()).permissions(...a),
   };
 }

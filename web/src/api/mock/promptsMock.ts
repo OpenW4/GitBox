@@ -1,6 +1,6 @@
 import type { Api } from "../client";
 import type { PromptCheckReply, PromptInfo, PromptProblem, PromptRevisionInfo, PromptSaveBody, PromptSaveReply, PromptSegment, RepoGuidance, User } from "../types";
-import { CLAUDE_PROMPTS, GUIDANCE_PROMPTS, JEV_PROMPTS, codeBody, codeDefault, jevPromptOf, jevRequestWith, promptsReport, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "../../../../src/prompts/index.ts";
+import { CLAUDE_PROMPTS, GUIDANCE_PROMPTS, JEV_PROMPTS, REVIEW_INSTRUCTION_PROMPTS, codeBody, codeDefault, jevPromptOf, jevRequestWith, promptsReport, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "../../../../src/prompts/index.ts";
 import { jevLead } from "../../../../src/prompts/jev-body.ts";
 import { joinSegments, mergeEdit, segments, stripLocks } from "../../../../src/prompts/locks.ts";
 import { lineDiff } from "../../../../src/prompts/diff.ts";
@@ -66,13 +66,26 @@ function seedGuidance(): Map<string, Rev[]> {
   return m;
 }
 
+function seedReviewInstructions(): Map<string, Rev[]> {
+  const g = (rev: number, body: string, author: string, min: number, note: string): Rev =>
+    ({ rev, kind: "edit", body, follows: false, author, at: ago(min), note, fromRev: null, active: false, version: versionOf(body) });
+  const first = "- Skip naming and comment wording; look hardest at file format reading and writing.";
+  const m = new Map<string, Rev[]>([["photocraft", [
+    g(2, `${first}\n- Write each finding as one short paragraph: what breaks, for which document, and the fix.`, "kiri-n", 90, "Shorter findings"),
+    g(1, first, "ochre-fox", 2900, "Focus on file formats"),
+  ]]]);
+  for (const list of m.values()) list[0]!.active = true;
+  return m;
+}
+
 function conflict(): Error {
   return Object.assign(new Error("409 someone saved a newer revision"), { status: 409 });
 }
 
-export function createPromptsMock(me: User, changed: () => void, wait: <T>(v: T, ms?: number) => Promise<T>): Pick<Api, "prompts" | "prompt" | "guidance"> {
+export function createPromptsMock(me: User, changed: () => void, wait: <T>(v: T, ms?: number) => Promise<T>): Pick<Api, "prompts" | "prompt" | "guidance" | "reviewInstructions"> {
   const prompts = seedPrompts();
   const guidance = seedGuidance();
+  const reviews = seedReviewInstructions();
   const mayEditBase = me.role === "operator" || (me.role === "maintainer" && me.runRepos.length > 0);
   const mayEditRepo = (repo: string) => me.role === "operator" || (me.role === "maintainer" && me.runRepos.includes(repo));
   const active = (list: Rev[] | undefined) => list?.find((r) => r.active) ?? null;
@@ -182,16 +195,17 @@ export function createPromptsMock(me: User, changed: () => void, wait: <T>(v: T,
     prompts.set(id, [{ rev: 1, kind: "release", body: d.body, follows: true, author: "release", at: new Date().toISOString(), note: "Release default", fromRev: null, active: true, version: d.version }]);
   }
 
-  const guidanceOf = (repo: string): RepoGuidance => {
-    const list = info(guidance.get(repo));
+  const textOf = (map: Map<string, Rev[]>, received: readonly string[]) => (repo: string): RepoGuidance => {
+    const list = info(map.get(repo));
     const a = active(list);
     return {
       repo, text: a?.body ?? "", rev: a?.rev ?? null, author: a?.author ?? null, at: a?.at ?? null, note: a?.note ?? null,
-      prompts: [...GUIDANCE_PROMPTS], mayEdit: mayEditRepo(repo), history: list.map(pub),
+      prompts: [...received], mayEdit: mayEditRepo(repo), history: list.map(pub),
     };
   };
-  function checkGuidance(repo: string, b: PromptSaveBody): PromptCheckReply {
-    const now = active(guidance.get(repo))?.body ?? "";
+  const guidanceOf = textOf(guidance, GUIDANCE_PROMPTS), reviewOf = textOf(reviews, REVIEW_INSTRUCTION_PROMPTS);
+  function checkGuidance(repo: string, b: PromptSaveBody, map = guidance): PromptCheckReply {
+    const now = active(map.get(repo))?.body ?? "";
     const problems: PromptProblem[] = [];
     if (b.body.length > 4000) problems.push({ where: "guidance", message: "guidance is at most 4000 characters" });
     if (b.body.includes("{{")) problems.push({ where: "guidance", message: "editable text cannot hold {{" });
@@ -262,6 +276,26 @@ export function createPromptsMock(me: User, changed: () => void, wait: <T>(v: T,
         if (!note.trim()) return wait(refused(noteProblems(note)));
         push(guidance, repo, { kind: "rollback", body: from.body, follows: false, author: me.login, note: note.trim(), fromRev: rev }, versionOf);
         return wait(stored(guidance.get(repo)));
+      },
+    },
+    reviewInstructions: {
+      get: (repo) => wait(reviewOf(repo)),
+      check: (repo, b) => wait(checkGuidance(repo, b, reviews), 120),
+      async save(repo, b) {
+        needRepo(repo);
+        if ((active(reviews.get(repo))?.rev ?? null) !== b.baseRev) throw conflict();
+        const c = checkGuidance(repo, b, reviews);
+        if (!c.ok) return wait(refused(c.problems));
+        push(reviews, repo, { kind: "edit", body: b.body.trim(), follows: false, author: me.login, note: b.note.trim(), fromRev: null }, versionOf);
+        return wait(stored(reviews.get(repo)));
+      },
+      async rollback(repo, { rev, note }) {
+        needRepo(repo);
+        const from = info(reviews.get(repo)).find((r) => r.rev === rev);
+        if (!from) throw new Error(`404 no revision ${rev}`);
+        if (!note.trim()) return wait(refused(noteProblems(note)));
+        push(reviews, repo, { kind: "rollback", body: from.body, follows: false, author: me.login, note: note.trim(), fromRev: rev }, versionOf);
+        return wait(stored(reviews.get(repo)));
       },
     },
   };

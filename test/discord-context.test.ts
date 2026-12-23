@@ -78,11 +78,11 @@ before(async () => {
   await coreOn(db);
   for (const name of ["texturecraft", "photocraft"]) {
     await db.run(db.k.insertInto("tracked_repos").values([{ name }]).onConflict((oc) => oc.doNothing()));
-    await putRepos(db, [{ name, owner: "storytold", visibility: "public" }]);
+    await putRepos(db, [{ name, owner: "home-org", visibility: "public" }]);
     await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: name, permission: "write", checked_at: new Date().toISOString() }));
   }
   for (const [repo, n] of [["texturecraft", 850], ["texturecraft", 854], ["photocraft", 12], ["photocraft", 850]] as const) {
-    await db.run(db.k.insertInto("items").values({ repo, number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/${repo}/pull/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo, number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/home-org/${repo}/pull/${n}` }));
   }
   await coreRows(db);
   await db.run(db.k.insertInto("discord_channels").values([{ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1 }, { channel_id: "c2", guild_id: "g1", guild_name: "G", name: "art", watched: 1 }]));

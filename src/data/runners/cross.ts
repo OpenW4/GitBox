@@ -14,6 +14,7 @@ import type { LiveLease, Tier } from "./types.ts";
 import { expireLeases } from "./calls-expiry.ts";
 import { maxCallsOf } from "./helpers.ts";
 import { unlease } from "./calls-unlease.ts";
+import { roleLiveExpr } from "../access/fragments.ts";
 
 /**
  * The started-work condition inside the lease update: the call names `login` as its fallback (`fallbackRef`, NewCall.fallbackLogin), or it
@@ -71,14 +72,15 @@ export function credentialLive(eb: Eb, tokenIdRef: string, nowIso: string): Expr
   const w = schemaEb(eb) as any;
   return w.exists(schemaEb(w).selectFrom("main.mcp_tokens as lt").leftJoin("main.access as la", "la.login", "lt.login").select(w.lit(1).as("one"))
     .where("lt.id", "=", ref<number>(tokenIdRef)).where("lt.kind", "=", "runner").where("lt.expires_at", ">", nowIso)
-    .where((x: any) => x.or([x("lt.restricted", "=", 1), x("la.role", "in", ["maintainer", "operator"])])));
+    .where((x: any) => x.or([x("lt.restricted", "=", 1), x.and([x("la.role", "in", ["maintainer", "operator"]), roleLiveExpr(x, "la", Date.parse(nowIso))])])));
 }
 
 /** The role of a live Task Runner credential's user and whether its helper marked itself idle; null when the credential is gone or expired. */
 export async function loadRunnerRole(db: Db, tokenId: number, now: number): Promise<{ role: string; idleClaimAt: number | null; maxCalls: number } | null> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.access as a", "a.login", "t.login").leftJoin("main.remote_helpers as h", "h.token_id", "t.id")
-    .select(["a.role", "h.idle_claim_at", "h.max_calls"]).where("t.id", "=", tokenId).where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString()));
+    .select(["a.role", "h.idle_claim_at", "h.max_calls"]).where("t.id", "=", tokenId).where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(now).toISOString())
+    .where((eb) => roleLiveExpr(eb, "a", now)));
   return r ? { role: r.role, idleClaimAt: r.idle_claim_at, maxCalls: maxCallsOf(r.max_calls) } : null;
 }
 
@@ -95,7 +97,7 @@ async function findLease(db: Db, secret: string, now: number, o: { bundle?: bool
   const hash = sha256hex(secret);
   const r = await q.get(q.k.selectFrom("main.remote_calls as c")
     .leftJoin("main.mcp_tokens as t", (j) => j.onRef("t.id", "=", "c.token_id").on("t.kind", "=", "runner").on("t.expires_at", ">", new Date(now).toISOString()))
-    .leftJoin("main.access as a", (j) => j.onRef("a.login", "=", "t.login").on("a.role", "in", ["maintainer", "operator"]))
+    .leftJoin("main.access as a", (j) => j.onRef("a.login", "=", "t.login").on("a.role", "in", ["maintainer", "operator"]).on((x) => roleLiveExpr(x, "a", now)))
     .select([...LEASE_COLS, "a.login as ok", "t.restricted as restricted_token", (eb) => eb.case().when(lostLeaseExpr(db, eb, now, "c")).then(1).else(0).end().as("lost"),
       (eb) => eb.case().when(eb.or([eb("c.workspace_id", "is not", null), eb.exists(eb.selectFrom("main.workspaces as w").select(eb.lit(1).as("one")).whereRef("w.remote_call_id", "=", "c.id"))])).then(1).else(0).end().as("workspace")])
     .$if(!!o.bundle, (b) => b.select(["c.bundle", "c.harness", "c.harness_version", "c.reference_repo", "c.steer"]))
@@ -134,7 +136,7 @@ export function leaseHeldExpr(db: Db, eb: Eb, secret: string, callId: number, no
   if (!validSecret(secret)) return w.lit(false);
   return w.exists(w.selectFrom("main.remote_calls as hc")
     .leftJoin("main.mcp_tokens as ht", (j: any) => j.onRef("ht.id", "=", "hc.token_id").on("ht.kind", "=", "runner").on("ht.expires_at", ">", new Date(now).toISOString()))
-    .leftJoin("main.access as ha", (j: any) => j.onRef("ha.login", "=", "ht.login").on("ha.role", "in", ["maintainer", "operator"]))
+    .leftJoin("main.access as ha", (j: any) => j.onRef("ha.login", "=", "ht.login").on("ha.role", "in", ["maintainer", "operator"]).on((x: any) => roleLiveExpr(x, "ha", now)))
     .select(w.lit(1).as("one"))
     .where("hc.lease_secret_hash", "=", sha256hex(secret)).where("hc.state", "=", "leased").where("hc.id", "=", callId).where("hc.user_login", "is not", null)
     .where((x: any) => x.not(lostLeaseExpr(db, x, now, "hc")))

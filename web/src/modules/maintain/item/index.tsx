@@ -8,5 +8,5 @@ const ItemView = lazyView(() => import("../core/ItemV2"), "ItemV2View");
 export const maintainItemModule: FeatureModule = {
   id: "maintain-item",
   permission: "viewer",
-  routes: [{ path: "items/:repo/:number", view: { id: "maintain-item", title: t("Item"), phone: ItemView, panels: [{ id: "main", title: t("Item"), component: ItemView, defaultSize: 100 }] } }],
+  routes: [{ path: "items/:owner/:name/:number", view: { id: "maintain-item", title: t("Item"), phone: ItemView, panels: [{ id: "main", title: t("Item"), component: ItemView, defaultSize: 100 }] } }],
 };

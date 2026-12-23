@@ -3,6 +3,7 @@
 import { PIPELINE_LOGIN_KEY } from "../core/rules.ts";
 import { slugOf } from "../owners.ts";
 import { gh } from "../task/review/diff.ts";
+import { AUTO_REVIEW_READ_RETRY_MS } from "../stages/registry.ts";
 import { isFork } from "./pushable.ts";
 import { setting } from "../data/control/index.ts";
 import { loadAuthorPermissions, loadItems, saveAuthorPermissions } from "../data/mirror/index.ts";
@@ -84,6 +85,51 @@ function noFrom(c: Cached): number {
 }
 
 export type PermissionReader = (repo: string, login: string) => Promise<string | null>;
+
+/** The automatic review's failed permission reads in this process, by repo and lower-cased login: when (freshWriters). */
+const autoReviewFailed = new Map<string, number>();
+
+/**
+ * Whether each author (by lower-cased login) can write to the repository, only from a permission actually read for that account
+ * within AUTHOR_PERMISSION_TTL_MS. With `read`, an entry missing, older, or read for another account under the login is read from
+ * GitHub first and stored; without, or while its last failed read is under AUTO_REVIEW_READ_RETRY_MS old, it is not. An author whose
+ * read fails has no answer: a failed read is neither stored nor counted toward AUTHOR_READ_FAILURES (which holds the author's PRs'
+ * pushes), and an old entry is never taken as "no".
+ */
+export async function freshWriters(db: Db, repo: string, authors: readonly { login: string; id: number | null }[], read: PermissionReader | null, nowMs: number): Promise<Map<string, boolean>> {
+  const out = new Map<string, boolean>();
+  const unique = [...new Map(authors.map((a) => [a.login.toLowerCase(), a])).values()];
+  if (!unique.length) return out;
+  const load = async () => entriesOf(await loadAuthorPermissions(db, { repos: [repo], logins: unique.map((a) => a.login) }));
+  const fresh = (entries: Map<string, Cached>, a: { login: string; id: number | null }): string | null => {
+    const c = ownEntry(entries.get(`${repo}\n${a.login.toLowerCase()}`), { author: a.login, author_type: null, author_id: a.id });
+    return c?.permission && !old(c.checked_at, nowMs) ? c.permission : null;
+  };
+  const failedKey = (a: { login: string }) => `${repo}\n${a.login.toLowerCase()}`;
+  let entries = await load();
+  const due = read ? unique.filter((a) => fresh(entries, a) === null && nowMs - (autoReviewFailed.get(failedKey(a)) ?? -Infinity) >= AUTO_REVIEW_READ_RETRY_MS) : [];
+  if (due.length) {
+    const at = new Date(nowMs).toISOString();
+    const got = await Promise.all(due.map(async (a) => ({ a, permission: await read!(repo, a.login).catch(() => null) })));
+    for (const g of got) {
+      if (g.permission === null) autoReviewFailed.set(failedKey(g.a), nowMs);
+      else autoReviewFailed.delete(failedKey(g.a));
+    }
+    const ok = got.filter((g) => g.permission !== null);
+    if (ok.length) {
+      await saveAuthorPermissions(db, ok.map((g) => ({ login: g.a.login, repo, permission: g.permission, at, authorId: g.a.id })));
+      entries = await load();
+    }
+  }
+  for (const a of unique) {
+    const p = fresh(entries, a);
+    if (p !== null) out.set(a.login.toLowerCase(), WRITE.has(p));
+  }
+  return out;
+}
+
+/** For tests: forget the automatic review's failed reads, as a new process would. */
+export const forgetAutoReviewReadsForTests = (): void => autoReviewFailed.clear();
 
 /** The login's permission on the repository from GitHub (a 404 is `none`); null when it cannot be told. */
 export const ghPermission: PermissionReader = async (repo, login) => {

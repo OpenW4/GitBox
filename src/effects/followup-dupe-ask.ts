@@ -1,6 +1,7 @@
 // Whether a new follow-up names the same defect as an open issue of its repo that points at the same file: Jev first, Haiku
 // where Jev is unsure or unavailable (src/effects/followup-dupes.ts). Pure; no Node imports (the prompt registry imports it).
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { shownRepo } from "../owners.ts";
 
 /** One comparison: the follow-up about to be filed and one open issue of its repo that names the same file. */
 export type FollowUpDupeAsk = {
@@ -22,7 +23,7 @@ const REASON_CHARS = 200;
 export const FOLLOWUP_DUPE_QUESTION = "A new follow-up issue is about to be filed. Does it describe the same defect as the open issue, so that fixing one fixes the other? Both point at the same file; a different defect in that file, or a related one with another cause, is no.";
 
 const clean = (a: FollowUpDupeAsk): FollowUpDupeAsk => ({
-  repo: a.repo,
+  repo: shownRepo(a.repo),
   followup: { title: a.followup.title.slice(0, 200), body: a.followup.body.slice(0, FOLLOWUP_DUPE_TEXT_CHARS), file: a.followup.file, line: a.followup.line },
   issue: { number: a.issue.number, title: a.issue.title.slice(0, 200), body: a.issue.body.slice(0, FOLLOWUP_DUPE_TEXT_CHARS) },
 });

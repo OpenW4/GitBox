@@ -46,6 +46,13 @@ test("a boolean flag takes a following on/off only when no positional argument n
   assert.deepEqual(parseToolArgs(tool, ["--force", "off", "app#1"], withItem).args, { force: false, item: "app#1" });
 });
 
+test("repos switch takes the switch name before on|off, review when left out", () => {
+  const cmd = CLI_COMMANDS.find((c) => c.path.join(" ") === "repos switch")!;
+  const tool = { name: "set_repo_switch", inputSchema: { type: "object", properties: { repo: { type: "string" }, switch: { type: "string", enum: ["review", "fix", "merge", "mainfix"] }, on: { type: "boolean" } } } };
+  assert.deepEqual(parseToolArgs(tool, ["designcraft", "on"], cmd).args, { repo: "designcraft", on: true });
+  assert.deepEqual(parseToolArgs(tool, ["designcraft", "merge", "off"], cmd).args, { repo: "designcraft", switch: "merge", on: false });
+});
+
 test("commands send their tool with their arguments", async () => {
   const calls: { name: string; arguments: unknown }[] = [];
   let tools: { name: string }[] = [...TOOLS, ...PROMPT_EDIT_TOOLS, ...WORKFLOW_COMMAND_TOOLS, ...REPO_CONTROL_TOOLS, ...WORKSPACE_TOOLS];

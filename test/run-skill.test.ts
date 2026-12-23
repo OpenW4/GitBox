@@ -12,6 +12,7 @@ import { send } from "../src/dash/api/v2/request.ts";
 import type { Role, User } from "../src/dash/types.ts";
 import { coreOn, coreRows } from "./helpers/core.ts";
 import { world as dbWorld } from "./world-db.ts";
+import { ownersOnly, TEST_OWNER } from "./helpers/repos.ts";
 
 const ITEM = { repo: "photocraft", number: 12 };
 const AT = "2026-12-01T10:00:00.000Z";
@@ -23,6 +24,8 @@ const userOf = (write: boolean, why: string | null = null) =>
 
 /** `kind`: an issue has no head. The store's refusal calls the write check it is given, as the real store's does. */
 function world(kind: "pr" | "issue" = "pr") {
+  // Bare names in these commands are the home owner's repos; a database test before this one loaded its own.
+  ownersOnly({ photocraft: TEST_OWNER, soundcraft: TEST_OWNER, fontcraft: TEST_OWNER });
   let row: ItemRow = {
     item: ITEM, kind, state: "idle", goal: null, fullReview: false, started: null, approved: null, acceptedHead: null, seenHead: null, weight: 5,
     parts: [], authorAsk: null, requests: [], mergeQueued: null, mergeStarted: null, mergeRefused: null, triesSince: null, wait: null,
@@ -32,7 +35,9 @@ function world(kind: "pr" | "issue" = "pr") {
   const store: Partial<RequestStore> = {
     enabled: async () => true,
     tracked: async () => new Set(["photocraft"]),
-    facts: async () => ({ item: ITEM, kind, row, question: null, live: { pushing: null, readOnly: [] }, github: { head: kind === "pr" ? "h1" : null, author: "dev" }, review: { fullCovered: false, recommendation: null } }) as unknown as Facts,
+    disabled: async () => new Set(),
+    trainOff: async () => null,
+    facts: async () => ({ item: ITEM, kind, row, question: null, live: { pushing: null, readOnly: [] }, github: { head: kind === "pr" ? "h1" : null, author: "dev" }, review: { fullCovered: false, recommendation: null }, merge: {} }) as unknown as Facts,
     question: async () => null,
     questions: async () => [],
     quiet: async () => new Set(),

@@ -15,6 +15,7 @@ import type { HealthThresholds } from "../runners/views.ts";
 import type { EndpointStatus } from "../build/types.ts";
 import type { DeadlineStop, PathStatRow, StepRun } from "../jobs/types.ts";
 import { minuteOf, pathDef, WEBHOOK_FAILED_PREFIX } from "../../db/path-meter.ts";
+import { roleLiveExpr } from "../access/fragments.ts";
 import type { RepoErrorRow, SyncRunRow, SyncState } from "../mirror/types.ts";
 import type { TrackedRepo } from "../control/types.ts";
 
@@ -34,6 +35,8 @@ export type HealthFacts = {
   jobCapacity: string | null;
   /** The runner's latest scale reading as JSON (src/runner/scale.ts ScaleMark). */
   scale: string | null;
+  /** The last Cloudflare service token sweep (any replica's), or null before the first. */
+  serviceTokenSweep: jobs.ServiceTokenSweepMark | null;
   leaders: LeaderFacts[];
   endpoint: EndpointStatus | null;
   envs: HealthEnv[];
@@ -113,7 +116,7 @@ export async function loadTakerRows(db: Db, nowMs: number): Promise<TakerRow[]> 
       .leftJoin("main.remote_helpers as h", "h.token_id", "t.id")
       .select(["t.id", "t.login", "a.role", "h.readiness", "h.until", "h.models", "h.reported_at",
         (eb) => eb.exists(eb.selectFrom("main.remote_runner_cooloffs as co").select(eb.lit(1).as("one")).whereRef("co.token_id", "=", "t.id").where("co.until", ">", nowMs)).as("cooled")])
-      .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(nowMs).toISOString()).where("a.role", "in", ["maintainer", "operator"])),
+      .where("t.kind", "=", "runner").where("t.expires_at", ">", new Date(nowMs).toISOString()).where("a.role", "in", ["maintainer", "operator"]).where((eb) => roleLiveExpr(eb, "a", nowMs))),
     runners.loadUserSettings(db, "all"),
   ]));
   return rows.map((r) => ({
@@ -200,6 +203,7 @@ export async function loadHealthFacts(db: Db, nowMs: number, o: HealthOptions): 
   return {
     heartbeat: lanes.get("mark|heartbeat|")?.value ?? null, tickFailure: failureOf(lanes.get("mark|tick_failure|")?.value), jobCapacity: lanes.get("mark|job_capacity|")?.value ?? null,
     scale: lanes.get("mark|scale|")?.value ?? null,
+    serviceTokenSweep: jobs.serviceTokenSweepOf(lanes.get(`mark|${jobs.SERVICE_TOKEN_SWEEP_MARK}|`)?.value),
     leaders, endpoint, envs: envs as HealthEnv[],
     queued: { all: queuedAll, withoutPrivate: queuedPublic }, confidentialReadyAt, privateQueued, envWaits,
     syncRuns, firstSyncRunAt, syncState, tracked, repoErrors, deadlines, stepRuns,

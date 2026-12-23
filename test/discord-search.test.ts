@@ -88,7 +88,7 @@ const emb = async (repo: string, number: number, vec: Uint8Array, at: string) =>
 
 before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "secret" }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }, { name: "secret", owner: "storytold", visibility: "private" }]);
+  await putRepos(db, [{ name: "photocraft", owner: "home-org", visibility: "public" }, { name: "secret", owner: "home-org", visibility: "private" }]);
   await db.run(db.k.insertInto("discord_channels").values([
     { channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1, default_repo: "photocraft" },
     { channel_id: "c2", guild_id: "g1", guild_name: "G", name: "off", watched: 0, default_repo: null },
@@ -103,11 +103,11 @@ before(async () => {
     ["secret", 1, "issue", "OPEN", null, null, "WebP export quality in a private repo"],
   ];
   for (const [repo, n, kind, state, reason, closed, title] of rows) {
-    await db.run(db.k.insertInto("items").values({ repo, number: n, kind, state, state_reason: reason, closed_at: closed, title, body: "", url: `https://github.com/storytold/${repo}/${kind === "pr" ? "pull" : "issues"}/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo, number: n, kind, state, state_reason: reason, closed_at: closed, title, body: "", url: `https://github.com/home-org/${repo}/${kind === "pr" ? "pull" : "issues"}/${n}` }));
     await emb(repo, n, toBlob((await embedder.embed([title], "item"))[0]!), recent);
   }
   // A security-labelled issue of a public repo is never a candidate, however close it is.
-  await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 6, kind: "issue", state: "OPEN", title: "WebP export quality hole", body: "", url: "https://github.com/storytold/photocraft/issues/6", labels: '["Security"]' }));
+  await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 6, kind: "issue", state: "OPEN", title: "WebP export quality hole", body: "", url: "https://github.com/home-org/photocraft/issues/6", labels: '["Security"]' }));
   await emb("photocraft", 6, toBlob((await embedder.embed(["WebP export quality hole"], "item"))[0]!), recent);
   await pings.dispatch("READY", { user: { id: "bot1" } });
 });
@@ -317,9 +317,9 @@ describe("rest", () => {
 describe("repo named in the question", () => {
   before(async () => {
     await db.run(db.k.insertInto("tracked_repos").values({ name: "vectorcraft" }).onConflict((oc) => oc.doNothing()));
-    await putRepos(db, { name: "vectorcraft", owner: "storytold", visibility: "public" });
+    await putRepos(db, { name: "vectorcraft", owner: "home-org", visibility: "public" });
     const title = "Crash in layers";
-    await db.run(db.k.insertInto("items").values({ repo: "vectorcraft", number: 1, kind: "issue", state: "OPEN", title, body: "", url: "https://github.com/storytold/vectorcraft/issues/1" }));
+    await db.run(db.k.insertInto("items").values({ repo: "vectorcraft", number: 1, kind: "issue", state: "OPEN", title, body: "", url: "https://github.com/home-org/vectorcraft/issues/1" }));
     await db.run(db.k.insertInto("item_embeddings").values({ repo: "vectorcraft", number: 1, model: "fake", hash: "h", vec: toBlob((await embedder.embed([title], "item"))[0]!), at: new Date().toISOString() }));
   });
   const repos = async (q: string, repo?: string) => [...new Set((await new Search({ db, embedder, index: new VectorIndex(embedder), log: () => {} }).candidates(q, repo)).map((c) => c.repo))].sort();
@@ -339,7 +339,7 @@ describe("pull requests", () => {
     const old = new Date(Date.now() - 20 * 86_400_000).toISOString();
     const vec = toBlob((await embedder.embed(["WebP export quality merged change"], "item"))[0]!);
     for (const [n, state, merged] of [[7, "MERGED", at], [8, "CLOSED", null], [9, "MERGED", old]] as const) {
-      await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state, closed_at: merged ?? at, merged_at: merged, title: "WebP export quality merged change", body: "", url: `https://github.com/storytold/photocraft/pull/${n}` }));
+      await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state, closed_at: merged ?? at, merged_at: merged, title: "WebP export quality merged change", body: "", url: `https://github.com/home-org/photocraft/pull/${n}` }));
       await emb("photocraft", n, vec, at);
     }
     const fresh = new Search({ db, embedder, index: new VectorIndex(embedder), log: () => {} });
@@ -355,8 +355,8 @@ describe("pull requests", () => {
   });
 
   test("a rejected V2 reply is sent again with numbered lines and numbered buttons, and logged", async () => {
-    const m = { repo: "photocraft", number: 7, title: "WebP", url: "https://github.com/storytold/photocraft/issues/7", pr: false, merged: false, closed: false, reason: "" } as unknown as Parameters<typeof renderMatches>[1][number];
-    const r = await renderMatches(db, [m, { ...m, number: 8, url: "https://github.com/storytold/photocraft/issues/8" }], "q", undefined);
+    const m = { repo: "photocraft", number: 7, title: "WebP", url: "https://github.com/home-org/photocraft/issues/7", pr: false, merged: false, closed: false, reason: "" } as unknown as Parameters<typeof renderMatches>[1][number];
+    const r = await renderMatches(db, [m, { ...m, number: 8, url: "https://github.com/home-org/photocraft/issues/8" }], "q", undefined);
     const bodies: { content?: string; components: unknown[]; flags?: number }[] = [];
     const logs: string[] = [];
     await deliver(r, async (b) => { bodies.push(b); if (b.flags) throw new RestError(400, "invalid flag"); }, (l) => logs.push(l));

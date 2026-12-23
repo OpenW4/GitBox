@@ -10,7 +10,7 @@ import { outsideJob } from "../runner/job-scope.ts";
 import * as access from "../data/access/index.ts";
 import * as control from "../data/control/index.ts";
 import type { Grant, Guarded, GuardedFiling } from "./guard.ts";
-import { knownOwner, ownerOf } from "../owners.ts";
+import { ghNameOf, knownOwner, ownerOf } from "../owners.ts";
 import { knownSlugs, rememberSlug } from "./slugs.ts";
 import { AppError, call, GITHUB_API } from "./app.ts";
 import { AppNotInstalledError, installationToken, readAppSecrets, RepoNotInInstallationError } from "./install-token.ts";
@@ -103,7 +103,7 @@ export async function trackedCoverage(db: Db, mint?: (owner: string, repo: strin
     // A repo without a known owner cannot be covered by any installation.
     const owner = knownOwner(n);
     if (owner === null) { uncovered.push(n); continue; }
-    const c = await appCoverage(owner, n, mint);
+    const c = await appCoverage(owner, ghNameOf(n), mint);
     if (c.kind === "uncovered") uncovered.push(n);
     else if (c.kind === "unconfirmed") unconfirmed.push(n);
   }
@@ -184,7 +184,7 @@ export async function commitIdentity(
   if (await githubIdentity(db) === "app") {
     const slug = (deps.slug ?? (() => readAppSecrets()?.slug ?? null))();
     if (slug) {
-      const id = await (deps.botId ?? ((s: string) => botUserId(s, () => installationToken(ownerOf(repo), repo))))(slug);
+      const id = await (deps.botId ?? ((s: string) => botUserId(s, () => installationToken(ownerOf(repo), ghNameOf(repo)))))(slug);
       const login = `${slug}[bot]`;
       return { name: login, login, email: `${id}+${login}@users.noreply.github.com` };
     }

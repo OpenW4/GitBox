@@ -7,6 +7,7 @@ import { STATUS_EVERY_S } from "../../remote/protocol.ts";
 import { scaled } from "../../remote/time-scale.ts";
 import { DEFAULT_MAX_CALLS, MAX_CALLS_MAX } from "./calls-shared.ts";
 import { dropSnapshotCache } from "./snapshot-cache.ts";
+import { roleLiveExpr } from "../access/fragments.ts";
 import type { HelperInfo, HelperStatus, LowerLogin, Machine, Readiness, Reserve, RunnerRow, Role, Tier } from "./types.ts";
 
 /** A status this old no longer counts: one report interval and a minute of slack. */
@@ -161,7 +162,7 @@ export async function loadHelpers(db: Db, logins: string[], now: number): Promis
 export async function countFreshRunners(db: Db, now: number): Promise<number> {
   const q = queryDb(db);
   const r = await q.get(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.remote_helpers as h", "h.token_id", "t.id").innerJoin("main.access as a", "a.login", "t.login")
-    .select((eb) => eb.fn.countAll<number>().as("n")).where("a.role", "in", ["maintainer", "operator"])
+    .select((eb) => eb.fn.countAll<number>().as("n")).where("a.role", "in", ["maintainer", "operator"]).where((eb) => roleLiveExpr(eb, "a", now))
     .where("t.kind", "=", "runner").where("t.restricted", "=", 0).where("t.expires_at", ">", new Date(now).toISOString()).where("h.reported_at", ">=", now - STATUS_FRESH_MS));
   return Number(r?.n ?? 0);
 }

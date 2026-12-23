@@ -31,10 +31,11 @@ import { setHomeOwner } from "../src/repos.ts";
 import { itemText, textHash } from "../src/embed/text.ts";
 import { inputHash } from "../src/runner/classify.ts";
 import { SCRATCH } from "./scratch.ts";
+import { TEST_OWNER } from "./helpers/repos.ts";
 import { saveSyncState, loadSyncState, queueSyncRequests } from "../src/data/mirror/index.ts";
 
 const node = (repo: string, number: number, state = "OPEN", updatedAt = "2026-11-02T10:00:00Z") => ({
-  __typename: "Issue", repository: { name: repo }, number, title: `t${number}`, body: "", url: "u", author: { login: "a" },
+  __typename: "Issue", repository: { name: repo, owner: { login: TEST_OWNER } }, number, title: `t${number}`, body: "", url: "u", author: { login: "a" },
   authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt, closedAt: null, state,
   labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null,
   comments: { nodes: [] },
@@ -55,7 +56,7 @@ function fakeClient(nodes: unknown[], issueCount = nodes.length, failAfter = Inf
 async function scratch() {
   const dir = mkdtempSync(join(SCRATCH, "fastsync-"));
   const db = await connectDb(join(dir, "m.db"));
-  await setHomeOwner(db, "t", "storytold");
+  await setHomeOwner(db, "t", "home-org");
   await db.run(db.k.insertInto("tracked_repos").values(["a", "b"].map((name) => ({ name, added_by: "t", added_at: "x", pipeline: 1 }))));
   const seen = "2026-11-02T09:00:00Z";
   await putRepos(db, ["a", "b"].map((name) => ({ name, synced_at: seen, high_water: seen, reconciled_at: seen })));
@@ -570,10 +571,10 @@ test("the open-PR references follow an edit of the PR's text, from sync and from
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "refs-")), "m.db"));
   await putRepos(db, { name: "a" });
   const pr = (body: string) => ({
-    __typename: "PullRequest", repository: { name: "a", owner: { login: "storytold" } }, number: 7, title: "Change", body, url: "https://github.com/storytold/a/pull/7",
+    __typename: "PullRequest", repository: { name: "a", owner: { login: "home-org" } }, number: 7, title: "Change", body, url: "https://github.com/home-org/a/pull/7",
     author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:00:00Z", closedAt: null, state: "OPEN",
     labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, comments: { nodes: [] }, reviews: { nodes: [] },
-    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: "b", headRefOid: "h1", headRepository: { nameWithOwner: "storytold/a" },
+    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: "b", headRefOid: "h1", headRepository: { nameWithOwner: "home-org/a" },
     baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
   });
   await writeItemNode(db, "a", pr("Fixes #5"));
@@ -594,10 +595,10 @@ test("the sync stores each writer's latest opinion of a PR; a cut-short list or 
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "opinions-")), "m.db"));
   await putRepos(db, { name: "a" });
   const pr = (opinions: { login: string; state: string }[], totalCount = opinions.length) => ({
-    __typename: "PullRequest", repository: { name: "a", owner: { login: "storytold" } }, number: 7, title: "Change", body: "", url: "https://github.com/storytold/a/pull/7",
+    __typename: "PullRequest", repository: { name: "a", owner: { login: "home-org" } }, number: 7, title: "Change", body: "", url: "https://github.com/home-org/a/pull/7",
     author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:00:00Z", closedAt: null, state: "OPEN",
     labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, comments: { nodes: [] }, reviews: { nodes: [] },
-    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: "b", headRefOid: "h1", headRepository: { nameWithOwner: "storytold/a" },
+    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: "b", headRefOid: "h1", headRepository: { nameWithOwner: "home-org/a" },
     baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
     latestOpinionatedReviews: { totalCount, nodes: opinions.map((o) => ({ id: `R-${o.login}`, author: { login: o.login }, authorAssociation: "MEMBER", createdAt: "2026-11-02T09:00:00Z", submittedAt: "2026-11-02T09:30:00Z", state: o.state })) },
   });
@@ -612,6 +613,26 @@ test("the sync stores each writer's latest opinion of a PR; a cut-short list or 
   assert.equal(await held(), "", "a dismissed review leaves the list");
 });
 
+test("a review started before an outside reading and submitted after it is activity that reading does not hold", async () => {
+  const { writeItemNode } = await import("../src/mirror.ts");
+  const { loadOutsideReads, saveOutsideRead } = await import("../src/data/task/index.ts");
+  const { newerActivity } = await import("../src/task/outside.ts");
+  const db = await connectDb(join(mkdtempSync(join(SCRATCH, "submitted-")), "m.db"));
+  await putRepos(db, { name: "a" });
+  const item = { repo: "a", number: 7 };
+  await writeItemNode(db, "a", {
+    __typename: "PullRequest", repository: { name: "a", owner: { login: "home-org" } }, number: 7, title: "Change", body: "", url: "https://github.com/home-org/a/pull/7",
+    author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:20:00Z", closedAt: null, state: "OPEN",
+    labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, comments: { nodes: [] },
+    reviews: { nodes: [{ id: "R1", author: { login: "dana", __typename: "User" }, authorAssociation: "MEMBER", createdAt: "2026-11-02T10:00:00Z", submittedAt: "2026-11-02T10:20:00Z", body: "The width overflows.", url: null, state: "COMMENTED", commit: { oid: "h1" }, comments: { totalCount: 0 } }] },
+    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: "b", headRefOid: "h1", headRepository: { nameWithOwner: "home-org/a" },
+    baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] }, latestOpinionatedReviews: { totalCount: 0, nodes: [] },
+  }, new Date("2026-11-02T10:21:00Z"));
+  await saveOutsideRead(db, item, "h1", [], "2026-11-02T10:05:00.000Z");
+  const read = (await loadOutsideReads(db, [item])).get("a#7") ?? null;
+  assert.equal(newerActivity(read, () => false, "h1", [], "2026-11-02T10:21:00.000Z"), "2026-11-02T10:20:00Z");
+});
+
 test("a PR whose writer opinions did not fit the page is read once on its own, and that reading clears a stale hold", async () => {
   const { writeItemNode } = await import("../src/mirror.ts");
   const { loadGates } = await import("../src/data/mirror/index.ts");
@@ -619,10 +640,10 @@ test("a PR whose writer opinions did not fit the page is read once on its own, a
   await putRepos(db, { name: "a" });
   const opinion = (login: string, state: string) => ({ id: `R-${login}`, author: { login }, authorAssociation: "MEMBER", createdAt: "2026-11-02T09:00:00Z", submittedAt: "2026-11-02T09:30:00Z", state });
   const pr = (nodes: unknown[], totalCount: number) => ({
-    __typename: "PullRequest", repository: { name: "a", owner: { login: "storytold" } }, number: 7, title: "Change", body: "", url: "https://github.com/storytold/a/pull/7",
+    __typename: "PullRequest", repository: { name: "a", owner: { login: "home-org" } }, number: 7, title: "Change", body: "", url: "https://github.com/home-org/a/pull/7",
     author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-11-02T10:00:00Z", closedAt: null, state: "OPEN",
     labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, comments: { nodes: [] }, reviews: { nodes: [] },
-    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: "b", headRefOid: "h1", headRepository: { nameWithOwner: "storytold/a" },
+    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: "b", headRefOid: "h1", headRepository: { nameWithOwner: "home-org/a" },
     baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
     latestOpinionatedReviews: { totalCount, nodes },
   });
@@ -656,12 +677,12 @@ test("a page of 20 changed PRs is stored in a few statements, the item core hear
   const db = await connectDb(join(mkdtempSync(join(SCRATCH, "page-")), "m.db"));
   await putRepos(db, { name: "a" });
   await saveSettings(db, [{ key: SETTINGS.coreV2.name, value: "1" }], "test");
-  const comment = (n: number, i: number) => ({ id: `C${n}-${i}`, author: { login: "dana" }, authorAssociation: "MEMBER", createdAt: "2026-11-02T09:00:00Z", body: `Note ${i}.`, url: `https://github.com/storytold/a/pull/${n}#c${i}` });
+  const comment = (n: number, i: number) => ({ id: `C${n}-${i}`, author: { login: "dana" }, authorAssociation: "MEMBER", createdAt: "2026-11-02T09:00:00Z", body: `Note ${i}.`, url: `https://github.com/home-org/a/pull/${n}#c${i}` });
   const pr = (n: number, comments: number, updatedAt: string, head = "h1") => ({
-    __typename: "PullRequest", repository: { name: "a", owner: { login: "storytold" } }, number: n, title: `Change ${n}`, body: "", url: `https://github.com/storytold/a/pull/${n}`,
+    __typename: "PullRequest", repository: { name: "a", owner: { login: "home-org" } }, number: n, title: `Change ${n}`, body: "", url: `https://github.com/home-org/a/pull/${n}`,
     author: { __typename: "User", login: "x", databaseId: 1 }, authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt, closedAt: null, state: "OPEN",
     labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: comments }, comments: { nodes: Array.from({ length: comments }, (_, i) => comment(n, i)) }, reviews: { nodes: [] },
-    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: `b${n}`, headRefOid: head, headRepository: { nameWithOwner: "storytold/a" },
+    isDraft: false, mergedAt: null, mergedBy: null, additions: 1, deletions: 0, changedFiles: 1, headRefName: `b${n}`, headRefOid: head, headRepository: { nameWithOwner: "home-org/a" },
     baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
     latestOpinionatedReviews: { totalCount: 0, nodes: [] },
   });

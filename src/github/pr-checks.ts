@@ -1,7 +1,7 @@
 // CI and merge state of PR heads: one GraphQL query per chunk of PRs, sized by the repo's checks per head, stored in pr_checks.
 import { CHECKS_PER_QUERY, MERGE_CHECK_NAME } from "../item/contract.ts";
 import { emitChecks } from "../mirror-events.ts";
-import { ownerOf } from "../owners.ts";
+import { ghRepo } from "../owners.ts";
 import { optionalChecks } from "../optional-checks.ts";
 import { Transient, type Querier } from "../mirror.ts";
 import { isRateLimited } from "./unsent.ts";
@@ -119,7 +119,7 @@ export type PrHead = { number: number; state: string; is_draft: boolean; head_oi
 export async function readHeads(client: Querier, repo: string, numbers: readonly number[]): Promise<PrHead[]> {
   const out: PrHead[] = [];
   for (let i = 0; i < numbers.length; i += HEADS_PER_QUERY) {
-    const data = await client.query(headsQuery(numbers.slice(i, i + HEADS_PER_QUERY)), { owner: ownerOf(repo), name: repo });
+    const data = await client.query(headsQuery(numbers.slice(i, i + HEADS_PER_QUERY)), { ...ghRepo(repo) });
     for (const node of Object.values((data as { repository: Record<string, { number?: number; state: string; isDraft?: boolean; headRefOid: string } | null> }).repository ?? {})) {
       if (node && typeof node.number === "number") out.push({ number: node.number, state: node.state, is_draft: !!node.isDraft, head_oid: node.headRefOid });
     }
@@ -322,7 +322,7 @@ export async function refreshChecks(db: Db, client: Querier, repo: string, numbe
   // A query GitHub gives up on (a 504, a timeout, too heavy) is asked again in halves, down to one PR, as the mirror's pages are.
   const read = async (chunk: number[]): Promise<PrChecks[]> => {
     try {
-      const data = await client.query(checksQuery(chunk), { owner: ownerOf(repo), name: repo });
+      const data = await client.query(checksQuery(chunk), { ...ghRepo(repo) });
       const rows = parseChecks(repo, (data as { repository: Record<string, PrNode | null> }).repository);
       learnContexts(db, repo, rows);
       return rows;

@@ -7,11 +7,13 @@
 // or an error message from here: `convertManifest` hands them straight to the
 // caller that writes them to the secrets file.
 import { createSign } from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { AppOwner, AppSecrets } from "../dash/server/config.ts";
 import { effect } from "../db/effects.ts";
+import { githubReadOnly } from "./read-only.ts";
 
 export const GITHUB_API = "https://api.github.com";
-export const REPO_URL = "https://github.com/storytold/autocraft";
+export const REPO_URL = (JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as { repository: string }).repository;
 const UA = "autocraft-dashboard";
 
 /** `status` is the HTTP status of a failed GitHub call, 0 for other failures. */
@@ -41,11 +43,14 @@ export function appManifest(name: string, baseUrl: string): Manifest {
     setup_url: `${baseUrl}/auth/github-app/setup`,
     callback_urls: [`${baseUrl}/auth/callback`, `${baseUrl}/discord/github/callback`],
     public: false,
-    default_permissions: {
-      metadata: "read", contents: "write", pull_requests: "write", issues: "write", actions: "write", repository_advisories: "write",
-      // CI state reads (main-ci, main-fix, verify, the merge queue's checks): the installation token answers 403 without them.
-      checks: "read",
-    },
+    // The read-only mode (src/github/read-only.ts) asks only for what sync and reviews read: code, pull requests, issues and CI.
+    default_permissions: githubReadOnly()
+      ? { metadata: "read", contents: "read", pull_requests: "read", issues: "read", actions: "read", checks: "read" }
+      : {
+        metadata: "read", contents: "write", pull_requests: "write", issues: "write", actions: "write", repository_advisories: "write",
+        // CI state reads (main-ci, main-fix, verify, the merge queue's checks): the installation token answers 403 without them.
+        checks: "read",
+      },
     default_events: [],
   };
 }
@@ -188,17 +193,38 @@ export async function installationFor(app: AppSecrets, owner: string, deps: AppD
  * for writes is a later step. `complete`: throw instead of answering a list cut at that cap.
  */
 export async function installationRepos(app: AppSecrets, installationId: number, deps: AppDeps = {}, complete = false): Promise<string[]> {
+  return (await installationRepoList(app, installationId, deps, complete)).repos.map((r) => r.fullName);
+}
+
+export type InstalledRepo = { fullName: string; id: number | null };
+
+/** installationRepos with each repo's GitHub id, and the installation token it read them with (short-lived; never stored). */
+export async function installationRepoList(app: AppSecrets, installationId: number, deps: AppDeps = {}, complete = false): Promise<{ token: string; repos: InstalledRepo[] }> {
   const base = deps.apiBase ?? GITHUB_API;
   const t = (await call(base, `/app/installations/${installationId}/access_tokens`, appJwt(app), "POST")) as { token?: unknown };
   const token = str(t.token);
   if (!token) throw new AppError("GitHub gave no installation token");
-  const out: string[] = [];
+  const out: InstalledRepo[] = [];
   for (let page = 1; page <= 50; page++) {
-    const r = (await call(base, `/installation/repositories?per_page=100&page=${page}`, token)) as { repositories?: Array<{ full_name?: unknown }> };
-    const names = (r.repositories ?? []).flatMap((x) => (typeof x.full_name === "string" ? [x.full_name] : []));
-    out.push(...names);
-    if (names.length < 100) return out;
+    const r = (await call(base, `/installation/repositories?per_page=100&page=${page}`, token)) as { repositories?: Array<{ full_name?: unknown; id?: unknown }> };
+    const got = r.repositories ?? [];
+    out.push(...got.flatMap((x) => (typeof x.full_name === "string" ? [{ fullName: x.full_name, id: typeof x.id === "number" ? x.id : null }] : [])));
+    if (got.length < 100) return { token, repos: out };
   }
   if (complete) throw new AppError(`installation ${installationId} covers more than ${out.length} repos; the list was not read in full`);
-  return out;
+  return { token, repos: out };
+}
+
+/**
+ * GitHub's id of the repo at `owner/name`, following GitHub's redirect after a rename or transfer; null when `token`
+ * cannot see a repo there.
+ */
+export async function repoIdAt(token: string, owner: string, name: string, deps: AppDeps = {}): Promise<number | null> {
+  try {
+    const r = (await call(deps.apiBase ?? GITHUB_API, `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`, token)) as { id?: unknown };
+    return typeof r.id === "number" ? r.id : null;
+  } catch (e) {
+    if ((e as { status?: number }).status === 404) return null;
+    throw e;
+  }
 }

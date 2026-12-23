@@ -18,8 +18,10 @@ import { scopeRepos } from "../runner/scope.ts";
 import { quantity } from "./pods.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { shownRef, shownRepo } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 import { inClusterApi } from "./kube-api.ts";
-import { gateConfig, setExtCheckouts, setGateWorkflow } from "./gate-settings.ts";
+import { checkoutRepo, gateSettings, setExtCheckouts, setGateWorkflow } from "./gate-settings.ts";
 import { changeWarmRepos, rebuildWarm, setWarmMinInterval, warmCoverage, WARM_INTERVAL_KEY, warmMinInterval, type WarmCoverage } from "./warm-queue.ts";
 import { FETCH_SCRIPT } from "../worker/rust.ts";
 import { nodePlan } from "../worker/node.ts";
@@ -46,13 +48,14 @@ const USAGE = `usage: autocraft-server envs list
            --workspace-priority craft|cluster-default   (cluster-default: workspaces and their session pods name no priority class)
            --postgres-image REF|none   (the Postgres server a step with @postgres runs beside; none: no such step runs here)
        autocraft-server envs rotate-key <id> (--out FILE | --print)
-       autocraft-server envs warm-repos [add|exclude|remove <owner/name>]   (repos the warm producer builds: every pipeline repo once a publish was trimmed; add and exclude override, remove undoes either)
+       autocraft-server envs warm-repos [add|exclude|remove <repo>]   (repos the warm producer builds: every pipeline repo once a publish was trimmed; add and exclude override, remove undoes either)
        autocraft-server envs warm rebuild <owner/name>   (queue a warm build of the repo's current head now, even if it was built)
        autocraft-server envs warm-interval [<minutes>]   (least time between two warm builds of a repo)
        autocraft-server envs gate-workflow [<owner>/<repo>/.github/workflows/<file>.yml | none]   (the reusable workflow a repo's CI calls:
          a build takes its packages, env and extra checkouts from that call at the base commit; none: every build runs in the toolchain image)
        autocraft-server envs ext-checkouts ['<json list>' | none]   (the gate's extra read-only checkouts; each entry
-         {"repo","refInput"|"refFile","mount","dirEnv","requiredEnv","requiredInput"?}; their order is part of the warm CI env hash)
+         {"repo","refInput"|"refFile","mount","dirEnv","requiredEnv","requiredInput"?}, "repo" written owner/name or as a bare name of
+         the home owner's; their order is part of the warm CI env hash)
        autocraft-server envs caches [--json]   (warm versions per node, placement, warm state per repo, crate mirror allowlist)
        autocraft-server envs toolchains [<repo>]   (the toolchain each tracked repo builds in, why, and what its default branch asks for)
        autocraft-server envs toolchain <repo> <name>|auto   (override the repo's detected toolchain, e.g. node-24; auto: use the detected one)
@@ -74,7 +77,8 @@ const USAGE = `usage: autocraft-server envs list
          (queues a test session job; its log has the result)
        autocraft-server workspace end <id>
        autocraft-server workspace park-waits [on|off] [--grace-sec N] [--when pool|pool-or-long]
-         (park an item session's workspace while its run waits on a gate build task or a queued model call)`;
+         (park an item session's workspace while its run waits on a gate build task or a queued model call)
+       A <repo> or --repo is written owner/name, or as a bare name for the home owner's repo.`;
 
 function die(msg: string): never {
   console.error(msg);
@@ -96,6 +100,8 @@ function options(args: string[], flags: string[] = []): { pos: string[]; opt: Ma
 }
 
 const safe = (s: string | null | undefined): string => (s ?? "").replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]+/g, "?");
+/** A repo key as the output shows it (shownRepo). */
+const shown = (repo: string): string => safe(shownRepo(repo));
 
 /** Opens the key file first (exclusive, 0600), so a mistake in the path stops before anything changes. */
 function keyFile(opt: Map<string, string>): { write: (key: string) => void; remove: () => void } {
@@ -241,12 +247,13 @@ async function envs(args: string[]): Promise<void> {
     if (e.settings) console.log(settingsLine(e.settings));
   } else if (sub === "warm-repos") {
     if (rest.length === 1 || rest.length > 2 || (rest.length === 2 && !["add", "exclude", "remove"].includes(rest[0]!))) die(USAGE);
-    const cov = rest.length === 2 ? await run(async () => await changeWarmRepos(db, rest[0] as "add" | "exclude" | "remove", rest[1]!, "cli")) : await warmCoverage(db);
+    const cov = rest.length === 2 ? await run(async () => await changeWarmRepos(db, rest[0] as "add" | "exclude" | "remove", repoArg(rest[1]!), "cli")) : await warmCoverage(db);
     printCoverage(cov);
   } else if (sub === "warm") {
     if (rest.length !== 2 || rest[0] !== "rebuild") die(USAGE);
-    const id = await run(async () => await rebuildWarm(db, rest[1]!, "cli"));
-    console.log(`queued warm build task ${id} for ${safe(rest[1]!)}`);
+    const repo = repoArg(rest[1]!);
+    const id = await run(async () => await rebuildWarm(db, repo, "cli"));
+    console.log(`queued warm build task ${id} for ${shown(repo)}`);
   } else if (sub === "caches") {
     const { pos, opt } = options(rest, ["json"]);
     if (pos.length) die(USAGE);
@@ -256,25 +263,27 @@ async function envs(args: string[]): Promise<void> {
   } else if (sub === "toolchains") {
     if (rest.length > 1) die(USAGE);
     const tracked = [...(await loadTrackedRepos(db)).keys()].sort();
-    if (rest[0] !== undefined && !tracked.includes(rest[0])) die(`${rest[0]} is not a tracked repo`);
-    const repos = rest[0] !== undefined ? [rest[0]] : tracked;
+    const only = rest[0] !== undefined ? repoArg(rest[0]) : null;
+    if (only !== null && !tracked.includes(only)) die(`${rest[0]} is not a tracked repo`);
+    const repos = only !== null ? [only] : tracked;
     const [choices, reads] = [await repoToolchains(db, repos), await loadRepoToolchains(db, repos)];
     for (const r of repos) {
       const c = choices.get(r)!, read = reads.get(r);
       const detected = read ? `detected ${read.toolchain ?? "none"} at ${read.sha.slice(0, 12)}${read.scripts?.length ? `, scripts ${read.scripts.join(" ")}` : ""}` : "not read yet";
-      console.log(`${r.padEnd(28)} ${c.toolchain.padEnd(14)} ${c.source.padEnd(8)} ${safe(c.why)}${c.source === "setting" ? ` (${detected})` : read?.scripts?.length ? ` (scripts ${read.scripts.join(" ")})` : ""}`);
+      console.log(`${shown(r).padEnd(28)} ${c.toolchain.padEnd(14)} ${c.source.padEnd(8)} ${safe(c.why)}${c.source === "setting" ? ` (${detected})` : read?.scripts?.length ? ` (scripts ${read.scripts.join(" ")})` : ""}`);
     }
   } else if (sub === "toolchain") {
     if (rest.length !== 2) die(USAGE);
-    const [repo, name] = rest as [string, string];
-    if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${repo} is not a tracked repo`);
+    const [written, name] = rest as [string, string];
+    const repo = repoArg(written);
+    if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${written} is not a tracked repo`);
     let v: string | null;
     try { v = await setRepoToolchain(db, repo, name, "cli"); } catch (e) { die((e as Error).message); }
     const c = await repoToolchain(db, repo);
-    console.log(`${repo}: ${v === null ? "no override" : `override ${v}`}; builds in ${c.toolchain} (${c.source}: ${safe(c.why)})`);
+    console.log(`${shown(repo)}: ${v === null ? "no override" : `override ${v}`}; builds in ${c.toolchain} (${c.source}: ${safe(c.why)})`);
   } else if (sub === "source-max") {
     const { pos, opt } = options(rest);
-    const repo = opt.get("repo") ?? null;
+    const repo = opt.has("repo") ? repoArg(opt.get("repo")!) : null;
     if (pos.length > 1 || [...opt.keys()].some((k) => k !== "repo")) die(USAGE);
     const v = pos[0];
     if (v !== undefined && v !== "default" && !/^\d+$/.test(v)) die("give the limit as a whole number of MiB, or default");
@@ -284,20 +293,23 @@ async function envs(args: string[]): Promise<void> {
     } catch (e) { die((e as Error).message); }
     const instance = (await readConfig(db, [SETTINGS.sourceMaxMib.name])).sourceMaxMib;
     console.log(`${SETTINGS.sourceMaxMib.name} ${instance} MiB`);
-    if (repo !== null && limit) console.log(`${repo}: ${limit.bytes / 1024 ** 2} MiB (from ${limit.setting})`);
+    if (repo !== null && limit) console.log(`${shown(repo)}: ${limit.bytes / 1024 ** 2} MiB (from ${limit.setting})`);
   } else if (sub === "warm-interval") {
     if (rest.length > 1) die(USAGE);
     if (rest[0] !== undefined) await run(async () => await setWarmMinInterval(db, rest[0]!, "cli"));
     console.log(`${WARM_INTERVAL_KEY} ${await warmMinInterval(db)}`);
   } else if (sub === "gate-workflow") {
     if (rest.length > 1) die(USAGE);
-    const v = rest[0] !== undefined ? await run(async () => await setGateWorkflow(db, rest[0]!, "cli")) : (await gateConfig(db)).workflow;
+    const v = rest[0] !== undefined ? await run(async () => await setGateWorkflow(db, rest[0]!, "cli")) : (await gateSettings(db)).workflow;
     console.log(`build_gate_workflow ${v ?? "none"}`);
   } else if (sub === "ext-checkouts") {
     if (rest.length > 1) die(USAGE);
-    const v = rest[0] !== undefined ? await run(async () => await setExtCheckouts(db, rest[0]!, "cli")) : (await gateConfig(db)).checkouts;
+    const v = rest[0] !== undefined ? await run(async () => await setExtCheckouts(db, rest[0]!, "cli")) : (await gateSettings(db)).checkouts;
     console.log(v.length ? "build_ext_checkouts" : "build_ext_checkouts none");
-    for (const c of v) console.log(JSON.stringify(c));
+    for (const c of v) {
+      const key = checkoutRepo(c.repo);
+      console.log(JSON.stringify({ ...c, repo: key === null ? c.repo : shownRepo(key) }));
+    }
   } else if (sub === "rotate-key") {
     const { pos, opt } = options(rest, ["print"]);
     if (!pos[0]) die(USAGE);
@@ -326,7 +338,7 @@ function sizingLine(r: RepoSizing): string {
   const warmWhy = r.warmSource === "operator" ? `override (automatic would be ${r.autoWarmTarget}, ${version})` : `automatic (${version})`;
   const cpu = Object.entries(r.cpu).map(([step, m]) => `${safe(step)} ${(m / 1000).toFixed(1)}`).join(", ");
   const secs = Object.entries(r.cpuSeconds).map(([step, sec]) => `${safe(step)} ${Math.round(sec)}`).join(", ");
-  return `${safe(r.repo).padEnd(24)} memory ${mem}, ${memWhy}; ${cpu ? `typical cores ${cpu}; ` : ""}${secs ? `CPU-seconds of passing runs ${secs}; ` : ""}warm ${r.warmTarget}, ${warmWhy}${r.reason && r.updatedAt ? `  [${r.updatedAt.slice(0, 16)} ${safe(r.reason)}]` : ""}`;
+  return `${shown(r.repo).padEnd(24)} memory ${mem}, ${memWhy}; ${cpu ? `typical cores ${cpu}; ` : ""}${secs ? `CPU-seconds of passing runs ${secs}; ` : ""}warm ${r.warmTarget}, ${warmWhy}${r.reason && r.updatedAt ? `  [${r.updatedAt.slice(0, 16)} ${safe(r.reason)}]` : ""}`;
 }
 
 const ago = (at: string | null): string => {
@@ -354,7 +366,7 @@ function printCaches(r: CacheReport): void {
   console.log(r.writer ? `repos (warm builds on ${safe(r.writer.env)}, image ${safe(r.writer.image ?? "unknown")})` : "repos (no enabled warm writer)");
   for (const x of r.repos) {
     const last = x.last ? `last task ${x.last.id} ${x.last.state}${x.last.endedAt ? ` ${ago(x.last.endedAt)}` : ""}` : "no warm task";
-    console.log(`  ${safe(x.repo)}  ${x.freshness}  ${x.coverage}  target ${x.warmTarget}${x.warmTargetSource === "operator" ? " (set)" : ""}${x.bytes ? ` ${gib(x.bytes)}` : ""}  on ${x.nodes}/${x.of} nodes  ${last}`);
+    console.log(`  ${shown(x.repo)}  ${x.freshness}  ${x.coverage}  target ${x.warmTarget}${x.warmTargetSource === "operator" ? " (set)" : ""}${x.bytes ? ` ${gib(x.bytes)}` : ""}  on ${x.nodes}/${x.of} nodes  ${last}`);
     if (x.last?.state === "failed" && x.last.summary) console.log(`    ${safe(x.last.summary).slice(0, 200)}`);
   }
   if (r.mirror) {
@@ -366,10 +378,10 @@ function printCaches(r: CacheReport): void {
 
 function printCoverage(c: WarmCoverage): void {
   console.log(c.allSince ? `every pipeline repo since the first trimmed publish (${c.allSince.slice(0, 16)})` : "only added repos until a publish is trimmed");
-  for (const r of c.repos) console.log(`  ${safe(r.repo)}  ${r.why === "added" ? "override: added" : "automatic: pipeline"}`);
+  for (const r of c.repos) console.log(`  ${shown(r.repo)}  ${r.why === "added" ? "override: added" : "automatic: pipeline"}`);
   if (!c.repos.length) console.log("  (none)");
-  if (c.added.length) console.log(`added: ${c.added.map(safe).join(", ")}`);
-  if (c.excluded.length) console.log(`excluded: ${c.excluded.map(safe).join(", ")}`);
+  if (c.added.length) console.log(`added: ${c.added.map(shown).join(", ")}`);
+  if (c.excluded.length) console.log(`excluded: ${c.excluded.map(shown).join(", ")}`);
 }
 
 async function sizes(db: Db, args: string[]): Promise<void> {
@@ -389,20 +401,22 @@ async function sizes(db: Db, args: string[]): Promise<void> {
     const memory = autoMemory ? null : bytes("memory");
     const warm = opt.get("warm-target");
     if (!pos[0] || (memory === null && !autoMemory && warm === undefined)) die(USAGE);
+    pos[0] = repoArg(pos[0]);
     if (autoMemory) {
       const was = await autoBuildSize(db, pos[0], "cli");
-      console.log(`${safe(pos[0])}: step memory automatic${was ? "" : " (it was)"}`);
+      console.log(`${shown(pos[0])}: step memory automatic${was ? "" : " (it was)"}`);
     } else if (memory !== null) {
       const m = await run(async () => await setBuildSize(db, pos[0]!, memory, bytes("limit"), "cli"));
-      console.log(`${safe(pos[0]!)}: step memory ${gib(m.requestBytes)} requested, ${gib(m.limitBytes)} limit (each at most the environment's max pod memory)`);
+      console.log(`${shown(pos[0]!)}: step memory ${gib(m.requestBytes)} requested, ${gib(m.limitBytes)} limit (each at most the environment's max pod memory)`);
     }
     if (warm !== undefined) {
       await run(async () => await setWarmTarget(db, pos[0]!, warm, "cli"));
-      console.log(`${safe(pos[0]!)}: warm target ${safe(warm)}`);
+      console.log(`${shown(pos[0]!)}: warm target ${safe(warm)}`);
     }
   } else if (sub === "clear") {
     if (!pos[0]) die(USAGE);
-    console.log(await clearBuildSize(db, pos[0], "cli") ? `${safe(pos[0])}: step memory and warm target automatic` : `${safe(pos[0])} had no setting of its own`);
+    const repo = repoArg(pos[0]);
+    console.log(await clearBuildSize(db, repo, "cli") ? `${shown(repo)}: step memory and warm target automatic` : `${shown(repo)} had no setting of its own`);
   } else die(USAGE);
 }
 
@@ -411,15 +425,15 @@ async function tasks(args: string[]): Promise<void> {
   const db = await openDb();
   if (sub === "list") {
     const { opt } = options(rest);
-    const page = await run(async () => await listTasks(db, { state: opt.get("state") as never, env: opt.get("env"), repo: opt.get("repo"), limit: Number(opt.get("limit")) || 20 }));
+    const page = await run(async () => await listTasks(db, { state: opt.get("state") as never, env: opt.get("env"), repo: opt.has("repo") ? repoArg(opt.get("repo")!) : undefined, limit: Number(opt.get("limit")) || 20 }));
     for (const t of page.tasks) {
-      console.log(`${String(t.id).padStart(5)} ${t.state.padEnd(9)} ${t.repo.padEnd(16)} ${t.headSha.slice(0, 8)} ${(t.envId ?? "-").padEnd(12)} ${t.queuedAt.slice(0, 16)} ${safe(t.summary)}`);
+      console.log(`${String(t.id).padStart(5)} ${t.state.padEnd(9)} ${shown(t.repo).padEnd(16)} ${t.headSha.slice(0, 8)} ${(t.envId ?? "-").padEnd(12)} ${t.queuedAt.slice(0, 16)} ${safe(t.summary)}`);
     }
   } else if (sub === "show") {
     const id = Number(rest[0]);
     if (!Number.isInteger(id)) die(USAGE);
     const t = await getTaskDetail(db, id) ?? die("no such task");
-    console.log(`task ${t.id}  ${t.state}${t.cancelRequested ? " (cancel requested)" : ""}  ${t.repo}${t.number ? `#${t.number}` : ""} @ ${t.headSha}`);
+    console.log(`task ${t.id}  ${t.state}${t.cancelRequested ? " (cancel requested)" : ""}  ${t.number ? safe(shownRef(t.repo, t.number)) : shown(t.repo)} @ ${t.headSha}`);
     console.log(`requires ${JSON.stringify(t.requires)}  priority ${t.priority}  env ${t.envId ?? "-"}  queued ${t.queuedAt}${t.endedAt ? `  ended ${t.endedAt}` : ""}`);
     for (const s of t.plan) {
       const r = t.results.find((x) => x.step === s.name);
@@ -442,7 +456,7 @@ async function tasks(args: string[]): Promise<void> {
     if (rows.length === 0) console.log(`no steps with memory data in the last ${days} days`);
     else {
       console.log(`${"repo".padEnd(20)} ${"step".padEnd(16)} ${"steps".padStart(5)} ${"median GB".padStart(10)} ${"max GB".padStart(8)} ${"oom".padStart(4)}`);
-      for (const r of rows) console.log(`${safe(r.repo).padEnd(20)} ${safe(r.step).padEnd(16)} ${String(r.steps).padStart(5)} ${gb(r.medianBytes).padStart(10)} ${gb(r.maxBytes).padStart(8)} ${String(r.oom).padStart(4)}`);
+      for (const r of rows) console.log(`${shown(r.repo).padEnd(20)} ${safe(r.step).padEnd(16)} ${String(r.steps).padStart(5)} ${gb(r.medianBytes).padStart(10)} ${gb(r.maxBytes).padStart(8)} ${String(r.oom).padStart(4)}`);
     }
   } else if (sub === "sizes") {
     await sizes(db, rest);
@@ -459,11 +473,12 @@ async function tasks(args: string[]): Promise<void> {
 async function enqueueTest(db: Db, args: string[]): Promise<void> {
   const { opt } = options(args, ["build"]);
   const os = opt.get("env-requires");
-  const repo = opt.get("repo");
+  const written = opt.get("repo");
   const sha = opt.get("sha");
-  if (!os || !repo || !sha) die(USAGE);
+  if (!os || !written || !sha) die(USAGE);
+  const repo = repoArg(written);
   if (!OS.includes(os)) die(`--env-requires must be one of ${OS.join(", ")}`);
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${repo} is not a tracked repo`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${written} is not a tracked repo`);
   const build = opt.has("build");
   const tc = build ? await repoToolchain(db, repo) : null;
   const id = await run(async () => await createTask(db, {
@@ -492,7 +507,7 @@ async function workspace(args: string[]): Promise<void> {
     return Number.isInteger(id) && id > 0 ? id : die(USAGE);
   };
   const line = (w: WorkspaceRow) =>
-    `${String(w.id).padStart(5)} ${w.state.padEnd(9)} ${safe(w.repo).padEnd(16)} ${w.base_sha.slice(0, 8)} ${w.env_id.padEnd(12)} ${(w.node ?? "-").padEnd(14)} ${w.created_at.slice(0, 16)} ${safe(w.owner)}`;
+    `${String(w.id).padStart(5)} ${w.state.padEnd(9)} ${shown(w.repo).padEnd(16)} ${w.base_sha.slice(0, 8)} ${w.env_id.padEnd(12)} ${(w.node ?? "-").padEnd(14)} ${w.created_at.slice(0, 16)} ${safe(w.owner)}`;
   /** --env, or the one enabled kubernetes environment. */
   const envOf = async (opt: Map<string, string>): Promise<string> => {
     const given = opt.get("env");
@@ -503,9 +518,10 @@ async function workspace(args: string[]): Promise<void> {
   };
   if (sub === "start") {
     const { pos, opt } = options(rest);
-    const [repo, sha] = pos;
-    if (!repo || !sha) die(USAGE);
-    if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${repo} is not a tracked repo`);
+    const [written, sha] = pos;
+    if (!written || !sha) die(USAGE);
+    const repo = repoArg(written);
+    if (!(await loadTrackedRepos(db, [repo])).has(repo)) die(`${written} is not a tracked repo`);
     const envId = await envOf(opt);
     const deadline = opt.has("deadline-sec") ? Number(opt.get("deadline-sec")) : undefined;
     const id = await run(async () => await createWorkspace(db, { repo, baseSha: sha, envId, app: opt.get("app") ?? null, ...(deadline !== undefined && { limits: { deadlineSec: deadline } }), owner: "cli" }));
@@ -521,7 +537,7 @@ async function workspace(args: string[]): Promise<void> {
     console.log(`base ${w.base_sha}${w.base_commit ? ` (in the pod ${w.base_commit})` : ""}${w.app ? `  app ${safe(w.app)}` : ""}  limits ${w.limits}`);
     console.log(`pod ${w.pod ?? "-"}  volume ${w.pvc ?? "-"}  since ${w.state_at}${w.last_call_at ? `  last call ${w.last_call_at}` : ""}${w.ended_at ? `  ended ${w.ended_at}` : ""}`);
     const size = (await loadCheckpoint(db, w.id))?.length;
-    console.log(`checkpoint ${size != null ? `${size} bytes at ${w.checkpoint_at}` : "none"}`);
+    console.log(`checkpoint ${size != null ? `${size} bytes stored at ${w.checkpoint_at}` : "none"}`);
     if (w.layout === LAYOUT_CI) {
       const warm = warmOf(w);
       console.log(`layout 2 (CI paths)  warm target ${warm?.target ?? "-"}  volume ${warm ? `${(warm.storageBytes / 1024 ** 3).toFixed(0)} GiB` : "-"}  ${warm?.note ? safe(warm.note) : warm?.use ? `copying ${warm.use.cargoOnly ? "CARGO_HOME of " : ""}${warm.use.key}@${warm.use.commit.slice(0, 12)} on ${warm.use.node}` : warm?.why ? `cold: ${safe(warm.why)}` : w.prepared ? "" : "reading the CI gate"}`);
@@ -587,11 +603,12 @@ async function workspace(args: string[]): Promise<void> {
     }
   } else if (sub === "try") {
     const { pos, opt } = options(rest, ["keep"]);
-    const [repo, sha] = pos;
+    const [written, sha] = pos;
     const item = Number(opt.get("item"));
     const prompt = opt.get("prompt");
     const forLogin = opt.get("for");
-    if (!repo || !sha || pos.length !== 2 || !prompt || !forLogin || !Number.isInteger(item)) die(USAGE);
+    if (!written || !sha || pos.length !== 2 || !prompt || !forLogin || !Number.isInteger(item)) die(USAGE);
+    const repo = repoArg(written);
     if ((await listHelpers(db, forLogin)).length === 0) die(`${forLogin} has no registered Task Runner`);
     const workspaceId = opt.has("workspace") ? idOf(opt.get("workspace")) : null;
     const deadlineSec = opt.has("deadline-sec") ? Number(opt.get("deadline-sec")) : undefined;

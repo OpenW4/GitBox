@@ -496,7 +496,7 @@ describe("runner", () => {
     setCallContext({ jobId: id, step: "test-echo", stage: 2, cancelled: async () => false });
     try {
       let posts = 0;
-      const exec = async () => { posts++; return { code: 0, stdout: `https://github.com/storytold/app/issues/3#issuecomment-${posts}\n`, stderr: "" }; };
+      const exec = async () => { posts++; return { code: 0, stdout: `https://github.com/home-org/app/issues/3#issuecomment-${posts}\n`, stderr: "" }; };
       const g = { scope: "item", action: { kind: "act" }, repo: "app", number: 3, as: "app" } as unknown as GuardedItem;
       const comment = (text: string) => ghComment({ db, login: "act" }, g, exec, "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, text);
       await comment("hello");
@@ -520,7 +520,7 @@ describe("runner", () => {
       const retry = (seen: string | null) => ghComment({ db, login: "act" }, g, on(seen), "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, "hello");
       for (const state of ["started", "failed"] as const) {
         await outcome(state);
-        const r = await retry(`${JSON.stringify({ url: "https://github.com/storytold/app/issues/3#issuecomment-77", body: was.text, at: new Date().toISOString() })}\n`);
+        const r = await retry(`${JSON.stringify({ url: "https://github.com/home-org/app/issues/3#issuecomment-77", body: was.text, at: new Date().toISOString() })}\n`);
         assert.match(r.stdout, /issuecomment-77/);
         assert.equal(posts, 2, "a comment GitHub already shows is not posted again");
       }
@@ -535,7 +535,7 @@ describe("runner", () => {
       const act = (text: string, e: Parameters<typeof ghComment>[2], o: { action?: number } = {}) => ghComment({ db, login: "act" }, g, e, "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, text, o);
       assert.notEqual((await act("later", async () => ({ code: 1, stdout: "", stderr: "timeout" }))).code, 0);
       const lost = JSON.parse((await db.get(db.k.selectFrom("audit").select("details").where("action", "=", "act-comment").where("details", "like", "%later%")))!.details!) as { text: string };
-      const shown = `${JSON.stringify({ url: "https://github.com/storytold/app/issues/3#issuecomment-88", body: lost.text, at: new Date().toISOString() })}\n`;
+      const shown = `${JSON.stringify({ url: "https://github.com/home-org/app/issues/3#issuecomment-88", body: lost.text, at: new Date().toISOString() })}\n`;
       assert.match((await act("later", on(shown))).stdout, /issuecomment-88/);
       assert.equal(posts, 3);
       await act("later", on(null));
@@ -548,7 +548,7 @@ describe("runner", () => {
       let send = (): void => {};
       let sending = (): void => {};
       const sent = new Promise<void>((r) => { sending = r; });
-      const slow = async () => { const answer = new Promise<void>((r) => { send = r; }); sending(); await answer; return { code: 0, stdout: "https://github.com/storytold/app/issues/3#issuecomment-9\n", stderr: "" }; };
+      const slow = async () => { const answer = new Promise<void>((r) => { send = r; }); sending(); await answer; return { code: 0, stdout: "https://github.com/home-org/app/issues/3#issuecomment-9\n", stderr: "" }; };
       const inFlight = ghComment({ db, login: "act" }, g, slow, "act-comment", { repo: "app", number: 3, pr: false }, { by: "fixed" } as never, "in flight");
       // The stop comes once the write is on its way to GitHub: a write still being recorded when the stop comes is not made, and never settles.
       await sent;

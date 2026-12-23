@@ -19,7 +19,7 @@ export const BOOKKEEPING_MS = 5000;
 /** One reading: the settings rows by key, or the tracked repos' rows. */
 export type Held<T> = { value: T; at: number };
 
-type TrackedRow = { name: string; pipeline: number | string; switched_by: string | null; switched_at: string | null; added_by: string | null; added_at: string | null };
+type TrackedRow = { name: string; enabled: number | string; pipeline: number | string; fix_on: number | string; merge_on: number | string; switched_by: string | null; switched_at: string | null; added_by: string | null; added_at: string | null };
 
 type Watch = {
   sub: Subscription | null;

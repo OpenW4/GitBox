@@ -84,9 +84,9 @@ const text = (b: { content?: string | null }): string => b.content ?? "";
 before(async () => {
   await coreOn(db);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: REPO }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: REPO, owner: "storytold", visibility: "public" }]);
+  await putRepos(db, [{ name: REPO, owner: "home-org", visibility: "public" }]);
   for (const n of [1, 2, 3, 4, 5, 6, 7, 8]) {
-    await db.run(db.k.insertInto("items").values({ repo: REPO, number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/${REPO}/pull/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo: REPO, number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/home-org/${REPO}/pull/${n}` }));
   }
   await coreRows(db);
 });

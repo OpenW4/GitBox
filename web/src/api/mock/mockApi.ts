@@ -16,7 +16,7 @@ import { semanticHits } from "./similarFixtures";
 import type { DiscordFilingAdded, DiscordSetup } from "../types";
 import { downloadsReport } from "./downloadsMock";
 import { mainCi } from "./mainCiMock";
-import { MOCK_USERS, mockOwnerOf, NOW, REPOS, SEARCH_POOL, progress, type MockRole } from "./fixtures";
+import { MOCK_HOME, MOCK_USERS, mockOwnerOf, mockSlugOf, NOW, REPOS, SEARCH_POOL, progress, type MockRole } from "./fixtures";
 
 const wait = <T>(v: T, ms = 60) => new Promise<T>((r) => setTimeout(() => r(structuredClone(v)), ms));
 const nowIso = () => new Date(NOW).toISOString();
@@ -121,7 +121,7 @@ export function createMockApi(): Api {
       settings: mcpMock.meSettings,
     }),
     repos: () => wait(REPOS, 10),
-    repoOwners: () => wait(Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), 10),
+    repoOwners: () => wait({ owners: Object.fromEntries(REPOS.map((r) => [r, mockOwnerOf(r)])), slugs: Object.fromEntries(REPOS.map((r) => [r, mockSlugOf(r)])), home: MOCK_HOME }, 10),
     reportError: async () => {},
     discord: {
       setup: () => wait(structuredClone(discord)),

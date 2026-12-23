@@ -14,7 +14,7 @@ import { answerQuestion, insertQuestion } from "../src/data/item/index.ts";
 import { insertTask, liveOwnSideResolutions, moveTask } from "../src/data/task/index.ts";
 import { addCarRepin, loadCarRepin, type RepinPlan } from "../src/data/merge/index.ts";
 import { REPIN_MANY_TARGETS } from "../src/item/contract.ts";
-import { advanceRepin, lockFailure, reasonKey, repinFailedText, repinHook, type RepinEnv, type RepinProgress } from "../src/merge/train/repin.ts";
+import { advanceRepin, lockFailure, reasonKey, repinAsked, repinFailedText, repinHook, type RepinEnv, type RepinProgress } from "../src/merge/train/repin.ts";
 import { resolutionAsks, resolutionLookup } from "../src/merge/train/resolve.ts";
 import { AT, both } from "./data/app-db.ts";
 import { SCRATCH } from "./scratch.ts";
@@ -309,6 +309,18 @@ both("a lockfile rebuild that fails the same way for new targets stops queueing 
   env.now = new Date(Date.parse(AT) + 8 * day);
   await car(4);
   assert.equal(tasks, 7, "rebuilt once they are old, though a try was not made since");
+});
+
+both("a repin-failed question stored while the page was named Landing queue still counts as asked", async ({ db }) => {
+  const plan: RepinPlan = { targets: [{ ecosystem: "cargo", upstream: "libs", slug: "o/libs", commit: "12345678aaaa", crates: ["dep"] }], movers: [1] };
+  assert.equal(await repinAsked(db, "app", plan), false);
+  const detail = repinFailedText(plan, "its lockfile rebuild failed").replace(/^the merge train could not repin/, "the landing queue could not repin");
+  assert.ok(detail.startsWith("the landing queue could not repin libs to 12345678 for its car: "));
+  await insertQuestion(db, {
+    item: { repo: "app", number: 6 }, kind: "cannot", text: "repin", recommendation: [{ word: "merge", fullReview: false }], options: [],
+    cause: { kind: "cannot", head: "h", rule: "repin-failed", detail }, taskId: null, askedAt: AT, inbox: [],
+  });
+  assert.equal(await repinAsked(db, "app", plan), true);
 });
 
 test("a failed lockfile rebuild names its step's own exit status and cargo's error, and failures compare by that error", () => {

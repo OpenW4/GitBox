@@ -33,6 +33,7 @@ import type { Writer } from "../../github/write.ts";
 import type { FailingTest, ItemKey } from "../../item/contract.ts";
 import type { Querier } from "../../mirror.ts";
 import type { BatchGit } from "../batch-git.ts";
+import type { PermissionFn } from "../../remote/permission.ts";
 import type { Instructions } from "../changes-requested.ts";
 import type { QueueRank } from "../rank.ts";
 import type { MergeEvent } from "./events.ts";
@@ -73,10 +74,10 @@ export type Waiting = {
  * One reason a queued PR is risky. `failed-in-car`: its head failed in a car, and no green car run of a new head cleared it since;
  * `ci-red`: its own CI is red at the head with a failure that is new against the default branch's current head, or that cannot be
  * compared (a failing set unread, a stored read that names no failure or lacks a check that is red now, or a failure known only by
- * its check's name); `ci-stale`: the default branch changed files it touches after its CI's base; `fork`: a fork
+ * its check's name); `fork`: a fork
  * branch AutoCraft cannot update; `review`: the newest code review at the head left changed files unread, or the newest stored review at the head has doubts it did not settle. `text`: one public-safe line.
  */
-export type AloneWhy = { kind: "failed-in-car" | "ci-red" | "ci-stale" | "fork" | "review"; text: string };
+export type AloneWhy = { kind: "failed-in-car" | "ci-red" | "fork" | "review"; text: string };
 
 // ---- cars -----------------------------------------------------------------------
 
@@ -256,9 +257,11 @@ export type CloseWait = { kind: CloseWaitKind; until?: string };
  * What a PR in the queue waits for: the close rule's wait, or (`unreadable`) its own head, which AutoCraft's clone could not read
  * even after a repair; the cars are built without it until `until` (registry "Unreadable PR head"; absent once its periods are
  * over), and a new head ends it; or (`resolution`) the conflict resolution of PR `behind`, whose own changes conflict with its own
- * (src/merge/train/resolve.ts): its own resolution is asked once that one is in a car or its task ended.
+ * (src/merge/train/resolve.ts): its own resolution is asked once that one is in a car or its task ended; or (`next-pass`) the next
+ * merge pass: the close rule closed a car in this one, but the build left out every PR it took for reasons of their own, so no car
+ * started and the next pass closes again.
  */
-export type QueueWait = CloseWait | { kind: "unreadable"; until?: string; why: string } | { kind: "resolution"; behind: number };
+export type QueueWait = CloseWait | { kind: "unreadable"; until?: string; why: string } | { kind: "resolution"; behind: number } | { kind: "next-pass" };
 
 /** A car in flight as the close rule sees it. */
 export type InFlight = { car: number; startedAt: string; /** Expected CI time left (C minus time run, at least 0). */ leftMs: number };
@@ -360,6 +363,11 @@ export interface CarCi {
   close(car: Car, reason: string): Promise<void>;
   /** Whether `sha` (a car's tip, or a PR head) has every required check green, read on that exact commit. */
   tipGreen(repo: string, sha: string): Promise<TipGreen>;
+  /**
+   * Whether the repo's rules require a branch up to date with the default branch before it merges (src/merge/required-checks.ts):
+   * then a car lands only by fast-forward to a tip whose CI ran on the default branch's head. Absent: true.
+   */
+  upToDate?(repo: string): Promise<boolean>;
 }
 
 // ---- failures -------------------------------------------------------------------
@@ -414,9 +422,10 @@ export type FailureVerdict =
 // ---- landing --------------------------------------------------------------------
 
 /**
- * What the next landing is. `car`: fast-forward the default branch from `expected` to car `car`'s tip; every car in `carried`
- * (those below it) lands with it. `single`: a car of one, the PR's own green head descends from main's tip and the train is empty,
- * so main moves to `head` with no new run.
+ * What the next landing is. `car`: the default branch moves from `expected` to car `car`'s tip, by fast-forward when the tip descends
+ * from `expected`, else (a repo that does not require up-to-date branches) by a pushed merge commit of `expected` and the tip; every
+ * car in `carried` (those below it) lands with it. `single`: a car of one, the PR's own green head with the train empty, so main
+ * moves to `head` with no new run: by fast-forward when the head descends from main's tip, else by a merge commit (same repos).
  */
 export type LandPlan =
   | { kind: "none" }
@@ -439,6 +448,8 @@ export type TrainDeps = {
   writer?: Pick<Writer, "mint" | "appClient">;
   /** The head commit of the repo's default branch, or null. */
   mainHead: (repo: string, branch: string) => Promise<string | null>;
+  /** Replaces how the landing reads an approver's permission on the repo (tests); default: the GitHub App (src/remote/permission.ts). */
+  permission?: PermissionFn;
   /** Replaces how the app's bot is read (tests). */
   bot?: BotDeps;
   /** Replaces the GitHub CI side (the simulator). */
@@ -469,6 +480,11 @@ export type PassCtx = {
   log: (line: string) => void;
   /** The repo runs dry (merge_dry_run): work out the next car, write nothing to GitHub. */
   dryRun: boolean;
+  /**
+   * Whether the repo requires branches up to date with the default branch before they merge (CarCi.upToDate). False: a car lands
+   * on a moved default branch with a merge, an outside push rebuilds only a train that no longer merges onto it. Absent: true.
+   */
+  upToDate?: boolean;
   /** The merge job that holds the repo's merge lane (src/data/merge/lanes.ts): a landing checks it still does right before its push. */
   lane?: LaneHolder;
   /** The repo's train marks (src/data/merge/train.ts TrainMarks), changed and stored by the pass's steps. Absent: none are kept. */

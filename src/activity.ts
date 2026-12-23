@@ -2,7 +2,7 @@
 // force-push events of issues and PRs. One query per item, read when the item's head or update time differs from
 // the last read; the item list sync and the checks poll do not carry it.
 import type { Querier } from "./mirror.ts";
-import { ownerOf } from "./owners.ts";
+import { ghRepo } from "./owners.ts";
 import type { Db } from "./db/index.ts";
 import { listActivityDue, saveActivity, type ActivityAttempt, type ActivityRead } from "./data/mirror/index.ts";
 // Local, as in mirror.ts: importing it from github/pr-checks.ts closes an import cycle through mirror.ts.
@@ -118,7 +118,7 @@ export async function syncActivity(db: Db, client: Querier, now: Date = new Date
     if (read > 0 && Date.now() - started > ACTIVITY_PASS_MS) break;
     const base = { repo: it.repo, number: it.number, head: it.head, updatedAt: it.updated_at };
     try {
-      const node = ((await client.query(ACTIVITY_QUERY, { owner: ownerOf(it.repo), name: it.repo, number: it.number })) as Node).repository?.issueOrPullRequest;
+      const node = ((await client.query(ACTIVITY_QUERY, { ...ghRepo(it.repo), number: it.number })) as Node).repository?.issueOrPullRequest;
       // A deleted or transferred item has no node; the attempt is still recorded.
       if (node) reads.push(activityRead(it.repo, it.number, node, { head: it.head, updated_at: it.updated_at }, at));
       else attempts.push({ ...base, at });

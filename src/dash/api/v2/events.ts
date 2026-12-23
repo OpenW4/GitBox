@@ -17,12 +17,13 @@ import type { Db } from "../../../db/index.ts";
 import { historyFor, reader, refOf, veiled } from "./common.ts";
 import { endText, questionOf } from "./item.ts";
 import type { EventGroup, EventRunShape, ItemEntry, ItemEventsResponse } from "./shapes.ts";
+import { shownRef } from "../../../owners.ts";
 
 export const EVENTS_LIMIT = 100;
 export const EVENTS_LIMIT_MAX = 200;
 
 const GITHUB_KINDS: ReadonlySet<EventKind> = new Set(["opened", "checks-changed", "draft-changed", "base-changed", "mergeable-changed", "merged", "closed", "reopened"]);
-const AUTOCRAFT_KINDS: ReadonlySet<EventKind> = new Set(["auto-eligible", "permissions-granted", "carried", "carry-ended", "carry-back", "run-lost", "task-stranded", "merge-event", "effect-failed"]);
+const AUTOCRAFT_KINDS: ReadonlySet<EventKind> = new Set(["auto-eligible", "auto-review", "permissions-granted", "carried", "carry-ended", "carry-back", "run-lost", "task-stranded", "merge-event", "effect-failed"]);
 
 /**
  * The group of a history line. A comment or review line, AutoCraft's own push, a run's claim and end and every re-check are
@@ -104,7 +105,7 @@ export async function get(db: Db, req: Req): Promise<ItemEventsResponse> {
 export async function itemEvents(db: Db, req: Req, item: ItemKey, o: { before: Cursor | null; limit: number }): Promise<ItemEventsResponse> {
   await needVisible(db, req, item.repo);
   const [r, cards] = await Promise.all([reader(db, req), loadCards(db, [item])]);
-  if (!cards.has(refOf(item))) throw new HttpError(404, `no item ${refOf(item)}`);
+  if (!cards.has(refOf(item))) throw new HttpError(404, `no item ${shownRef(item.repo, item.number)}`);
   if (veiled(r, item)) return { item, entries: [], older: null, cost: 0 };
   // One more row than a page from each source tells whether anything is left before the page.
   const log = await loadItemLog(db, item, { atMost: o.before?.at ?? null, limit: o.limit + 1 });

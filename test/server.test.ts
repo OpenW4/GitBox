@@ -11,6 +11,7 @@ import { defaultRoutes, SESSION_COOKIE, startServer } from "../src/dash/server/i
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
+import { putRepos } from "./helpers/repos.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "server-test-"));
@@ -58,6 +59,7 @@ let allRoutes: Route[];
 
 before(async () => {
   setPerms({ maint: { photocraft: "write" }, boss: {} });
+  await putRepos(db, [{ name: "photocraft" }, { name: "filmcraft" }]);
   await addLogin(db, "cli", "boss", "operator", null);
   await addLogin(db, "cli", "viewer1", "viewer", null);
   await addLogin(db, "cli", "maint", "maintainer", null);
@@ -241,6 +243,8 @@ describe("permissions", () => {
     const csrf = await c.csrf();
     assert.equal((await c.post("/api/test/answer/photocraft", { csrf })).status, 200);
     assert.equal((await c.post("/api/test/answer/filmcraft", { csrf })).status, 403);
+    // An untracked repo, or another owner's of a tracked name, is refused as a repo without write is, so the answer says nothing about which repos exist.
+    for (const repo of ["nocraft", "other%2Fphotocraft"]) assert.equal((await c.post(`/api/test/answer/${repo}`, { csrf })).status, 403, repo);
   });
 
   test("a batch spanning a repo without write is refused", async () => {

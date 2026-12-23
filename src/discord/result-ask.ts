@@ -2,6 +2,7 @@
 // numbered parts of the review; AutoCraft keeps the recommendation line word for word and adds the link to GitHub. Pure; no Node
 // imports (the Prompts page imports it).
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { shownOf } from "../owners.ts";
 
 export const RESULT_PARTS_MAX = 40;
 export const RESULT_TITLE_CHARS = 400;
@@ -27,7 +28,7 @@ export const SAMPLE_RESULT: ResultAsk[] = [{
 }];
 
 const clean = (a: ResultAsk): ResultAsk => ({
-  ref: a.ref, recommendation: a.recommendation,
+  ref: shownOf(a.ref), recommendation: a.recommendation,
   parts: a.parts.slice(0, RESULT_PARTS_MAX).map((p) => ({ n: p.n, title: p.title.slice(0, RESULT_TITLE_CHARS), state: p.state, ...(p.major ? { major: true } : {}) })),
 });
 

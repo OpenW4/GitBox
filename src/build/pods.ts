@@ -328,7 +328,9 @@ export function parsePrepared(message: string | undefined): { ok: true; prepared
  * the containers of a parallel run share (runCpu): the run's reservation, or less after a pod shrank its request because its
  * node had no room for more. `runCap`: what the containers of a parallel run share beside CPU (shareRun).
  */
-export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; /** When the pod's deadline passes at the latest, in epoch seconds: warm steps bound themselves to it. */ endsAt?: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number; runCap?: RunCap; lane?: BuildLane };
+export type PodCtx = { s: KubeSettings; envId: string; taskId: number; stage: number; name: string; pvc: string; deadlineSec: number; /** When the pod's deadline passes at the latest, in epoch seconds: warm steps bound themselves to it. */ endsAt?: number; memory?: StepMemory | null; cpu?: StepCpu; node?: string | null; cpuCap?: number; runCap?: RunCap; lane?: BuildLane;
+  /** Nodes a first-stage pod must not go on (avoiding). */
+  avoid?: readonly string[] };
 /**
  * The most the containers of a parallel run and their sidecar may add up to, per resource beside CPU requests: the memory the
  * run reserved, and the namespace quota's hard totals of what else it counts. A resource left out is not capped.
@@ -925,6 +927,13 @@ const nodeAffinity = (stage: number, node: string) => stage === STAGE_TASK
   ? { nodeAffinity: { preferredDuringSchedulingIgnoredDuringExecution: [{ weight: 100, preference: hostname(node) }] } }
   : { nodeAffinity: { requiredDuringSchedulingIgnoredDuringExecution: { nodeSelectorTerms: [hostname(node)] } } };
 
+/** `affinity` with a required node affinity that keeps the pod off `nodes` (those the API server cannot reach, lost-nodes.ts). */
+export function avoiding(affinity: { nodeAffinity?: Record<string, unknown>; [k: string]: unknown }, nodes: readonly string[] | undefined) {
+  if (!nodes?.length) return affinity;
+  const off = { nodeSelectorTerms: [{ matchExpressions: [{ key: "kubernetes.io/hostname", operator: "NotIn", values: [...nodes] }] }] };
+  return { ...affinity, nodeAffinity: { ...affinity.nodeAffinity, requiredDuringSchedulingIgnoredDuringExecution: off } };
+}
+
 const AWAY_FROM_HEAVY = {
   podAntiAffinity: {
     preferredDuringSchedulingIgnoredDuringExecution: [{
@@ -945,7 +954,7 @@ function pod(c: PodCtx, network: "api" | TaskStep["network"], volumes: object[],
       restartPolicy: "Never", automountServiceAccountToken: false, enableServiceLinks: false, activeDeadlineSeconds: Math.max(60, Math.round(c.deadlineSec)),
       terminationGracePeriodSeconds: 5,
       nodeSelector: { "kubernetes.io/arch": ARCH_LABEL[c.s.arch] },
-      affinity: preferWorkers(c.node ? nodeAffinity(c.stage, c.node) : c.stage === STAGE_TASK ? AWAY_FROM_HEAVY : {}),
+      affinity: preferWorkers(avoiding(c.node ? nodeAffinity(c.stage, c.node) : c.stage === STAGE_TASK ? AWAY_FROM_HEAVY : {}, c.avoid)),
       priorityClassName: buildPriorityClass(c.s, c.stage, c.lane),
       ...(c.s.runtimeClassName ? { runtimeClassName: c.s.runtimeClassName } : {}),
       securityContext: { runAsNonRoot: true, runAsUser: POD_UID, runAsGroup: POD_UID, fsGroup: POD_UID, seccompProfile: { type: "RuntimeDefault" } },

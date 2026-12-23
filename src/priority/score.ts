@@ -15,6 +15,7 @@
 //   security    0.15  a classifier raised the security flag
 //   age         0.10  days open, capped at 365 (older means people have waited longer)
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { answerRef } from "../classify/parse.ts";
 
 
 export const LEVELS = ["P0", "P1", "P2", "P3", "P4"] as const;
@@ -80,8 +81,9 @@ export function parseHaikuImpacts(text: string, refs: string[]): { answers: Haik
   const answers: HaikuImpact[] = [];
   if (Array.isArray(arr)) {
     for (const o of arr as Record<string, unknown>[]) {
-      if (o && typeof o === "object" && refs.includes(String(o.ref)) && isImpact(o.impact) && !answers.some((x) => x.ref === o.ref))
-        answers.push({ ref: String(o.ref), impact: o.impact, reason: String(o.reason ?? "").slice(0, 300) });
+      const ref = o && typeof o === "object" ? answerRef(o.ref) : "";
+      if (ref && refs.includes(ref) && isImpact(o.impact) && !answers.some((x) => x.ref === ref))
+        answers.push({ ref, impact: o.impact, reason: String(o.reason ?? "").slice(0, 300) });
     }
   }
   return { answers, missing: refs.filter((r) => !answers.some((x) => x.ref === r)) };

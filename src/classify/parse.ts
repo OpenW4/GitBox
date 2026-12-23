@@ -1,6 +1,7 @@
-// Pure input/output handling for the classifiers: no I/O, so tests can use fake data.
+// Input/output handling for the classifiers: no I/O but the in-process owners cache, so tests can use fake data.
 import { LABELS, type Label } from "./rules.ts";
 import { wholeReplyJson } from "../core/reply-json.ts";
+import { keyRefOf, shownRef, writtenRepo } from "../owners.ts";
 
 export type Item = {
   repo: string; number: number; kind: "pr" | "issue";
@@ -16,18 +17,24 @@ export type Verdict = {
 
 export const BODY_LIMIT = 4000;
 
+/** The item's stored `key#n`. A prompt shows shownRef instead, and an answer's ref is read back with answerRef. */
 export function refOf(i: { repo: string; number: number }): string {
   return `${i.repo}#${i.number}`;
 }
 
+/** The stored ref of the item a model's answer names with its shown ref (keyRefOf), or "" when it names none. */
+export const answerRef = (ref: unknown): string => keyRefOf(String(ref ?? "")) ?? "";
+
+/** The item a written `owner/name#n` or bare `name#n` names (writtenRepo's rules), or null. */
 export function parseRef(line: string): { repo: string; number: number } | null {
-  const m = /^([A-Za-z0-9._-]+)#(\d+)$/.exec(line.trim());
-  return m ? { repo: m[1]!, number: Number(m[2]) } : null;
+  const m = /^(?:([A-Za-z0-9._-]+)\/)?([A-Za-z0-9._-]+)#(\d+)$/.exec(line.trim());
+  const repo = m && writtenRepo(m[1] ?? null, m[2]!);
+  return m && repo ? { repo, number: Number(m[3]) } : null;
 }
 
 export function itemInput(i: Item): Record<string, unknown> {
   const o: Record<string, unknown> = {
-    ref: refOf(i), kind: i.kind === "pr" ? "pull request" : "issue",
+    ref: shownRef(i.repo, i.number), kind: i.kind === "pr" ? "pull request" : "issue",
     title: i.title, body: (i.body ?? "").slice(0, BODY_LIMIT),
     author_association: i.author_association,
   };
@@ -45,7 +52,7 @@ export function parseHaikuReply(text: string, refs: string[]): { verdicts: Verdi
   if (Array.isArray(arr)) {
     for (const o of arr as Record<string, unknown>[]) {
       if (!o || typeof o !== "object") continue;
-      const ref = String(o.ref ?? "");
+      const ref = answerRef(o.ref);
       if (!refs.includes(ref) || seen.has(ref)) continue;
       if (!isLabel(o.type_label) || typeof o.security !== "boolean" || typeof o.needs_decision !== "boolean") continue;
       seen.add(ref);
@@ -100,8 +107,9 @@ export function parseRefereeReply(text: string, refs: string[]): Referee[] {
   if (!Array.isArray(arr)) return [];
   const out: Referee[] = [];
   for (const o of arr as Record<string, unknown>[]) {
-    if (o && typeof o === "object" && refs.includes(String(o.ref)) && isLabel(o.type_label) && !out.some((x) => x.ref === o.ref))
-      out.push({ ref: String(o.ref), type_label: o.type_label, why: String(o.why ?? "").slice(0, 300), sure: typeof o.sure === "boolean" ? o.sure : null });
+    const ref = o && typeof o === "object" ? answerRef(o.ref) : "";
+    if (ref && refs.includes(ref) && isLabel(o.type_label) && !out.some((x) => x.ref === ref))
+      out.push({ ref, type_label: o.type_label, why: String(o.why ?? "").slice(0, 300), sure: typeof o.sure === "boolean" ? o.sure : null });
   }
   return out;
 }

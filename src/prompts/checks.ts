@@ -3,7 +3,7 @@
 // credential and comes with a note. Server-only (the credential shapes live with the runner's scrubber).
 import { hasFixedCredential } from "../runner/scrub.ts";
 import { harnessSpans } from "./harness.ts";
-import { CLAUDE_PROMPTS, GUIDANCE_PROMPT_ID, JEV_PROMPTS, BASE_SCOPE, codeBody, jevPromptOf, jevRequestWith, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "./index.ts";
+import { CLAUDE_PROMPTS, GUIDANCE_PROMPT_ID, JEV_PROMPTS, REVIEW_INSTRUCTIONS_ID, BASE_SCOPE, codeBody, jevPromptOf, jevRequestWith, sameTemplateOf, type ClaudePromptId, type JevPromptId } from "./index.ts";
 import { criteriaLabels, jevLead } from "./jev-body.ts";
 import { mergeEdit, segments, stripLocks, type Segment } from "./locks.ts";
 import { DATA_LOCK, HARNESS_LOCK } from "./template-locks.ts";
@@ -99,10 +99,12 @@ function claudeProblems(id: ClaudePromptId, body: string, active: ActiveRevision
   return out;
 }
 
-function guidanceProblems(body: string, active: ActiveRevision): Problem[] {
-  if (body.length > GUIDANCE_MAX) return [{ where: "guidance", message: `guidance is at most ${GUIDANCE_MAX} characters` }];
-  const out = textProblems("guidance", body);
-  if (!out.length && body.trim() === (active?.body ?? "").trim()) out.push({ where: "guidance", message: "the guidance is the same as the active revision's" });
+/** A repository's guidance or review instructions (`what` names it): at most GUIDANCE_MAX characters of editable text. */
+function guidanceProblems(body: string, active: ActiveRevision, what: "guidance" | "review instructions" = "guidance"): Problem[] {
+  const where = what === "guidance" ? "guidance" : "instructions";
+  if (body.length > GUIDANCE_MAX) return [{ where, message: `${what} ${what === "guidance" ? "is" : "are"} at most ${GUIDANCE_MAX} characters` }];
+  const out = textProblems(where, body);
+  if (!out.length && body.trim() === (active?.body ?? "").trim()) out.push({ where, message: `the ${what} ${what === "guidance" ? "is" : "are"} the same as the active revision's` });
   return out;
 }
 
@@ -158,7 +160,7 @@ export function checkJevEdit(id: JevPromptId, body: string, active: ActiveRevisi
 
 /**
  * The problems that keep an edit from being stored, [] when it may be. `id` is a Claude prompt in the base scope,
- * a Jev prompt in the base scope (checkJevEdit), or repo.guidance in a repo's scope. The active revision's number is
+ * a Jev prompt in the base scope (checkJevEdit), or repo.guidance or repo.review in a repo's scope. The active revision's number is
  * compared by the save itself, inside its write.
  */
 export function checkEdit(id: string, scope: string, raw: string, note: string, active: ActiveRevision): Problem[] {
@@ -167,6 +169,9 @@ export function checkEdit(id: string, scope: string, raw: string, note: string, 
   if (id === GUIDANCE_PROMPT_ID) {
     if (scope === BASE_SCOPE) return [{ where: "scope", message: "guidance belongs to one repository" }];
     out.push(...guidanceProblems(body, active));
+  } else if (id === REVIEW_INSTRUCTIONS_ID) {
+    if (scope === BASE_SCOPE) return [{ where: "scope", message: "review instructions belong to one repository" }];
+    out.push(...guidanceProblems(body, active, "review instructions"));
   } else if (scope !== BASE_SCOPE) {
     return [{ where: "scope", message: "a prompt is edited for the whole instance; a repository adds guidance instead" }];
   } else if (id in JEV_PROMPTS) {

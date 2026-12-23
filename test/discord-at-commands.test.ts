@@ -57,10 +57,10 @@ const started = (): Promise<string[]> => startedItems(db);
 before(async () => {
   await coreOn(db);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }]);
+  await putRepos(db, [{ name: "photocraft", owner: "home-org", visibility: "public" }]);
   await db.run(db.k.insertInto("discord_channels").values([{ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1 }]));
   for (const n of [4, 7]) {
-    await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/photocraft/pull/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/home-org/photocraft/pull/${n}` }));
   }
   await db.run(db.k.insertInto("main.access").values({ login: "nora", role: "maintainer" }).onConflict((oc) => oc.doNothing()));
   await db.run(db.k.insertInto("main.settings").values({ key: "github_identity", value: "app" }).onConflict((oc) => oc.column("key").doUpdateSet({ value: "app" })));
@@ -108,8 +108,8 @@ test("a sender with no linked login gets one short reply and nothing runs", asyn
 
 test("an item of a private repo shows a status line and its link, never the recommendation", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "hidden" }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: "hidden", owner: "storytold", visibility: "private" }]);
-  await db.run(db.k.insertInto("items").values({ repo: "hidden", number: 3, kind: "pr", state: "OPEN", title: "Fix 3", body: "", head_oid: "sha1", url: "https://github.com/storytold/hidden/pull/3" }));
+  await putRepos(db, [{ name: "hidden", owner: "home-org", visibility: "private" }]);
+  await db.run(db.k.insertInto("items").values({ repo: "hidden", number: 3, kind: "pr", state: "OPEN", title: "Fix 3", body: "", head_oid: "sha1", url: "https://github.com/home-org/hidden/pull/3" }));
   await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "hidden", permission: "write", checked_at: new Date().toISOString() }));
   const at = new Date().toISOString();
   const item = { repo: "hidden", number: 3 };
@@ -123,7 +123,7 @@ test("an item of a private repo shows a status line and its link, never the reco
   await say("p-1", "u70", "<@100> merge hidden#3");
   const posted = rest.sent.slice(sent).map((s) => s.body.content ?? "").join("\n");
   assert.ok(posted.includes("hidden#3"), posted);
-  assert.ok(posted.includes("https://github.com/storytold/hidden/pull/3"), posted);
+  assert.ok(posted.includes("https://github.com/home-org/hidden/pull/3"), posted);
   assert.ok(!posted.includes("SECRETPLAN"), posted);
 });
 
@@ -151,9 +151,9 @@ test("a replayed message runs its command once", async () => {
 
 test("a write permission cached over a minute ago is read again through the GitHub App, which decides", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "texturecraft" }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: "texturecraft", owner: "storytold", visibility: "public" }]);
+  await putRepos(db, [{ name: "texturecraft", owner: "home-org", visibility: "public" }]);
   for (const n of [1, 2]) {
-    await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/texturecraft/pull/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: "OPEN", title: `Fix ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/home-org/texturecraft/pull/${n}` }));
   }
   await coreRows(db);
   await db.run(db.k.insertInto("main.repo_permissions").values({ login: "nora", repo: "texturecraft", permission: "admin", checked_at: new Date(Date.now() - 2 * 3_600_000).toISOString() }));
@@ -180,8 +180,8 @@ test("a write permission cached over a minute ago is read again through the GitH
 
 test("a public @-command reply on a repo whose permission GitHub could not read gives a fixed reason, never the API path or the error text", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "secret" }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: "secret", owner: "storytold", visibility: "private" }]);
-  await db.run(db.k.insertInto("items").values({ repo: "secret", number: 1, kind: "pr", state: "OPEN", title: "Fix 1", body: "", head_oid: "sha1", url: "https://github.com/storytold/secret/pull/1" }));
+  await putRepos(db, [{ name: "secret", owner: "home-org", visibility: "private" }]);
+  await db.run(db.k.insertInto("items").values({ repo: "secret", number: 1, kind: "pr", state: "OPEN", title: "Fix 1", body: "", head_oid: "sha1", url: "https://github.com/home-org/secret/pull/1" }));
   await coreRows(db);
   // No repo_permissions row for nora on it: the permission function is asked.
   const logged: string[] = [];
@@ -211,14 +211,14 @@ test("a public @-command reply on a repo whose permission GitHub could not read 
 
 test("`status` in reply to a message that links a pull request answers with that pull request only, not search results", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "texturecraft" }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: "texturecraft", owner: "storytold", visibility: "public" }]);
+  await putRepos(db, [{ name: "texturecraft", owner: "home-org", visibility: "public" }]);
   for (const n of [763, 764, 765, 775]) {
-    await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: n === 775 ? "OPEN" : "MERGED", title: `Change ${n}`, body: "", url: `https://github.com/storytold/texturecraft/pull/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: n === 775 ? "OPEN" : "MERGED", title: `Change ${n}`, body: "", url: `https://github.com/home-org/texturecraft/pull/${n}` }));
   }
-  const merged = [763, 764, 765].map((n) => ({ repo: "texturecraft", number: n, title: `Change ${n}`, url: `https://github.com/storytold/texturecraft/pull/${n}`, closed: true, pr: true, merged: true }));
+  const merged = [763, 764, 765].map((n) => ({ repo: "texturecraft", number: n, title: `Change ${n}`, url: `https://github.com/home-org/texturecraft/pull/${n}`, closed: true, pr: true, merged: true }));
   const own = new Pings({ db, keys, rest, search: { allow: () => true, find: async () => ({ matches: merged }) } as unknown as Search, log: (l) => assert.fail(l), commands: new AtCommands({ db, keys, rest, log: (l) => assert.fail(l) }) });
   await own.dispatch("READY", { user: { id: "100" } });
-  const quoted = { id: "tx-q", channel_id: "c1", guild_id: "g1", type: 0, author: { id: "u2" }, content: "…I pushed the coderabbit response, needs your final merge. https://github.com/storytold/texturecraft/pull/775" };
+  const quoted = { id: "tx-q", channel_id: "c1", guild_id: "g1", type: 0, author: { id: "u2" }, content: "…I pushed the coderabbit response, needs your final merge. https://github.com/home-org/texturecraft/pull/775" };
   await handleDispatch(db, keys, "MESSAGE_CREATE", quoted);
   const m = { id: "tx-s", channel_id: "c1", guild_id: "g1", type: 19, author: { id: "u5" }, content: "<@100> status", message_reference: { message_id: quoted.id }, referenced_message: { author: quoted.author, content: quoted.content } };
   await handleDispatch(db, keys, "MESSAGE_CREATE", m);
@@ -234,9 +234,9 @@ test("`status` in reply to a message that links a pull request answers with that
 
 test("`fix and merge <item>` to the bot's role starts the fix-up with the merge approved, as it does to the bot", async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "texturecraft" }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: "texturecraft", owner: "storytold", visibility: "public" }]);
+  await putRepos(db, [{ name: "texturecraft", owner: "home-org", visibility: "public" }]);
   for (const n of [850, 851]) {
-    await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/storytold/texturecraft/pull/${n}` }));
+    await db.run(db.k.insertInto("items").values({ repo: "texturecraft", number: n, kind: "pr", state: "OPEN", title: `Change ${n}`, body: "", head_oid: `sha${n}`, url: `https://github.com/home-org/texturecraft/pull/${n}` }));
   }
   await coreRows(db);
   // No Task Runner reads the text: the parser alone must read it.

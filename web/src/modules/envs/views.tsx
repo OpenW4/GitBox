@@ -13,7 +13,7 @@ import { useUser } from "../../shell/UserContext";
 import { Badge, type Tone } from "../../ui/atoms/Badge";
 import { Button } from "../../ui/atoms/Button";
 import { ItemRef } from "../../ui/molecules/ItemRef";
-import { repoSlug } from "../../lib/links";
+import { repoLabel, repoSlug } from "../../lib/links";
 import { cn } from "../../ui/cn";
 import { Block, ConfirmButton, ErrorLine, Page, selectCls, TextInput, useUrlState, useWrite } from "../admin/parts";
 import { useNow } from "../../lib/useNow";
@@ -369,7 +369,7 @@ function TaskSource({ t, above }: { t: BuildTask; above?: boolean }) {
   if (t.baseline) return <span className="text-xs"><span className="font-medium">Baseline build</span> of <span className="code">{t.baseline.branch ?? t.repo}</span> <span className="text-ink/50">({t.repo})</span></span>;
   return (
     <span className="flex min-w-0 flex-col items-start gap-0.5">
-      {t.number ? <ItemRef repo={t.repo} number={t.number} kind="pr" state={t.item?.state} title={t.item?.title ?? null} size="sm" className={refCls} /> : <span className="code text-xs">{t.repo}</span>}
+      {t.number ? <ItemRef repo={t.repo} number={t.number} kind="pr" state={t.item?.state} title={t.item?.title ?? null} size="sm" className={refCls} /> : <span className="code text-xs">{repoLabel(t.repo)}</span>}
       <span className="text-xs text-ink/50 max-md:hidden">{t.step}</span>
     </span>
   );
@@ -501,7 +501,7 @@ function DetailBody({ id }: { id: number }) {
         ) : (
           <>
             <dt className="text-ink/55">Source</dt>
-            <dd className="min-w-0">{t.number ? <ItemRef repo={t.repo} number={t.number} kind="pr" state={t.item?.state} title={t.item?.title ?? null} /> : <span className="code">{t.repo}</span>} <span className="code text-xs text-ink/50">{t.headSha}</span></dd>
+            <dd className="min-w-0">{t.number ? <ItemRef repo={t.repo} number={t.number} kind="pr" state={t.item?.state} title={t.item?.title ?? null} /> : <span className="code">{repoLabel(t.repo)}</span>} <span className="code text-xs text-ink/50">{t.headSha}</span></dd>
           </>
         )}
         <dt className="text-ink/55">Needs</dt>

@@ -7,7 +7,8 @@ import { runQueue, type MergeEvent } from "../src/merge/adapter.ts";
 import { AUTO_RULE } from "../src/item/contract.ts";
 import { installFactsDeps } from "../src/item/facts.ts";
 import { getBatch, openBatch, updateBatches } from "../src/data/merge/index.ts";
-import { saveSettings, REPO_SETTINGS } from "../src/data/control/index.ts";
+import { saveSettings, REPO_SETTINGS, setRepoSwitch } from "../src/data/control/index.ts";
+import { guardLand } from "../src/github/guard.ts";
 import { CUTOVER_NOTE } from "../src/merge/train/pass.ts";
 import type { Car, CarCi, TrainDeps } from "../src/merge/train/types.ts";
 import type { Querier } from "../src/mirror.ts";
@@ -63,6 +64,22 @@ test("with the item core off nothing merges", async () => {
   const pass = await runQueue(w.db, "app", JOB, { train: deps, log: () => {} });
   assert.deepEqual(pass, { events: [], batches: [] });
   assert.deepEqual(closed, []);
+});
+
+test("with the merge train switched off nothing lands and the cars stay; switched on, the queue goes on", async () => {
+  const w = await setup([1]);
+  const car = await oldCar(w);
+  const { deps, closed } = fakes();
+  assert.equal(await setRepoSwitch(w.db, "app", "train", false, "ola"), true);
+  assert.deepEqual(await runQueue(w.db, "app", JOB, { train: deps, log: () => {} }), { events: [], batches: [] });
+  assert.equal((await getBatch(w.db, car))?.state, "open");
+  const live = async () => ({ state: "OPEN" as const, head: "sha1", draft: false, mergeable: "MERGEABLE" });
+  const g = await guardLand(w.db, "app", [{ number: 1, head: "sha1" }], live);
+  assert.ok("refused" in g && g.number === undefined && g.refused.includes("ola"), "refused for the repo, so no member leaves its car");
+
+  assert.equal(await setRepoSwitch(w.db, "app", "train", true, "ola"), true);
+  await runQueue(w.db, "app", JOB, { train: deps, log: () => {} });
+  assert.deepEqual(closed.map((c) => c.car), [car], "the pass runs again");
 });
 
 test("the first pass supersedes a car from before the train and its PRs go back to the queue; a repo in dry run keeps it", async () => {

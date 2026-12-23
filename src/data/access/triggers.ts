@@ -15,6 +15,7 @@ registerTriggerSource("discord-links",
 registerTriggerSource("access",
   { table: "access" },
   { table: "sessions", ops: ["INSERT","DELETE"] },
+  { table: "repo_trusted_users" },
 );
 
 // Who is an operator decides whose words become owner statements (src/data/memory/statements.ts).
@@ -27,7 +28,7 @@ registerTriggerSource("statement-sources",
 const permission = permissionMoved(PERM_READ_TTL);
 registerTriggerSource("plan-inputs",
   { table: "access", ops: ["INSERT", "DELETE"] },
-  { table: "access", ops: ["UPDATE"], when: "old.login IS NOT new.login OR old.role IS NOT new.role OR old.github_id IS NOT new.github_id" },
+  { table: "access", ops: ["UPDATE"], when: "old.login IS NOT new.login OR old.role IS NOT new.role OR old.github_id IS NOT new.github_id OR old.source IS NOT new.source" },
   { table: "repo_permissions", ops: ["INSERT", "DELETE"] },
   { table: "repo_permissions", ops: ["UPDATE"], when: permission.sqlite, pg: permission.pg },
   { table: "github_app", ops: ["INSERT", "DELETE"] },

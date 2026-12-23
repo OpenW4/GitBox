@@ -11,6 +11,7 @@ import { loadEnvs, type EnvRecord } from "../data/build/index.ts";
 import { envSettings } from "../build/envs.ts";
 import { buildTestPlanOf, isNodeToolchain, type ToolchainChoice } from "../build/toolchain-choice.ts";
 import { extraScriptSteps, extraScriptsText, parseExtraScripts, type ExtraScript } from "../worker/node.ts";
+import { shownRepo } from "../owners.ts";
 
 /** Each repo's extra scripts. */
 export async function ciScriptsOf(db: Db, repos: readonly string[]): Promise<Map<string, ExtraScript[]>> {
@@ -50,7 +51,7 @@ export function ciPlanWith(tc: Pick<ToolchainChoice, "toolchain" | "scripts">, s
  * environment would take the run's task.
  */
 export async function setCiScripts(db: Db, by: string, repo: string, input: string): Promise<{ scripts: ExtraScript[]; changed: boolean }> {
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${repo} is not tracked`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
   const parsed = parseExtraScripts(input.trim() === "none" ? "" : input);
   if (!Array.isArray(parsed)) throw new Error(parsed.problem);
   if (parsed.some((x) => x.postgres) && !(await loadEnvs(db)).some(hasPostgres)) {

@@ -8,6 +8,7 @@ import { HttpError } from "../../server/util.ts";
 import { allVisibleRepos, visibleRepos } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader } from "./common.ts";
+import { isAddedStaff } from "../staff.ts";
 import { capacity, service } from "./overview.ts";
 import type { MonitorCapacity, MonitorCommands, MonitorPath, MonitorProcess, MonitorResponse, MonitorUnread, MonitorWork, MonitorYou } from "./shapes.ts";
 import { loadPathStats } from "../../../data/jobs/index.ts";
@@ -35,7 +36,7 @@ export function sinceOf(raw: string | null | undefined, nowMs: number): number |
 
 /**
  * The monitor for the reader, as the MCP `monitor` tool reads it (`repo`, `since` in the query): findings and train lines over the
- * repos they see; the capacity line, the comment-to-command latency and findings tied to no repo for staff only.
+ * repos they see; the capacity line, the comment-to-command latency and findings tied to no repo for operators and the maintainers they added.
  */
 export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   const [repos, readable, r] = await Promise.all([visibleRepos(db, req), allVisibleRepos(db, req), reader(db, req)]);
@@ -43,16 +44,19 @@ export async function get(db: Db, req: Req): Promise<MonitorResponse> {
   const repo = req.query.get("repo") || null;
   if (repo !== null && !repos.includes(repo)) throw new HttpError(404, `${repo} is not a repository you can see`);
   const sinceMs = sinceOf(req.query.get("since"), nowMs);
+  // Records tied to no repo (health, rate drops, Task Runner waits, the capacity line, the command latency) are for operators and the
+  // maintainers they added, not for a maintainer by GitHub write access.
+  const added = isAddedStaff(req.user);
   const [found, capacity, commands, work, paths] = await Promise.all([
-    findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: r.staff, quiet: r.quiet }, console.log),
-    r.staff ? capacityLine(db, repos, nowMs) : Promise.resolve(null),
-    r.staff ? commandLatency(db, sinceMs ?? nowMs - COMMANDS_SPAN_MS) : Promise.resolve(null),
+    findProblems(db, { nowMs, repos, readable, repo, sinceMs, staff: added, quiet: r.quiet }, console.log),
+    added ? capacityLine(db, repos, nowMs) : Promise.resolve(null),
+    added ? commandLatency(db, sinceMs ?? nowMs - COMMANDS_SPAN_MS) : Promise.resolve(null),
     yourWork(db, req.user.login, { repos: readable, repo, quiet: r.quiet, staff: r.staff, nowMs }),
     r.staff ? pathLines(db, pathsSince(sinceMs, nowMs), nowMs, req.user.role === "operator" ? null : new Set(readable)) : Promise.resolve(null),
   ]);
   const { unread, ...you } = work;
   // A staff reader's failed latency or path read is named, so it does not look like a quiet period.
-  const left: MonitorUnread[] = [...(r.staff && commands === null ? ["commands" as const] : []), ...(r.staff && paths === null ? ["paths" as const] : [])];
+  const left: MonitorUnread[] = [...(added && commands === null ? ["commands" as const] : []), ...(r.staff && paths === null ? ["paths" as const] : [])];
   return {
     now: new Date(nowMs).toISOString(), repo, since: sinceMs === null ? null : new Date(sinceMs).toISOString(), ...found, unread: [...found.unread, ...unread, ...left], capacity, commands,
     paths: paths?.paths ?? null, processes: paths?.processes ?? null, lanes: paths ? laneLines(paths.paths) : null, you,

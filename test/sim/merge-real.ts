@@ -12,6 +12,7 @@ import type { ExecResult, Exec } from "../../src/github/git.ts";
 import { itemId, type FailingTest, type ItemId, type ItemKey } from "../../src/item/contract.ts";
 import { runTrainPass as trainPassOfAdapter, type MergeAdapter, type MergeJob } from "../../src/merge/adapter.ts";
 import type { MergeEvent as TrainEvent, TrainPassResult } from "../../src/merge/train/events.ts";
+import { loadPermissions, permKey } from "../../src/data/access/index.ts";
 import { type Car, type CarCi, type CarCiState, type CarRun, type FirstFailure, type PassCtx, type TrainDeps } from "../../src/merge/train/types.ts";
 import type { FailureOptions } from "../../src/merge/train/failure.ts";
 import type { CulpritCalls } from "../../src/merge/train/culprit.ts";
@@ -447,6 +448,8 @@ export function trainMerge(state: SimState, gh: SimGithub, o: { pass?: TrainPass
     mainHead: async (r) => state.repos.get(r)?.mainHead ?? null,
     bot: { slug: () => "autocraft-sim", botId: async () => 99 },
     ci: carCi(state.db, repo),
+    // GitHub's answer is the permission the world gave the login.
+    permission: async (db, login, r) => ({ kind: "ok", permission: (await loadPermissions(db, [{ login, repo: r }])).get(permKey(login, r))?.permission ?? "none" }),
   });
 
   const pass = o.pass ?? runTrainPass;

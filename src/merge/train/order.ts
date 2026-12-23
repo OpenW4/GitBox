@@ -28,10 +28,11 @@ export const ridesAlone = (w: Waiting): boolean => w.redMain === null && !!w.alo
  * rank order: the other PRs take one at the first of them, each risky PR one, until the free slots run out; a risky PR that ranks
  * high is never starved. Slots left over go to the other PRs: resolved PRs go into their last layer, and a close on quiet time with
  * more than 1.5 × `layer` of them splits them evenly into at most their slots' layers of about `layer` PRs; a close on the hold limit
- * does not split. PRs that do not fit (a red-main layer took the only free slot, a second red-main PR, PRs past the last slot) are
- * left out and stay in the queue for the next car.
+ * does not split. `atLeast` (a rebuild with that many integration PRs to reuse) splits the other PRs into enough layers that the
+ * layers number at least that many, within the slots and one PR per layer. PRs that do not fit (a red-main layer took the only free
+ * slot, a second red-main PR, PRs past the last slot) are left out and stay in the queue for the next car.
  */
-export function orderLayers(waiting: readonly Waiting[], o: { on: CloseOn; layer: number; freeSlots: number }): Waiting[][] {
+export function orderLayers(waiting: readonly Waiting[], o: { on: CloseOn; layer: number; freeSlots: number; atLeast?: number }): Waiting[][] {
   const slots = Math.max(1, o.freeSlots);
   const red = waiting.find((w) => w.redMain !== null);
   const layers: Waiting[][] = red ? [[red]] : [];
@@ -45,17 +46,21 @@ export function orderLayers(waiting: readonly Waiting[], o: { on: CloseOn; layer
     if (ridesAlone(w)) { alone.push(w); left--; }
     else if (!others) { others = true; left--; }
   }
-  const packed = others ? splitLayers(rest.filter((w) => !ridesAlone(w)), o.on, o.layer, left + 1) : [];
+  const want = (o.atLeast ?? 0) - layers.length - alone.length;
+  const packed = others ? splitLayers(rest.filter((w) => !ridesAlone(w)), o.on, o.layer, left + 1, want) : [];
   return [...layers, ...packed, ...alone.map((w) => [w])];
 }
 
-/** `rest` (no red-main or risky PR) in at most `room` layers: clean PRs before resolved ones, split evenly only on a quiet close. */
-function splitLayers(rest: readonly Waiting[], on: CloseOn, target: number, room: number): Waiting[][] {
+/**
+ * `rest` (no red-main or risky PR) in at most `room` layers: clean PRs before resolved ones, split evenly only on a quiet close, or
+ * into at least `want` layers.
+ */
+function splitLayers(rest: readonly Waiting[], on: CloseOn, target: number, room: number, want = 0): Waiting[][] {
   if (!rest.length) return [];
   const clean = rest.filter((w) => w.resolution === null);
   const resolved = rest.filter((w) => w.resolution !== null);
   const layer = Math.max(1, target);
-  const m = on === "quiet" && rest.length > SPLIT_OVER * layer ? Math.min(room, Math.ceil(rest.length / layer)) : 1;
+  const m = Math.max(on === "quiet" && rest.length > SPLIT_OVER * layer ? Math.min(room, Math.ceil(rest.length / layer)) : 1, Math.min(room, want));
   if (m === 1) return [[...clean, ...resolved]];
   const even = evenParts([...clean, ...resolved], m);
   // Resolved PRs build on the tip of the clean layers: when they overflow the last even part, they take the last layer alone.

@@ -16,7 +16,7 @@
 // the commit keeps later fetches from bringing them) has the clone repaired for that head (src/build/clone-repair.ts); one that stays
 // unreadable waits for the next car (LaterPr `unreadable`), and the car is built from the others.
 import { cloneIncompleteText, GIT_READ_ERROR, repairClone, type RepairFetch } from "../../build/clone-repair.ts";
-import { ownerOf } from "../../owners.ts";
+import { ghNameOf, ownerOf } from "../../owners.ts";
 import type { BatchGit } from "../batch-git.ts";
 import type { BuiltCar, CarFixLookup, ResolutionLookup } from "./types.ts";
 
@@ -243,7 +243,7 @@ export async function buildBurst(git: BatchGit, input: BurstInput): Promise<Buil
 async function headMissing(git: BatchGit, repo: string, head: string, fetch?: RepairFetch): Promise<{ why: string; unreadable: boolean } | null> {
   if (!await git.hasCommit(head)) {
     try {
-      if (!await git.fetchCommit(ownerOf(repo), repo, head)) return { why: `its head ${short(head)} is not on GitHub any more`, unreadable: false };
+      if (!await git.fetchCommit(ownerOf(repo), ghNameOf(repo), head)) return { why: `its head ${short(head)} is not on GitHub any more`, unreadable: false };
     } catch (e) {
       return { why: `its head ${short(head)} could not be fetched: ${firstLine(e)}`, unreadable: false };
     }

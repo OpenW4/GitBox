@@ -42,9 +42,3 @@ export function ciAt(
   if (o.approvedRuns) return "pending";
   return effectiveCiWith(o.optional, o.excused ?? [], c.overall ?? "none", c.checks) as CiState;
 }
-
-/**
- * The default branch's latest head and its state, as a CI refusal of a merge records them (MergeRefused `main`): the no-new-failures
- * excusal reads the branch, so the refusal holds only while this reads the same. `none` when the repo has no head mirrored.
- */
-export const mainMark = (h: { head_sha: string; state: string } | undefined): string => (h ? `${h.head_sha}:${h.state}` : "none");

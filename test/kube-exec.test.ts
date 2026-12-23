@@ -5,10 +5,12 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { after, test } from "node:test";
-import { kubeApi, KubeError, LocalInputError } from "../src/build/kube-api.ts";
+import { kubeApi, KubeError, kubeletUnreachable, LocalInputError } from "../src/build/kube-api.ts";
+import { NO_LOST_NODES, unreachableNodes } from "../src/build/lost-nodes.ts";
 
 type Seen = { argv: string[]; stdin: Buffer[]; maxStdinFrame: number; stdinClosed: boolean; pong: boolean; clientClose: boolean };
 const seen = new Map<string, Seen>();
+const upgrades = new Map<string, number>();
 const done = new Map<string, Promise<void>>();
 
 function frame(op: number, payload: Buffer, fin = true): Buffer {
@@ -47,6 +49,13 @@ const server = createServer();
 server.on("upgrade", (req, socket: Duplex) => {
   socket.on("error", () => {});
   const url = new URL(req.url!, "http://x");
+  // An API server without a tunnel to the pod's kubelet: "cut" always, "flaky" for its first two upgrades.
+  const pod = url.pathname.split("/")[6]!;
+  upgrades.set(pod, (upgrades.get(pod) ?? 0) + 1);
+  if (pod === "cut" || (pod === "flaky" && upgrades.get(pod)! <= 2)) {
+    const body = JSON.stringify({ kind: "Status", status: "Failure", message: "error dialing backend: proxy error from 127.0.0.1:6443 while dialing 10.0.0.9:10250, code 502: 502 Bad Gateway", code: 500 });
+    return socket.end(`HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body}`);
+  }
   if (url.pathname.includes("/pods/denied/")) {
     const body = JSON.stringify({ kind: "Status", status: "Failure", message: "pods \"denied\" is forbidden\u0007", code: 403 });
     return socket.end(`HTTP/1.1 403 Forbidden\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body}`);
@@ -144,4 +153,26 @@ test("an input that fails on its own is no transport failure; any other input fa
   const other = await api.exec("ns", "p", "work", ["hang"], { stdin: failing(new Error("socket reset")), maxOut: 100, timeoutMs: 3000 });
   assert.match(other.error ?? "", /the input failed: socket reset/);
   assert.equal(other.transport, true);
+});
+
+test("an exec the API server cannot pass to the kubelet is tried again before it starts, and marks the node when it never does", async () => {
+  const marked: string[] = [];
+  const quick = kubeApi({ host: "127.0.0.1", port: (server.address() as AddressInfo).port, tls: false }, { retryMs: [10, 10, 10], onKubeletUnreachable: (a) => marked.push(a) });
+  const r = await quick.exec("ns", "flaky", "work", ["exit", "3"], { stdin: Buffer.from("in"), maxOut: 100, timeoutMs: 3000 });
+  assert.equal(r.exitCode, 3, "the third upgrade runs the command");
+  assert.equal(upgrades.get("flaky"), 3);
+  assert.deepEqual(Buffer.concat(seen.get("exit")!.stdin).toString(), "in", "the command got its whole stdin once");
+
+  // A command that ran and failed is not run again.
+  await quick.exec("ns", "once", "work", ["exit", "1"], { maxOut: 100, timeoutMs: 3000 });
+  assert.equal(upgrades.get("once"), 1);
+
+  await assert.rejects(quick.exec("ns", "cut", "work", ["x"], { maxOut: 100, timeoutMs: 1000 }), (e: unknown) => e instanceof KubeError && kubeletUnreachable(e));
+  assert.equal(upgrades.get("cut"), 4);
+  assert.deepEqual(marked, ["10.0.0.9"], "only the exec whose tries ran out marks its kubelet");
+  const nodes = [{ metadata: { name: "node-x" }, status: { addresses: [{ type: "InternalIP", address: "10.0.0.9" }] } }, { metadata: { name: "node-y" } }];
+  const marks = new Map(marked.map((a) => [a, Date.now()]));
+  assert.deepEqual([...unreachableNodes(nodes, NO_LOST_NODES, marks, () => true).keys()], ["node-x"], "a mark by address names its node");
+  // node-y is one our pods never go on (a control-plane node, say).
+  assert.equal(unreachableNodes(nodes, NO_LOST_NODES, marks, (n) => n.metadata.name !== "node-y").size, 0, "when every node our pods can use is marked, none is");
 });

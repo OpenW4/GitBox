@@ -57,3 +57,11 @@ export async function commentMade(read: GhRead, o: Where & { repo: string; numbe
   return rows<{ url: string; body: string | null; by?: string | null; at: string }>(out).find((r) => Date.parse(r.at) >= Date.parse(since) && text(r.body) === text(o.body) && o.mine(r.by) && !o.taken?.has(r.url))?.url ?? null;
 }
 
+
+/** The URL of the pull request review with this body made on the PR since `since`. */
+export async function reviewMade(read: GhRead, o: Where & { repo: string; number: number; body: string }): Promise<string | null> {
+  const since = from(o.since);
+  const out = await read(["api", "--paginate", `repos/${slugOf(o.repo)}/pulls/${o.number}/reviews?per_page=100`,
+    "--jq", ".[] | {url: .html_url, body, by: .user.login, at: .submitted_at} | tojson"]);
+  return rows<{ url: string; body: string | null; by?: string | null; at: string | null }>(out).find((r) => !!r.at && Date.parse(r.at) >= Date.parse(since) && text(r.body) === text(o.body) && o.mine(r.by) && !o.taken?.has(r.url))?.url ?? null;
+}

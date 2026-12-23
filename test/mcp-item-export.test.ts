@@ -12,8 +12,8 @@ import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-item-export-")), "t.db"));
-await trackRepo(db, "op", "storytold/photocraft");
-await trackRepo(db, "op", "storytold/vaultcraft");
+await trackRepo(db, "op", "home-org/photocraft");
+await trackRepo(db, "op", "home-org/vaultcraft");
 await putRepos(db, [{ name: "photocraft", visibility: "public" }, { name: "vaultcraft", visibility: "private" }]);
 const T = "2026-12-05T00:00:00Z";
 const SINCE = "2026-12-01T00:00:00Z";

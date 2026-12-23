@@ -26,6 +26,7 @@ import { pushCheck } from "./push-check.ts";
 import { InfraError } from "../effects/infra.ts";
 import { guardRepo, guardTaskPush, liveOf, TASK_PUSH_ACTION, type Live } from "../github/guard.ts";
 import { pushBranch, pushOwnBranch, type Writer } from "../github/write.ts";
+import { isReadOnlyRefusal } from "../github/read-only.ts";
 import { forkOf } from "../github/fork.ts";
 import { isFork } from "../github/pushable.ts";
 import { pipelineActor } from "../github/pipeline-account.ts";
@@ -201,6 +202,8 @@ export async function pushResolution(db: Db, input: GateInput, d: PushDeps = rea
     remote = await forkOf(w, rg, d.exec, (await pipelineActor(db, repo, d.exec)).login, repo, { task: input.task.id });
   } catch (e) {
     const msg = String((e as Error).message ?? e);
+    // The read-only mode refused the fork: GitHub refused nothing, so this is no lasting denial (the mode may be turned off).
+    if (isReadOnlyRefusal(e)) return { ok: false, detail: oneLine(msg) };
     // A fork GitHub has not shown yet, or a failure that passes, is tried again; a refusal that stays is the try's.
     if (/not visible yet/.test(msg) || transientError(e)) throw new InfraError("github", oneLine(msg), { cause: e });
     return refused(msg);
@@ -289,6 +292,7 @@ export async function gate(db: Db, input: GateInput, deps: GateDeps): Promise<Ga
     return { pass: true, head: pushed.head, ...(pushed.pr !== undefined && { pr: pushed.pr }), ...(pushed.handed?.length ? { handed: pushed.handed } : {}), steps: GATE_STEPS.map((s) => ({ step: s, ok: true as const })) };
   } catch (e) {
     if (e instanceof GateCannot) return { pass: false, step, problems: [], cannot: e.cannot };
+    if (isReadOnlyRefusal(e)) return readOnlyRefused(e);
     const layer = infraLayerOf(e);
     if (layer === null) throw e;
     const source = e instanceof SourceRefusedError ? { source: e.source } : e instanceof PackagesMissingError ? { packages: e.packages } : {};
@@ -315,11 +319,19 @@ export async function mergeGate(db: Db, input: GateInput, deps: Pick<GateDeps, "
     if (!pushed.ok) return { pass: false, step, problems: [pushProblem(pushed)] };
     return { pass: true, head: pushed.head, steps: [{ step: "lease", ok: true }, { step: "push", ok: true }] };
   } catch (e) {
+    if (isReadOnlyRefusal(e)) return readOnlyRefused(e);
     const layer = infraLayerOf(e);
     if (layer === null) throw e;
     return { pass: false, step, problems: [], infra: { layer, error: String((e as Error).message ?? e).replace(/\s+/g, " ").slice(0, 300) } };
   }
 }
+
+/**
+ * A push the read-only mode refused (src/github/read-only.ts): not infra to retry, and `push-refused`, not `push-denied`, as GitHub
+ * refused nothing: no landing refusal or `cannot-push` question is kept for it, which would outlast the mode.
+ */
+const readOnlyRefused = (e: unknown): GateResult =>
+  ({ pass: false, step: "push", problems: [problem("push", "push-refused", oneLine(String((e as Error).message ?? e)))] });
 
 /** A push the seam refused, as the gate's problem: denied for good (a workflow change on a fork apart), or refused. */
 const pushProblem = (p: { detail: string; denied?: true; workflows?: true }): GateProblem =>

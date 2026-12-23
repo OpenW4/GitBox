@@ -18,7 +18,7 @@ import { mayRunRepo } from "../repo-access.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req, Res } from "../types.ts";
 import { hiddenRepos } from "./visible.ts";
-import { canSeeInternals } from "./staff.ts";
+import { canSeeInternals, isAddedStaff } from "./staff.ts";
 
 const PAGE = 30;
 const CALL_PAGE = 60;
@@ -81,7 +81,7 @@ async function summaries(db: Db, req: Req, rows: Row[]): Promise<WorkspaceSummar
  * the line. Operators and maintainers only; other users' workspace ids only for operators, as in workspace_queue.
  */
 export async function agentBuilds(db: Db, req: Req): Promise<AgentBuildQueue> {
-  if (!canSeeInternals(req)) throw new HttpError(403, "only operators and maintainers see the agent build share");
+  if (!isAddedStaff(req.user)) throw new HttpError(403, "only operators and maintainers an operator added see the agent build share");
   return await agentBuildQueue(db, { login: req.user.login, operator: req.user.role === "operator" });
 }
 

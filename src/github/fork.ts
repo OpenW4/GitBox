@@ -4,7 +4,7 @@ import { ghApi } from "./crates.ts";
 import { ghFork, type Writer } from "./write.ts";
 import type { Exec } from "./git.ts";
 import type { GuardedRepo } from "./guard.ts";
-import { slugOf } from "../owners.ts";
+import { ghNameOf, slugOf } from "../owners.ts";
 import type { Db } from "../db/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
 
@@ -22,8 +22,8 @@ export async function forkOf(w: Writer, g: GuardedRepo, run: Exec, login: string
     const r = await run("gh", ["api", `repos/${slugOf(repo)}/forks?per_page=100`, "--jq", `.[] | select(.owner.login == "${login}") | .full_name`]);
     return r.code === 0 ? r.stdout.trim().split("\n")[0] || null : null;
   };
-  const same = await run("gh", ["api", `repos/${login}/${repo}`, "--jq", ".parent.full_name"]);
-  if (same.code === 0 && same.stdout.trim() === `${slugOf(repo)}`) return `${login}/${repo}`;
+  const same = await run("gh", ["api", `repos/${login}/${ghNameOf(repo)}`, "--jq", ".parent.full_name"]);
+  if (same.code === 0 && same.stdout.trim() === slugOf(repo)) return `${login}/${ghNameOf(repo)}`;
   const known = await find();
   if (known) return known;
   const f = await ghFork(w, g, run, repo, details);

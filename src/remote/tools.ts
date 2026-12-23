@@ -17,6 +17,10 @@ import { ThreadCall } from "../thread-call.ts";
 import { snapshotFile } from "../itemtools/snapshot.ts";
 import { MAX_AROUND, MAX_RESULTS, referenceAround, referenceSearch, type Passage, type SearchOptions } from "../data/external/index.ts";
 import { diffCacheDir } from "../task/review/diff.ts";
+import { writersOf } from "../task/review/outside-access.ts";
+import { loadComments, refKey } from "../data/mirror/index.ts";
+import { hiddenIssue } from "../task/pinned-issue.ts";
+import type { ItemKey } from "../item/contract.ts";
 import { CONSUMERS_SERVER, REFERENCE_SERVER } from "./bundle.ts";
 import { consumerUses, HITS_MAX, itemNames, NAMES_MAX, type ConsumerDeps } from "../deps/consumers.ts";
 import { relayWorkspaceCall } from "../build/workspace-relay.ts";
@@ -76,18 +80,20 @@ const CONSUMER_TOOLS = [
 export const TASK_TOOLS: Record<string, readonly unknown[]> = { [ITEM_SERVER]: ITEM_TOOLS, [REFERENCE_SERVER]: REFERENCE_TOOLS, [CONSUMERS_SERVER]: CONSUMER_TOOLS, [WORKSPACE_SERVER]: WORKSPACE_TOOLS };
 
 /**
- * `repo`: the repo of the call's first item, whose consumers its consumer tools read; null for a call without items. `workspaceTools`:
- * the only workspace tools the call may use (TaskBundle.workspaceTools); absent, all of them. `subagents`: the call starts
- * subagents of its own (its `claude` hints carry `--agents` definitions), whose tool calls come on the same lease.
+ * `repo`: the repo of the call's first item, whose consumers its consumer tools read; null for a call without items. `item` and `promptId`:
+ * the call's first item and prompt, which say what its item tools leave out (hiddenIssue). `workspaceTools`:
+ * the only workspace tools the call may use (TaskBundle.workspaceTools); absent, all of them. `writersOnly`: its item tools give it
+ * only writers' reviews (TaskBundle.writersOnly). `subagents`: the call starts subagents of its own (its `claude` hints carry
+ * `--agents` definitions), whose tool calls come on the same lease.
  */
-export type TaskLease = { id: number; runId: number | null; login: string; servers: string[]; mounts: Mount[]; referenceRepo: string | null; repo: string | null; workspaceTools?: readonly string[]; subagents?: true };
+export type TaskLease = { id: number; runId: number | null; login: string; servers: string[]; mounts: Mount[]; referenceRepo: string | null; repo: string | null; item?: ItemKey; promptId?: string; workspaceTools?: readonly string[]; writersOnly?: true; subagents?: true };
 
 /** The live lease of a secret with what its tools need from the call, or null. */
 export async function taskLease(db: Db, secret: string | undefined): Promise<TaskLease | null> {
   const f = secret ? await loadLeaseBundle(db, secret, Date.now()) : null;
   if (!f) return null;
   const b = JSON.parse(f.bundle) as Omit<TaskBundle, "callId">;
-  return { id: f.lease.id, runId: f.lease.runId, login: f.lease.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: f.referenceRepo, repo: f.lease.items[0]?.repo ?? null, ...(b.workspaceTools && { workspaceTools: b.workspaceTools }),
+  return { id: f.lease.id, runId: f.lease.runId, login: f.lease.login, servers: b.mcpServers, mounts: b.mounts, referenceRepo: f.referenceRepo, repo: f.lease.items[0]?.repo ?? null, ...(f.lease.items[0] && { item: f.lease.items[0] }), promptId: b.promptId, ...(b.workspaceTools && { workspaceTools: b.workspaceTools }), ...(b.writersOnly && { writersOnly: true as const }),
     ...(b.hints.claude?.agents !== undefined && { subagents: true as const }) };
 }
 
@@ -166,7 +172,15 @@ async function consumers(db: Db, lease: TaskLease, raw: unknown, signal?: AbortS
 // under the runner's tool timeout so the caller gets this error instead of a dropped request.
 const ITEMS_CALL_TIMEOUT_MS = 50_000;
 const itemsThread = new ThreadCall<ItemsCall, ToolResult>(new URL("./items-worker.ts", import.meta.url), "item tools", undefined, { timeoutMs: ITEMS_CALL_TIMEOUT_MS });
-const items = (name: string, raw: unknown): Promise<ToolResult> => itemsThread.call({ file: snapshotFile(), diffs: diffCacheDir(), name, raw });
+const items = (name: string, raw: unknown, reviewers: readonly string[] | undefined, hidden: ItemKey | null): Promise<ToolResult> => itemsThread.call({ file: snapshotFile(), diffs: diffCacheDir(), name, raw, ...(reviewers && { reviewers }), ...(hidden && { hidden }) });
+
+/** The logins with checked write access among the review authors of the item an `item` call names; none for another tool or arguments it refuses. */
+async function writingReviewers(db: Db, name: string, raw: unknown): Promise<string[]> {
+  const { repo, number } = (raw ?? {}) as { repo?: unknown; number?: unknown };
+  if (name !== "item" || typeof repo !== "string" || !Number.isSafeInteger(number)) return [];
+  const said = (await loadComments(db, [{ repo, number: number as number }], { kinds: ["review"], order: "created" })).get(refKey(repo, number as number)) ?? [];
+  return [...await writersOf(db, repo, said.flatMap((c) => (c.author ? [c.author] : [])))];
+}
 
 /** The runner's worker API, for a dashboard that does not share the runner's disk (AUTOCRAFT_RUNNER_URL); null: the files are local. */
 export const runnerUrl = (env: NodeJS.ProcessEnv = process.env): string | null => envVar("RUNNER_URL", env)?.replace(/\/+$/, "") || null;
@@ -204,7 +218,10 @@ export async function callTaskTool(db: Db, lease: TaskLease, secret: string, ser
   try {
     const runner = opts.local ? null : runnerUrl();
     if (runner && (server === ITEM_SERVER || server === REFERENCE_SERVER || server === CONSUMERS_SERVER)) return await runnerTool(runner, secret, server, name, raw, opts.signal);
-    if (server === ITEM_SERVER) return await items(name, raw);
+    if (server === ITEM_SERVER) {
+      const [reviewers, hidden] = await Promise.all([lease.writersOnly ? writingReviewers(db, name, raw) : undefined, lease.item ? hiddenIssue(db, lease.item, lease.promptId) : null]);
+      return await items(name, raw, reviewers, hidden);
+    }
     if (server === REFERENCE_SERVER) return await reference(db, lease, name, raw);
     if (server === CONSUMERS_SERVER) return await consumers(db, lease, raw, opts.signal);
     const live = async (): Promise<boolean> => (await db.fresh(() => loadLiveLease(db, secret, Date.now())))?.id === lease.id;

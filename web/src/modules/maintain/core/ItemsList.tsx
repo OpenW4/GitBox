@@ -23,7 +23,7 @@ import { ItemRef } from "../../../ui/molecules/ItemRef";
 import { SearchField } from "../../../ui/molecules/SearchField";
 import { Segmented } from "../../../ui/molecules/Segmented";
 import { useUser } from "../../../shell/UserContext";
-import { githubItemUrl } from "../../../lib/links";
+import { githubItemUrl, repoLabel } from "../../../lib/links";
 import { openKey } from "./itemsUrl";
 import { TextButton } from "../../../ui/atoms/TextButton";
 import { RequestBox } from "./RequestBox";
@@ -286,7 +286,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
                 return (
                   <li key={k} className={cn("relative flex items-start gap-3 px-4 py-2.5 hover:bg-ink/[0.03]", on && "bg-accent/10 shadow-[inset_3px_0_0_rgb(var(--st-accent-rgb))]")}>
                     {staff && (
-                      <input type="checkbox" aria-label={t("Select {item}", { item: `${r.item.repo}#${r.item.number}` })} checked={picked.has(k)} onChange={() => toggle(k)}
+                      <input type="checkbox" aria-label={t("Select {item}", { item: `${repoLabel(r.item.repo)}#${r.item.number}` })} checked={picked.has(k)} onChange={() => toggle(k)}
                         className="relative z-10 mt-1 size-4 shrink-0 max-md:size-5" />
                     )}
                     <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -295,7 +295,7 @@ export function ItemsList({ open, compact, hrefOf, onMove, onFull, onClose }: It
                     </div>
                     {!compact && (
                       <div className="relative z-10 flex shrink-0 flex-col items-end gap-1.5 pt-0.5 text-xs text-ink/70">
-                        <GithubButton href={r.url ?? githubItemUrl(r.item.repo, r.item.number, r.kind)} label={t("Open {item} on GitHub", { item: `${r.item.repo}#${r.item.number}` })} />
+                        <GithubButton href={r.url ?? githubItemUrl(r.item.repo, r.item.number, r.kind)} label={t("Open {item} on GitHub", { item: `${repoLabel(r.item.repo)}#${r.item.number}` })} />
                         <Who r={r} />
                       </div>
                     )}

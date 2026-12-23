@@ -279,16 +279,128 @@ test("a later turn's fresh prompt, for a session its runner cannot resume, holds
   assert.equal(turns[2]!.resume, answered[1], "the report ask resumes the refused turn's call");
   assert.ok((turns[2]!.fresh ?? "").includes(DETAIL), "a new session for the report ask still hears of the refusal");
 
-  // A lint ask: a new session writes the report itself, with the problems kept out of its texts.
+  // A lint ask resumes the session and never starts a fresh one (the try would do the whole task again to fix a few texts); a
+  // later follow-up's fresh session hears of the problems, as a new session writes the report itself.
   const MESSAGE = "name no frobnicator in the summary";
-  report = { outcome: "nothing-to-do", summary: "The frobnicator already does it" };
+  report = { outcome: "pushed", summary: "The frobnicator already does it" };
+  refuse = 1;
   const linted = await tryTask(22, { ...kind, lint: async (_db, _t, _r, o) => o.stage === "first" ? [{ field: "summary", message: MESSAGE, text: "frobnicator" }] : [] });
-  assert.equal(turns.length, 2);
+  assert.equal(turns.length, 3);
   assert.equal(turns[1]!.resume, answered[0]);
   assert.ok(turns[1]!.prompt.includes(MESSAGE));
-  const lintFresh = turns[1]!.fresh ?? "";
-  assert.ok(lintFresh.includes(`task ${linted.id}`) && lintFresh.includes(MESSAGE), "a new session gets the task's prompt and the problems");
+  assert.equal(turns[1]!.noFresh, true, "the lint ask starts no fresh session");
+  assert.equal(turns[1]!.fresh, undefined);
+  const lintFresh = turns[2]!.fresh ?? "";
+  assert.ok(lintFresh.includes(`task ${linted.id}`) && lintFresh.includes(MESSAGE) && lintFresh.includes(DETAIL), "a new session for the refusal gets the task's prompt, the lint problems and the refusal");
   assert.ok(!/\bagain\b/.test(lintFresh), "and is not asked to reply with a report it never wrote again");
+  await t.close();
+});
+
+test("a lint fix turn taken back after a park keeps the lint's count, and one withdrawn, ended, failed or without its workspace ends with the stripped report, never the task again", async () => {
+  const t = await testDatabase();
+  const db = await t.open({ app: true });
+  let seeded = 0;
+  const workspace: WorkspaceDeps = {
+    async workspaceFor(d, s, seed) {
+      seeded++;
+      await updateSession(d, s.id, { workspaceId: "5", head: seed.ref });
+      s.workspaceId = "5";
+      s.head = seed.ref;
+      return { id: "5", repo: s.item.repo, head: seed.ref! };
+    },
+    async workspaceAsIs(_d, s, id) { return !wsLost && s.workspaceId === id && s.head ? { id, repo: s.item.repo, head: s.head } : null; },
+    async placeInputs() {},
+    async readChange() { return null; },
+    async releaseWorkspace() {},
+  };
+  let wsLost = false;
+  const MESSAGE = "cites a manual";
+  const report: SessionReport = { outcome: "nothing-to-do", summary: "As the manual says, it already works" };
+  let turns: TurnRequest[] = [], call = 100, earlier: EarlierCall = "open", adopted: "withdrawn" | "reply" | "failed" = "withdrawn";
+  // The calls whose reports the try ended with for want of a fix (SessionDeps.lintFixLost).
+  const lost: string[] = [];
+  let crash: (() => void) | null = null;
+  const stages: string[] = [];
+  const deps: SessionDeps = {
+    async turn(o) {
+      turns.push(o);
+      // As turnCall does for a follow-up that starts no fresh session (TurnRequest.noFresh): withdrawn, or its call ended.
+      if (o.adopt !== undefined) {
+        if (adopted === "withdrawn") throw new InfraError("runner", `call ${o.adopt}, a follow-up, was withdrawn (the Task Runner slot holding the session is running another call)`);
+        return { callId: o.adopt, report: adopted === "failed" ? { outcome: "failed", summary: "could not" } : report, cost: 0.1 };
+      }
+      const id = String(++call);
+      await o.queued?.(id);
+      // The job parks while the fix turn's call waits: here it never returns.
+      if (o.prompt.includes(MESSAGE) && crash) { crash(); crash = null; return await new Promise<never>(() => {}); }
+      return { callId: id, report, cost: 0.1 };
+    },
+    earlierCall: async () => earlier,
+    workspace,
+    gate: async () => ({ pass: true, head: PUSHED, steps: [] }),
+    recordGate: async () => {},
+    taskState: async () => "running",
+    inputs: {
+      item: async () => ({ title: "Crash", body: "", comments: [] }), parts: async () => [], question: async () => null,
+      isPr: async () => false, ciLogs: async () => [], ownerStatements: async () => [], quiet: async () => false,
+    },
+    lintFixLost: async (id) => { lost.push(id); },
+  };
+  const linting: KindModule = {
+    ...kind, kind: "review",
+    lint: async (_db, _t, r, o) => { stages.push(o.stage); return r.summary.includes("manual") ? [{ field: "summary", message: MESSAGE, text: r.summary }] : []; },
+    strip: (r) => ({ ...r, summary: "" }),
+  };
+  // A try parked at its fix turn, then resumed with the fix call as `earlier` and the taken-back call doing `adopted`.
+  const parkedThenResumed = async (number: number) => {
+    turns = [];
+    stages.length = 0;
+    lost.length = 0;
+    seeded = 0;
+    const task = await insertTask(db, { item: { repo: "demo", number }, kind: "review", scope: null, pushes: false, instruction: null, trigger: { parts: [1] }, requestedBy: null, headAtStart: HEAD }, CLAIMED);
+    const running = async (): Promise<Task> => ({ ...(await loadTask(db, task.id))!, state: "running" });
+    const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "maintainer", helper: null }, callId: null, workspaceId: null, claimedAt: CLAIMED });
+    await new Promise<void>((r) => { crash = r; void runTask(db, { ...task, state: "running" }, run, linting, deps); });
+    const end = await runTask(db, await running(), (await loadRun(db, run.id))!, linting, deps);
+    return { end, summary: end.end === "outcome" ? (end.result as { summary?: string }).summary : undefined };
+  };
+
+  // Withdrawn for a fresh session while the job was parked: the report the fix turn was asked to fix goes on without the refused text.
+  const withdrawn = await parkedThenResumed(31);
+  assert.equal(withdrawn.end.end === "outcome" && withdrawn.end.outcome, "nothing-to-do");
+  assert.equal(withdrawn.summary, "", "the refused text is stripped");
+  assert.equal(turns.length, 3, "no fresh session does the task again");
+  assert.equal(turns[2]!.adopt, String(call));
+  assert.equal(turns[2]!.noFresh, true);
+  assert.deepEqual(stages, ["first"]);
+  assert.deepEqual(lost, [String(call - 1)], "the steering hears the report is the first call's");
+
+  // The fix reply taken back after the park is linted as the fix it is: no second fix turn.
+  adopted = "reply";
+  const replied = await parkedThenResumed(32);
+  assert.equal(replied.summary, "");
+  assert.deepEqual(stages, ["first", "fix"], "the lint's count survives the park");
+  assert.equal(turns.length, 3);
+
+  // A fix reply that reports a failure leaves the report it was to fix.
+  adopted = "failed";
+  const failedFix = await parkedThenResumed(34);
+  assert.equal(failedFix.end.end === "outcome" && failedFix.end.outcome, "nothing-to-do");
+  assert.equal(failedFix.summary, "");
+
+  // The fix call ended while the job was parked, or its workspace was lost: the try ends with the end the fix kept, taking no call
+  // back and starting nothing again.
+  adopted = "withdrawn";
+  for (const [number, how] of [[33, "ended"], [35, "workspace"]] as const) {
+    earlier = how === "ended" ? "ended" : "open";
+    wsLost = how === "workspace";
+    const ended = await parkedThenResumed(number);
+    assert.equal(ended.end.end === "outcome" && ended.end.outcome, "nothing-to-do", how);
+    assert.equal(ended.summary, "", how);
+    assert.equal(seeded, 1, `${how}: the workspace is not seeded again`);
+    assert.equal(turns.length, 2, `${how}: no turn after the park`);
+    assert.deepEqual(lost, [String(call - 1)], how);
+  }
   await t.close();
 });
 
@@ -833,7 +945,11 @@ test("a resume its runner could never take starts a fresh session at once, and o
     const of = await parent("bob", 10 * 60_000);
     const run = await insertRun(db, { taskId: task.id, try: 1, runner: { login: "bob", helper: null }, callId: null, workspaceId: String(ws), claimedAt: now });
     const o: TurnRequest = { db, session, task, run, workspace: ws0, prompt, resume: null, readOnly: false, queued: async (id) => await noteRun(db, run.id, { callId: id }) };
-    const id = String(await queueWorkspaceCall(db, await turnCallRequest(db, await itemSessionPrompt(db, task), o, of)));
+    const request = await turnCallRequest(db, await itemSessionPrompt(db, task), o, of);
+    assert.equal(request.writersOnly, true, "the item tools of a session that changes code show only writers' reviews");
+    const reads = async (scope: Task["scope"]) => (await turnCallRequest(db, await itemSessionPrompt(db, task), { ...o, task: { ...task, kind: "review", pushes: false, scope }, readOnly: true }, of)).writersOnly;
+    assert.deepEqual([await reads("fix-check"), await reads("full")], [true, undefined], "a fix-up's check too, and no other review");
+    const id = String(await queueWorkspaceCall(db, request));
     await noteRun(db, run.id, { callId: id });
     return { of, run, id, o };
   };

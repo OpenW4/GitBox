@@ -419,6 +419,14 @@ test("a hold stops a carry, and a carry the writer refuses ends with the refusal
   });
 });
 
+test("a head move AutoCraft did not make clears the author ask though no source names its pusher; AutoCraft's own push does not", () => {
+  const asked = rowOf(7, { authorAsk: { by: mira, at: T0 } });
+  const later = "2026-12-01T10:05:00.000Z";
+  const move = (own: boolean) => applyIntent(asked, { item: key(7), at: later, kind: "head-moved", head: "e".repeat(40), own, pusher: null }, { facts: factsOf(asked, null) }).row;
+  assert.equal(move(false).authorAsk, null);
+  assert.ok(move(true).authorAsk, "AutoCraft's own push leaves the ask");
+});
+
 test("a carry of a head carried before has its own keys, and the end of the earlier carry leaves it", () => {
   const first = carriedRow();
   const firstSend = carrySend(first)!;

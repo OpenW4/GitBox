@@ -4,10 +4,11 @@
 import { skillsForView } from "../skills/registry.ts";
 import { t } from "../i18n/index.ts";
 import { itemPath } from "../../web/src/lib/links.ts";
-import type { ItemKey, Part, View, ViewInvestigation, ViewPlan } from "../item/contract.ts";
+import { AUTO_RULE, type ItemKey, type Part, type Surface, type View, type ViewInvestigation, type ViewPlan } from "../item/contract.ts";
 import { followUpKey, followUpOf, listedPartText, upstreamSource } from "../effects/followup-template.ts";
-import { knownOwner } from "../owners.ts";
+import { knownSlug } from "../owners.ts";
 import { planLines } from "../task/plan.ts";
+import { outsideTitle } from "../task/contract.ts";
 import { fenceFor } from "../task/investigate.ts";
 
 export const MARKER = "<!-- autocraft:pr-status -->";
@@ -40,7 +41,7 @@ export type PartsShown = {
 function refusedPart(item: ItemKey, p: Pick<Part, "title" | "detail" | "file" | "line" | "placement" | "class">, login: string): boolean {
   const up = p.placement?.upstream;
   const elsewhere = up !== undefined && up !== item.repo && p.placement?.issueIn === "upstream"
-    ? upstreamSource(item.repo, item.number, knownOwner(item.repo)) : undefined;
+    ? upstreamSource(item.repo, item.number, knownSlug(item.repo)) : undefined;
   const texts = up === undefined ? [{ named: false, from: undefined }]
     : [true, false].flatMap((named) => [undefined, elsewhere].map((from) => ({ named, from })));
   return texts.some(({ named, from }) => followUpOf({
@@ -72,10 +73,51 @@ export function partsShown(v: Pick<View, "item" | "kind" | "goal" | "people" | "
  * One part's line. A listed part the open question fixes has no tag; one it leaves is tagged a follow-up only where the filing files
  * it: on an item approved for merge, which files it at the merge, or when a yes merges without it, and not one it does not file (PartsShown.unfiled).
  */
-export const partLine = (p: Pick<Part, "n" | "title" | "state">, s: PartsShown): string => {
+export const partLine = (p: Pick<Part, "n" | "title" | "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "droppedBy" | "fixedAt" | "filedAs" | "filedIn">>, s: PartsShown): string => {
   const followUp = p.state === "listed" && !s.fix.includes(p.n) && !s.unfiled.includes(p.n) && (s.approved || s.merges);
+  if (p.outside) return `- **${p.n}** ${outsideProse(p.title)} (${outsideTag(p, followUp)})`;
   return `- ${p.state === "dropped" ? t("**{n}** {title} (dropped)", { n: p.n, title: p.title }) : p.state === "fixed" ? t("**{n}** {title} (fixed)", { n: p.n, title: p.title }) : followUp ? t("**{n}** {title} (follow-up)", { n: p.n, title: p.title }) : `**${p.n}** ${p.title}`}`;
 };
+
+/** The characters of a not-changed reason the status comment shows; the item page shows it whole. */
+const OUTSIDE_REASON_SHOWN = 300;
+
+/**
+ * An outside part's tag: who raised it, linked to the thread or review, and the outcome the fix-up gave it (fixed in its push, not
+ * changed with the reason, a follow-up with its issue once filed). AutoCraft answers outside findings here, never in their threads.
+ */
+function outsideTag(p: Pick<Part, "state"> & Partial<Pick<Part, "outside" | "droppedWhy" | "droppedBy" | "fixedAt" | "filedAs" | "filedIn">>, followUp: boolean): string {
+  const o = p.outside!;
+  const login = outsideProse(o.login);
+  const from = o.url && SAFE_URL.test(o.url) ? t("from [{login}]({url})", { login, url: o.url }) : t("from {login}", { login });
+  if (p.state === "fixed") return p.fixedAt ? t("{from}; fixed in {sha}", { from, sha: p.fixedAt.slice(0, 7) }) : t("{from}; fixed", { from });
+  if (p.state === "dropped") {
+    if (p.droppedBy) return t("{from}; dropped by {login}", { from, login: outsideProse(p.droppedBy) });
+    const why = (p.droppedWhy ?? "").replace(/\s+/g, " ").trim();
+    return t("{from}; not changed: {reason}", { from, reason: outsideProse(why.length > OUTSIDE_REASON_SHOWN ? `${why.slice(0, OUTSIDE_REASON_SHOWN - 1)}…` : why) });
+  }
+  if (p.state === "listed" && p.filedAs !== undefined) return t("{from}; follow-up {ref}", { from, ref: p.filedIn ? `${p.filedIn}#${p.filedAs}` : `#${p.filedAs}` });
+  if (followUp) return t("{from}; follow-up", { from });
+  return from;
+}
+
+/**
+ * The open outside findings no fix-up worked through before the merge (View.outsideLeft): why, then each one by who raised it and
+ * where, linked to its thread or review. None of the finding's own text is shown.
+ */
+export function outsideLeftLines(l: NonNullable<View["outsideLeft"]>): string {
+  const head = l.why === "fixes-off" ? t("Open findings of other reviewers that no fix-up worked through (automatic fixes are off for this repository):")
+    : l.why === "cannot-push" ? t("Open findings of other reviewers that no fix-up worked through (AutoCraft cannot push to this branch: the author's fork does not allow edits by maintainers):")
+    : l.why === "failed" ? t("Open findings of other reviewers that no fix-up worked through (the fix-up for them did not finish):")
+    : t("Open findings of other reviewers that no fix-up worked through (their fix-ups for this approval are used up):");
+  return [head, ...l.findings.map((f) => {
+    const where = outsideProse(outsideTitle(f));
+    return `- ${f.url && SAFE_URL.test(f.url) ? `[${where}](${f.url})` : where}`;
+  })].join("\n");
+}
+
+/** A link an outside finding's own address may take in the comment: a plain https address. */
+const SAFE_URL = /^https:\/\/[^\s<>()[\]`]+$/;
 
 /** A plan of more lines than this is folded under its heading. */
 export const PLAN_OPEN_LINES = 8;
@@ -118,6 +160,15 @@ function verdictText(v: ViewInvestigation["investigation"]["verdict"]): string {
  */
 export const INVESTIGATION_PROSE_MAX = 1500;
 export const INVESTIGATION_PROSE_TOTAL = 10_000;
+
+/**
+ * Text that came from another reviewer, or a model's words about it, in the comment: prose, with no link either. Brackets and
+ * backticks are escaped, so no Markdown link or code span forms, and a web or email address is shown as code (a backtick in a web
+ * address as %60, which names the same address), so GitHub does not link it.
+ */
+const outsideProse = (s: string): string => prose(s)
+  .replace(/((?<![A-Za-z0-9])(?:[a-z][a-z0-9+.-]*:\/\/|www\.)\S*)|([\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)|[[\]`]/gi,
+    (m: string, url: string | undefined, mail: string | undefined) => (url ? `\`${url.replace(/`/g, "%60")}\`` : mail ? `\`${mail}\`` : `\\${m}`));
 
 /** Model prose in the comment: one line, no mentions or HTML, and no item reference (`#12`), which would link and notify that item. */
 const prose = (s: string): string => plain(s.replace(/\s+/g, " ").trim()).replace(/(?<![A-Za-z0-9&/])(?:[\w.-]+\/[\w.-]+)?#(\d+)(?![A-Za-z0-9])/g, "issue $1");
@@ -194,9 +245,9 @@ export function suggestedSection(n: number, s: NonNullable<Part["suggested"]>, m
 
 // The comment names the car, not the minutes left: it is edited when the PR moves to another car, not as CI runs.
 function queueLine(q: NonNullable<View["queue"]>): string {
-  if (q.car) return t("In car {index} of the landing queue.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
+  if (q.car) return t("In car {index} of the merge train.", { index: q.car.index + (q.car.pr ? ` (#${q.car.pr.number})` : "") });
   if (q.batch !== null) return t("In merge batch {batch}.", { batch: q.batch });
-  return q.place <= QUEUE_EXACT ? t("Place {place} in the landing queue.", { place: q.place }) : t("In the landing queue.");
+  return q.place <= QUEUE_EXACT ? t("Place {place} in the merge train.", { place: q.place }) : t("In the merge train.");
 }
 
 /** The downstream consumers the newest full review found the change breaks: "Breaks: app (12 uses), tool (1 use)." */
@@ -205,10 +256,28 @@ export function breaksLine(breaks: NonNullable<View["breaks"]>): string {
   return t("Breaks: {list}.", { list });
 }
 
-function peopleLine(p: View["people"]): string | null {
-  // One clause per person, naming each role they hold in order: "Started and approved by a, held by b."
+/** The surfaces as the approval line names them. */
+const SURFACE_NAME: Record<Surface, string> = { github: "GitHub", discord: "Discord", agent: "MCP", dashboard: "AutoCraft", cli: "CLI" };
+
+/**
+ * Who approved the merge, at what date and time (UTC) and on which surface: "Approved for merge by @a at 2026-12-21 10:34 UTC via Discord." Null when
+ * no person approved it on a surface (the automatic rule, red main, the cut-over), which the people line names instead.
+ */
+export function approvalLine(p: View["people"]): string | null {
+  const via = p.approval?.via;
+  if (!p.approvedBy || p.approvedBy === AUTO_RULE || !via || !(via in SURFACE_NAME)) return null;
+  const at = new Date(p.approval!.at);
+  if (Number.isNaN(at.getTime())) return null;
+  return t("Approved for merge by {login} at {time} UTC via {surface}.", {
+    login: `@${p.approvedBy.replace(/ \(trusted\)$/, "")}`, time: at.toISOString().slice(0, 16).replace("T", " "), surface: SURFACE_NAME[via as Surface],
+  });
+}
+
+function peopleLine(p: View["people"], approvalShown: boolean): string | null {
+  // One clause per person, naming each role they hold in order: "Started and approved by a, held by b." The approval line, when
+  // shown, names the approver instead.
   const roles: [string, string | null | undefined][] = [
-    [t("started"), p.startedBy], [t("approved"), p.approvedBy], [t("held"), p.heldBy], [t("answered"), p.answeredBy],
+    [t("started"), p.startedBy], [t("approved"), approvalShown ? null : p.approvedBy], [t("held"), p.heldBy], [t("answered"), p.answeredBy],
   ];
   const byLogin = new Map<string, string[]>();
   for (const [role, login] of roles) if (login) byLogin.set(login, [...(byLogin.get(login) ?? []), role]);
@@ -220,7 +289,7 @@ function peopleLine(p: View["people"]): string | null {
 
 /**
  * The comment for a view. `slug`: the name the app is mentioned by (no `@`), null when unknown; `base`: the dashboard's
- * address. No logins are mentioned: an edit notifies nobody. `line` is what the comment says except the dashboard link and the commands line, so the comment is edited exactly when that text changes;
+ * address. The only login mentioned is the merge approver's (approvalLine); GitHub sends no notification for a mention an edit adds. `line` is what the comment says except the dashboard link and the commands line, so the comment is edited exactly when that text changes;
  * the commands line goes out with the next edit.
  */
 export function statusText(v: View, o: { slug: string | null; base: string | null; login?: string }): StatusText {
@@ -228,13 +297,16 @@ export function statusText(v: View, o: { slug: string | null; base: string | nul
   // wait, which live on the item page, so the comment is not edited at every check that settles. A state whose public form is
   // only its label prints the label once.
   const out: string[] = [v.public === `${v.label}.` ? `**${v.label}.**` : `**${v.label}.** ${v.public}`];
-  const people = peopleLine(v.people);
+  const approval = approvalLine(v.people);
+  const people = peopleLine(v.people, approval !== null);
   if (people) out.push(people);
+  if (approval) out.push(approval);
   if (v.queue) out.push(queueLine(v.queue));
   if (v.parts.length) {
     const s = partsShown(v, { login: o.login });
     out.push([t("Parts:"), ...v.parts.map((p) => partLine(p, s))].join("\n"));
   }
+  if (v.outsideLeft) out.push(outsideLeftLines(v.outsideLeft));
   if (v.breaks?.length) out.push(breaksLine(v.breaks));
   let suggestedLeft = SUGGESTED_TOTAL_MAX;
   for (const p of v.parts) {

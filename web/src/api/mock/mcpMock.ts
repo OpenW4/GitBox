@@ -71,6 +71,11 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
   const list = () => ({ tokens: structuredClone(tokens), max: 5, path: "/mcp", answering: true });
 
   const staff = me.role !== "viewer";
+  /** A credential as the server behind Cloudflare Access hands it out: a service token's client id and secret. */
+  const service = (id: number) => {
+    const s = { clientId: `mock${id}${"0".repeat(28)}.access`, clientSecret: `mock${id}${"f".repeat(60)}` };
+    return { token: `${s.clientId} ${s.clientSecret}`, service: s };
+  };
 
   return {
     inference: {
@@ -108,6 +113,16 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
     runners: {
       list: () => wait({ runners: structuredClone(runners), answering: settles }),
       pending: (code) => wait(structuredClone(pending.get(norm(code)) ?? null)),
+      async add(label, scopes) {
+        if (!staff) throw new Error("viewers cannot add Task Runners");
+        if (scopes.answer && !settles) throw new Error("only operators and maintainers let a Task Runner or CLI login send commands");
+        if (runners.length >= 10) throw new Error("you have 10 Task Runners; remove one first");
+        const id = nextRunner++;
+        runners = [{ tokenId: id, label: label.trim() || null, slots: null, busy: null, lastError: null, readiness: null, until: null, reason: null, fresh: false, lastSeen: null, harness: null, models: {}, reserve: null, usage: null,
+          machine: null, helperVersion: null, createdAt: at(0), expiresAt: at(90 * DAY), maxCalls: 4, taskRunner: true, ...scopes }, ...runners];
+        changed();
+        return wait({ runners: structuredClone(runners), answering: settles, id, ...service(id) });
+      },
       async approve(code, label, scopes, otherMachine) {
         if (!staff) throw new Error("viewers cannot add Task Runners");
         if (scopes.answer && !settles) throw new Error("only operators and maintainers let a Task Runner or CLI login send commands");
@@ -165,13 +180,19 @@ export function createMcpMock(me: User, changed: () => void): Pick<Api, "mcp" | 
         const id = next++;
         tokens = [{ id, label: label.trim() || null, kind: "connector", canAnswer: answer, canRun: false, createdAt: new Date(NOW).toISOString(), lastUsedAt: null, expiresAt: new Date(NOW + (answer ? 7 : 90) * DAY).toISOString() }, ...tokens];
         changed();
-        return wait({ ...list(), id, token: `acmcp_mock${id}${"x".repeat(36)}` });
+        return wait({ ...list(), id, ...service(id) });
       },
       async revoke(id) {
         if (!tokens.some((t) => t.id === id)) throw new Error("you have no such token");
         tokens = tokens.filter((t) => t.id !== id);
         changed();
         return wait(list());
+      },
+      async replace(id) {
+        if (!tokens.some((t) => t.id === id && t.bearer)) throw new Error("you have no such token");
+        tokens = tokens.map((t) => (t.id === id ? { ...t, bearer: false } : t));
+        changed();
+        return wait({ ...list(), id, ...service(id) });
       },
     },
   };

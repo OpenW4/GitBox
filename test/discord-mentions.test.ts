@@ -13,14 +13,16 @@ import { setup } from "../src/dash/api/discord.ts";
 import { countOf, forgetAuthor, handleDispatch, linksOf } from "../src/discord/store.ts";
 import { SCRATCH } from "./scratch.ts";
 import { connectDb } from "./helpers/raw-db.ts";
-import { putRepos } from "./helpers/repos.ts";
+import { ownersOnly, putRepos } from "./helpers/repos.ts";
+import { statusRef } from "../src/discord/commands.ts";
+import { itemInput, parseHaikuReply } from "../src/classify/parse.ts";
 import { cols, excluded } from "../src/db/kx.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const dir = mkdtempSync(join(SCRATCH, "discord-test-"));
 const db = await connectDb(join(dir, "d.db"));
 const keys = new DiscordKeys("k".repeat(40));
-const repos = [{ owner: "storytold", name: "photocraft" }, { owner: "storytold", name: "pdfcraft" }];
+const repos = [{ owner: "home-org", name: "photocraft" }, { owner: "home-org", name: "pdfcraft" }];
 
 after(async () => {
   await db.close();
@@ -28,13 +30,24 @@ after(async () => {
 });
 
 describe("reference parser", () => {
+  before(() => ownersOnly({ photocraft: "home-org", pdfcraft: "home-org", toolkit: "other" }));
   test("counts item URLs and repo#n of tracked repos, each item once", () => {
-    const text = "see https://github.com/storytold/photocraft/pull/12#issuecomment-5 and photocraft#12, also pdfcraft#7 and storytold/pdfcraft#8";
+    const text = "see https://github.com/home-org/photocraft/pull/12#issuecomment-5 and photocraft#12, also pdfcraft#7 and home-org/pdfcraft#8";
     assert.deepEqual(parseRefs(text, repos).map((r) => `${r.repo}#${r.number}`), ["photocraft#12", "pdfcraft#7", "pdfcraft#8"]);
   });
   test("ignores untracked repos, other owners and look-alikes", () => {
     const text = "https://github.com/other/photocraft/issues/3 elsewhere#4 other/pdfcraft#5 xphotocraft#6 photocraft#x";
     assert.deepEqual(parseRefs(text, repos), []);
+  });
+  test("a prompt names another owner's repo as owner/name and reads it back; a written other/name never resolves to the home repo", () => {
+    const item = (repo: string) => ({ repo, number: 3, kind: "issue" as const, title: "t", body: "", lines_changed: null, files_changed: null, author_association: null });
+    assert.equal(itemInput(item("toolkit")).ref, "other/toolkit#3");
+    assert.equal(itemInput(item("photocraft")).ref, "photocraft#3");
+    const reply = JSON.stringify([{ ref: "other/toolkit#3", type_label: "bugfix", security: false, needs_decision: false, reason: "r" }]);
+    assert.deepEqual(parseHaikuReply(reply, ["toolkit#3"]).verdicts.map((v) => v.ref), ["toolkit#3"]);
+    assert.deepEqual(statusRef("photocraft#5"), { repo: "photocraft", number: 5 });
+    assert.equal(statusRef("other/photocraft#5"), null);
+    assert.equal(statusRef("toolkit#5"), null);
   });
 });
 
@@ -50,7 +63,7 @@ describe("event handler", () => {
   const msg = (id: string, content: string, channel = "c1") => ({ id, channel_id: channel, guild_id: "g1", content, timestamp: "2026-11-01T10:00:00.000Z", author: { id: "u1" } });
 
   test("a forwarded message counts the items its snapshot names", async () => {
-    const fwd = { ...msg("mf1", ""), content: "", message_reference: { type: 1 }, message_snapshots: [{ message: { content: "see https://github.com/storytold/photocraft/issues/77" } }] };
+    const fwd = { ...msg("mf1", ""), content: "", message_reference: { type: 1 }, message_snapshots: [{ message: { content: "see https://github.com/home-org/photocraft/issues/77" } }] };
     await handleDispatch(db, keys, "MESSAGE_CREATE", fwd);
     assert.equal(await countOf(db, "photocraft", 77), 1);
     await handleDispatch(db, keys, "MESSAGE_DELETE", { id: "mf1", channel_id: "c1" });

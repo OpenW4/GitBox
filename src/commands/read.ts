@@ -28,7 +28,7 @@
 import { runModelStep, type ClaudeStep, type JevStep } from "../agents/step.ts";
 import { removeRunTexts } from "../data/inference/index.ts";
 import type { Db } from "../db/index.ts";
-import { homeOwner, knownOwner, knownOwners } from "../owners.ts";
+import { homeOwner, keyOfWritten, knownOwner, knownOwners, refOwner, sameRepo, slugOf } from "../owners.ts";
 import { CLAUDE_PROMPTS, jevRequestOf } from "../prompts/index.ts";
 import { tierOfModel } from "../remote/mode.ts";
 import { interactiveTaker, ownTaker } from "../remote/takers.ts";
@@ -98,9 +98,9 @@ export type ReadText = {
 };
 
 const lower = (s: string): string => s.toLowerCase();
-const nameOf = (repo: string): string => lower(repo.split("/").pop()!);
 
-export const sameRef = (a: ItemRef, b: ItemRef): boolean => a.number === b.number && nameOf(a.repo) === nameOf(b.repo);
+/** The same item: the same number and repo, owners compared when both have one (sameRepo). */
+export const sameRef = (a: ItemRef, b: ItemRef): boolean => a.number === b.number && sameRepo(a.repo, b.repo);
 
 /**
  * Items a text names, each once: `owner/name#n`, `name#n`, a GitHub URL, and with `repo` a bare `#n`. A written owner stays in `repo`, so
@@ -108,7 +108,7 @@ export const sameRef = (a: ItemRef, b: ItemRef): boolean => a.number === b.numbe
  */
 export function refsIn(text: string, repo?: string): ItemRef[] {
   const out: ItemRef[] = [];
-  const full = (r: ItemRef): string => (r.repo.includes("/") ? lower(r.repo) : `${lower(knownOwner(r.repo) ?? homeOwner() ?? "")}/${lower(r.repo)}`);
+  const full = (r: ItemRef): string => lower(r.repo.includes("/") ? r.repo : knownOwner(r.repo) !== null ? slugOf(r.repo) : `${homeOwner() ?? ""}/${r.repo}`);
   const add = (r: ItemRef): void => { if (!out.some((o) => o.number === r.number && full(o) === full(r))) out.push(r); };
   for (const m of text.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)/gi)) add({ repo: `${m[1]!}/${m[2]!}`, number: Number(m[3]) });
   for (const m of text.matchAll(/(?<![\w./#-])((?:[\w.-]+\/)?[\w.-]+)#(\d+)(?!\d)/g)) add({ repo: m[1]!, number: Number(m[2]) });
@@ -157,8 +157,8 @@ async function planOn(db: Db, id: "command.read" | "interactive.command-read", a
   }
 }
 
-/** The repos of the call's items, by name. */
-const reposOf = (a: ReadAsk): string[] => [...new Set([a.ref, ...a.items.map((i) => i.ref)].flatMap((r) => (r ? [r.split("#")[0]!.split("/").pop()!] : [])))];
+/** The repo keys of the call's items; another owner's repo stays as written, never taken for the tracked repo of its name. */
+const reposOf = (a: ReadAsk): string[] => [...new Set([a.ref, ...a.items.map((i) => i.ref)].flatMap((r) => (r ? [keyOfWritten(r.split("#")[0]!)] : [])))];
 
 /**
  * One call: another user's free Interactive slot first, else the sender's own Task Runner (NewCall.fallbackLogin); for a quiet item
@@ -278,8 +278,8 @@ function weighted(r: Reading, stated: number | null, read: ReadText): Reading {
 
 /** `owner/name` of the repo AutoCraft knows by `name` (any case), or null. */
 const ownerSlug = (name: string): string | null => {
-  const found = Object.entries(knownOwners()).find(([n]) => lower(n) === lower(name));
-  return found ? `${found[1]}/${found[0]}` : null;
+  const found = Object.keys(knownOwners()).find((n) => lower(n) === lower(name));
+  return found === undefined ? null : slugOf(found);
 };
 /** The plan as the person would type it on the message's item (describePlan). */
 const typed = (p: RunPlan, read: ReadText, max?: number): string => describePlan(p, max, { repo: read.repo ?? read.own[0]?.repo ?? "", slug: ownerSlug });
@@ -290,7 +290,7 @@ async function planned(db: Db, login: string, read: ReadText, ctx: ReadContext, 
   if (tr === "no-runner") return tr;
   if (!tr || tr.plan.kind === "unclear") return null;
   const plan: RunPlan = tr.plan.kind === "question" || tr.plan.kind === "request" || tr.plan.kind === "answer" ? { ...tr.plan, text: read.text.trim() } : tr.plan;
-  if (validatePlan(plan, { message: read.text, items: ctx.choice, named: [...read.own, ...refsIn(read.text, read.repo)], repo: read.repo ?? read.own[0]?.repo ?? "" }) !== null) return null;
+  if (validatePlan(plan, { message: read.text, items: ctx.choice, named: [...read.own, ...refsIn(read.text, read.repo)], repo: read.repo ?? read.own[0]?.repo ?? "", sameRepo }) !== null) return null;
   const command = typed(plan, read, READ_TEXT_CHARS);
   const field = plan.kind === "question" ? "question" : "exact";
   const p = await (read.deps?.score ?? score)(db, { message: ctx.ask.message, command, workflow: workflowOfPlan(plan), after: waitsOf(plan).after.length > 0, field });
@@ -347,7 +347,7 @@ export const readingRuns = (r: Reading, read: Pick<ReadText, "text" | "approved"
   // request ("merge main", "merge conflicts") is no word about the merge (namesTheMerge).
   if (read.approved && r.plan.kind !== "question" && !approvesMerge(r.plan) && namesTheMerge(read.text)) return false;
   return r.source === "jev" && r.score >= READ_BARS[r.risk] &&
-    (r.plan.kind === "question" || (r.agreed === true && r.risk !== "high") || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan), ...waitsOf(r.plan), ...(read.repo ? { repo: read.repo } : {}) })));
+    (r.plan.kind === "question" || (r.agreed === true && r.risk !== "high") || asInstructions(r.plan, read) || !hedged(withoutAccepted(read.text, { merges: approvesMerge(r.plan), reviews: reviews(r.plan), ...waitsOf(r.plan), ...(read.repo ? { repo: read.repo } : {}), owner: refOwner })));
 };
 
 /** The score a reading must reach to run (readingRuns): the bar of the plan's risk, or the low bar for a plan that only holds. */

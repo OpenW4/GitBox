@@ -10,12 +10,12 @@ export async function mayRunRepo(user: Pick<User, "role" | "canWrite">, repo: st
 }
 
 /**
- * Who may change the instance-wide prompts: an operator, or a maintainer with write permission on at least one tracked
- * repo that is on. A repo's guidance is per repo instead (mayRunRepo).
+ * Who may change the instance-wide prompts: an operator, or a maintainer an operator added with write permission on at least
+ * one tracked repo that is on. A repo's guidance is per repo instead (mayRunRepo).
  */
-export async function mayEditBasePrompts(db: Db, user: Pick<User, "role" | "canWrite">): Promise<boolean> {
+export async function mayEditBasePrompts(db: Db, user: Pick<User, "role" | "auto" | "canWrite">): Promise<boolean> {
   if (user.role === "operator") return true;
-  if (user.role !== "maintainer") return false;
+  if (user.role !== "maintainer" || user.auto) return false;
   for (const r of (await loadTrackedRepos(db)).values()) if (r.on && await user.canWrite(r.name).catch(() => false)) return true;
   return false;
 }

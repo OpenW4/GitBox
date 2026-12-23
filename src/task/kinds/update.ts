@@ -16,7 +16,7 @@ import { commitIdentity, githubIdentity } from "../../github/identity.ts";
 import { pipelineAccount } from "../../github/pipeline-account.ts";
 import { isFork } from "../../github/pushable.ts";
 import { FORK_WORKFLOWS_REASON } from "../../github/push-error.ts";
-import { ownerOf } from "../../owners.ts";
+import { ghRepo } from "../../owners.ts";
 import { deniedPush, type GateInput, type GateProblem, type GateRecord, type KindModule, type RunEnd, type SessionReport, type Task, type TaskResult, type TaskRun } from "../contract.ts";
 import { gate, gateDeps, type GateDeps } from "../gate.ts";
 import { failedOf, followUpsOf, questionOf, unreadQuestionEnd } from "./report.ts";
@@ -139,12 +139,12 @@ export const mergeSource: MergeSource = async (db, task, pin) => {
   if (!head) throw new Error(`task ${task.id} (${task.kind}) has no head to merge into`);
   const branch = (await loadRepos(db, { names: [repo] })).get(repo)?.default_branch;
   if (!branch) throw new InfraError("github", `the default branch of ${repo} is not in the mirror yet`);
-  const org = ownerOf(repo);
+  const { owner: org, name: ghName } = ghRepo(repo);
   const g = new Git(exec, fixupDir(), repo);
   try {
     await g.init();
-    if (!await g.fetchCommit(org, repo, head)) throw new InfraError("github", `${repo}@${short(head)} could not be fetched`);
-    return { git: g, head, defaultBranch: branch, defaultHead: await defaultHeadOf(g, org, repo, branch, pin) };
+    if (!await g.fetchCommit(org, ghName, head)) throw new InfraError("github", `${repo}@${short(head)} could not be fetched`);
+    return { git: g, head, defaultBranch: branch, defaultHead: await defaultHeadOf(g, org, ghName, branch, pin) };
   } catch (e) {
     if (e instanceof InfraError) throw e;
     throw new InfraError("github", (e as Error).message, { cause: e });

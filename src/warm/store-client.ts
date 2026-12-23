@@ -27,17 +27,54 @@ export class StoreError extends Error {
   }
 }
 
+/** A request that may go through when sent again: "locked" for a 423, "lost" for a broken connection or a 502, 503 or 504. */
+class RetryableError extends StoreError {
+  readonly why: "locked" | "lost";
+  constructor(msg: string, why: "locked" | "lost") {
+    super(msg);
+    this.why = why;
+  }
+}
+
 export type DavAuth = { user: string; password: string };
 export type DavItem = { name: string; collection: boolean; size: number | null; modified: number | null };
-type DavOptions = { timeoutMs: number; transferTimeoutMs: number; fetchImpl: typeof fetch };
+type DavOptions = { timeoutMs: number; transferTimeoutMs: number; retryForMs: number; fetchImpl: typeof fetch };
+type DavInit = { body?: BodyInit | null; headers?: Record<string, string>; transfer?: boolean };
 
 /**
  * The cache's WebDAV server (rclone, golang.org/x/net/webdav) locks a request's path for as long as the request runs and
  * answers 423 to another write of that path meanwhile: parallel uploads creating the same parent collection, two
- * publishers moving the same blob into place, gc deleting a path a publisher writes. Such a lock ends with its request, so
- * a 423 is retried after these delays (ms, with up to as much again of jitter).
+ * publishers moving the same blob into place, gc deleting a path a publisher writes. Such a lock ends with its request.
+ * A publish sends thousands of requests, so some meet a broken connection. Both are retried after these delays (ms, with
+ * up to as much again of jitter).
  */
-const LOCKED_RETRY_MS = [100, 250, 500, 1000, 2000, 4000];
+const RETRY_MS = {
+  locked: [100, 250, 500, 1000, 2000, 4000],
+  lost: [250, 500, 1000, 2000, 4000, 8000],
+};
+/** No retry starts later than this after a request's first attempt, so a dead store fails its caller soon. */
+const RETRY_FOR_MS = 60_000;
+/** Retries of a blob's upload, each of which reads and sends the whole file again. */
+const UPLOAD_RETRIES = 3;
+
+const LOST_STATUS = new Set([502, 503, 504]);
+const LOST_CODE = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ECONNABORTED", "EPIPE", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ENETDOWN", "ENOTFOUND", "EAI_AGAIN",
+  "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+]);
+
+/** The error of a request that got no whole answer. fetch says only "fetch failed" or "terminated"; its cause has the reason. */
+function requestError(what: string, e: unknown, timedOut: boolean, transfer = false): StoreError {
+  if (e instanceof StoreError) return e;
+  // A transfer's timeout is minutes long: another attempt would hold the caller too long.
+  if (timedOut) return transfer ? new StoreError(`${what}: timed out`) : new RetryableError(`${what}: timed out`, "lost");
+  const chain: (Error & { code?: unknown })[] = [];
+  for (let c: unknown = e; c instanceof Error && chain.length < 5; c = c.cause) chain.push(c);
+  const code = chain.map((c) => c.code).find((c) => typeof c === "string");
+  const reason = code ?? (chain.length > 1 ? chain.at(-1)!.message : undefined);
+  const msg = `${what}: ${chain[0]?.message ?? String(e)}${reason ? ` (${reason})` : ""}`;
+  return code !== undefined && LOST_CODE.has(code as string) ? new RetryableError(msg, "lost") : new StoreError(msg);
+}
 
 /** The WebDAV verbs the store uses, against one base URL. Paths are relative to the base and `/`-separated. */
 export class WebDav {
@@ -56,47 +93,87 @@ export class WebDav {
     return `${this.base}/${path.split("/").map((s) => (s ? encodeURIComponent(s) : s)).join("/")}`;
   }
 
-  private async req(method: string, path: string, init: { body?: BodyInit | null; headers?: Record<string, string>; transfer?: boolean } = {}): Promise<Response> {
+  /** One attempt. Throws a RetryableError for a lost request, a 423, 502, 503 or 504; any other status is the caller's. */
+  private async send<T>(method: string, path: string, init: DavInit, read: (r: Response) => Promise<T>): Promise<T> {
     const headers: Record<string, string> = { ...init.headers };
     if (this.auth) headers.authorization = `Basic ${Buffer.from(`${this.auth.user}:${this.auth.password}`).toString("base64")}`;
-    // A streamed body cannot be sent twice; streams go only to fresh temporary names, which nothing else locks.
-    const replayable = init.body === undefined || init.body === null || init.body instanceof Uint8Array;
-    for (let attempt = 0; ; attempt++) {
-      const signal = AbortSignal.timeout(init.transfer ? this.o.transferTimeoutMs : this.o.timeoutMs);
-      let r: Response;
-      try {
-        r = await this.o.fetchImpl(this.url(path), { method, headers, body: init.body, redirect: "error", signal, ...(replayable ? {} : { duplex: "half" }) } as RequestInit);
-      } catch (e) {
-        throw new StoreError(`${method} ${path}: ${signal.aborted ? "timed out" : (e as Error).message}`);
+    const streamed = init.body !== undefined && init.body !== null && !(init.body instanceof Uint8Array);
+    const signal = AbortSignal.timeout(init.transfer ? this.o.transferTimeoutMs : this.o.timeoutMs);
+    try {
+      const r = await this.o.fetchImpl(this.url(path), { method, headers, body: init.body, redirect: "error", signal, ...(streamed ? { duplex: "half" } : {}) } as RequestInit);
+      if (r.status === 423 || LOST_STATUS.has(r.status)) {
+        await r.body?.cancel();
+        throw new RetryableError(`${method} ${path} answered ${r.status}`, r.status === 423 ? "locked" : "lost");
       }
-      const delay = LOCKED_RETRY_MS[attempt];
-      if (r.status !== 423 || !replayable || delay === undefined) return r;
-      await r.body?.cancel();
-      await sleep(delay + Math.floor(Math.random() * delay));
+      return await read(r);
+    } catch (e) {
+      throw requestError(`${method} ${path}`, e, signal.aborted, init.transfer);
     }
   }
 
-  /** null when the path does not exist. */
-  async head(path: string): Promise<{ size: number | null; modified: number | null } | null> {
-    const r = await this.req("HEAD", path);
-    if (r.status === 404) return null;
-    if (!r.ok) throw new StoreError(`HEAD ${path} answered ${r.status}`);
-    const len = r.headers.get("content-length");
-    const mod = r.headers.get("last-modified");
-    return { size: len === null ? null : Number(len), modified: mod ? Date.parse(mod) : null };
+  /**
+   * Runs `attempt` again while it throws a RetryableError, within the delays above. The error it gives up with is a plain
+   * StoreError, so a caller that retries a larger step does not multiply the attempts.
+   */
+  async retried<T>(attempt: () => Promise<T>, o: { retries?: number; lostRetries?: number; forMs?: number } = {}): Promise<T> {
+    const started = Date.now();
+    const budget = o.forMs ?? this.o.retryForMs;
+    const tries = { locked: 0, lost: 0 };
+    for (;;) {
+      try {
+        return await attempt();
+      } catch (e) {
+        if (!(e instanceof RetryableError)) throw e;
+        const giveUp = () => new StoreError(`${e.message}, ${tries.locked + tries.lost} attempts`);
+        // `retries` counts both kinds together; the delays follow each kind's own count.
+        const total = tries.locked + tries.lost;
+        const n = tries[e.why]++;
+        const allowed = total < (o.retries ?? Infinity) && n < (e.why === "lost" ? o.lostRetries ?? Infinity : Infinity);
+        const base = allowed ? RETRY_MS[e.why][n] : undefined;
+        // The jitter counts: the next attempt starts after the whole wait.
+        const wait = base === undefined ? undefined : base + Math.floor(Math.random() * base);
+        if (wait === undefined || Date.now() - started + wait > budget) throw giveUp();
+        await sleep(wait);
+        if (Date.now() - started > budget) throw giveUp();
+      }
+    }
+  }
+
+  /** For requests that end in the same state when they are sent twice, with a body that can be. */
+  private req<T>(method: string, path: string, init: DavInit, read: (r: Response) => Promise<T>): Promise<T> {
+    return this.retried(() => this.send(method, path, init, read));
+  }
+
+  private stat1(path: string): Promise<{ size: number | null; modified: number | null } | null> {
+    return this.send("PROPFIND", path, propfindInit("0"), async (r) => {
+      if (r.status === 404) return (await r.body?.cancel(), null);
+      if (r.status !== 207) throw new StoreError(`PROPFIND ${path} answered ${r.status}`);
+      const [item] = parseMultistatus((await readCapped(r, PROPFIND_MAX, `PROPFIND ${path}`)).toString("utf8"));
+      if (!item) throw new StoreError(`PROPFIND ${path} answered without an entry`);
+      return { size: item.size, modified: item.modified };
+    });
+  }
+
+  /**
+   * null when the path does not exist. Not a HEAD: fetch closes the connection after each one, so every HEAD opens a new
+   * connection and looks the server's name up again.
+   */
+  stat(path: string): Promise<{ size: number | null; modified: number | null } | null> {
+    return this.retried(() => this.stat1(path));
   }
 
   /** Whole body, at most `max` bytes; null when the path does not exist. `transfer` applies the transfer timeout. */
-  async get(path: string, max: number, transfer = false): Promise<Buffer | null> {
-    const r = await this.req("GET", path, { transfer });
-    if (r.status === 404) return null;
-    if (!r.ok || !r.body) throw new StoreError(`GET ${path} answered ${r.status}`);
-    return readCapped(r, max, `GET ${path}`);
+  get(path: string, max: number, transfer = false): Promise<Buffer | null> {
+    return this.req("GET", path, { transfer }, async (r) => {
+      if (r.status === 404) return (await r.body?.cancel(), null);
+      if (!r.ok || !r.body) throw new StoreError(`GET ${path} answered ${r.status}`);
+      return readCapped(r, max, `GET ${path}`);
+    });
   }
 
-  /** The body as a stream that fails past `max` bytes; throws when the path does not exist. */
+  /** The body as a stream that fails past `max` bytes; throws when the path does not exist. Only opening it is retried. */
   async stream(path: string, max: number): Promise<AsyncIterable<Uint8Array>> {
-    const r = await this.req("GET", path, { transfer: true });
+    const r = await this.req("GET", path, { transfer: true }, async (r) => r);
     if (!r.ok || !r.body) throw new StoreError(`GET ${path} answered ${r.status}`, r.status === 404 ? "missing" : undefined);
     let n = 0;
     const cap = new Transform({ transform(chunk: Buffer, _e, cb) { n += chunk.length; cb(n > max ? new StoreError(`GET ${path}: larger than ${max} bytes`, "oversize") : null, chunk); } });
@@ -104,25 +181,35 @@ export class WebDav {
     return pipeline(Readable.fromWeb(r.body as never), cap, () => {});
   }
 
-  /** Creates the parent collections first (MKCOL; an existing one answers 405). */
-  async put(path: string, body: Uint8Array | AsyncIterable<Uint8Array>, contentType: string): Promise<void> {
+  /** Creates the collections above `path` (MKCOL; an existing one answers 405). */
+  async parents(path: string): Promise<void> {
     const parts = path.split("/");
     for (let i = 1; i < parts.length; i++) await this.mkcol(parts.slice(0, i).join("/"));
-    const streamed = !(body instanceof Uint8Array);
-    const r = await this.req("PUT", path, { body: streamed ? (Readable.toWeb(Readable.from(body)) as never) : (body as BodyInit), headers: { "content-type": contentType }, transfer: streamed });
-    if (!r.ok) throw new StoreError(`PUT ${path} answered ${r.status}`);
-    await r.body?.cancel();
+  }
+
+  /**
+   * Creates the parent collections first. A streamed body is sent once, since a second attempt would send only what is
+   * left of it: its caller retries with a new stream (`retried`).
+   */
+  async put(path: string, body: Uint8Array | AsyncIterable<Uint8Array>, contentType: string): Promise<void> {
+    await this.parents(path);
+    const headers = { "content-type": contentType };
+    const done = async (r: Response) => {
+      await r.body?.cancel();
+      if (!r.ok) throw new StoreError(`PUT ${path} answered ${r.status}`);
+    };
+    if (body instanceof Uint8Array) return this.req("PUT", path, { body: body as BodyInit, headers }, done);
+    return this.send("PUT", path, { body: Readable.toWeb(Readable.from(body)) as never, headers, transfer: true }, done);
   }
 
   /** An existing collection (405) counts as made. */
   async mkcol(path: string): Promise<void> {
     let p = this.made.get(path);
     if (!p) {
-      p = (async () => {
-        const r = await this.req("MKCOL", `${path}/`);
+      p = this.req("MKCOL", `${path}/`, {}, async (r) => {
         await r.body?.cancel();
         if (!r.ok && r.status !== 405) throw new StoreError(`MKCOL ${path} answered ${r.status}`);
-      })();
+      });
       this.made.set(path, p);
       // A failed creation is asked again by the next upload.
       void p.catch(() => this.made.delete(path));
@@ -132,34 +219,71 @@ export class WebDav {
 
   /**
    * Renames `from` to `to`. Without `overwrite` an existing `to` stays and the answer is false (412); true when moved.
+   * The server deletes an existing `to` before it renames, so an overwriting move whose answer was lost is not sent again:
+   * the first one may still be running, and the second would delete what it moved. It throws a retryable error instead, for
+   * the caller to start over with a new `from`. A move without `overwrite` is sent again after a check that `from` is still
+   * there (an existing `to` is left alone, 412).
    */
   async move(from: string, to: string, overwrite: boolean): Promise<boolean> {
-    const r = await this.req("MOVE", from, { headers: { destination: this.url(to), overwrite: overwrite ? "T" : "F" } });
-    await r.body?.cancel();
-    if (r.status === 412) return false;
-    if (!r.ok) throw new StoreError(`MOVE ${from} answered ${r.status}`);
-    return true;
+    let sent = false;
+    let lost: RetryableError | undefined;
+    let last: Error | undefined;
+    const started = Date.now();
+    try {
+      return await this.retried(async () => {
+        if (sent) {
+          if (!(await this.stat1(from))) return true;
+          // The check took time too: no resend starts after the retry window.
+          if (Date.now() - started > this.o.retryForMs) throw new StoreError(`${last?.message ?? `MOVE ${from}`}, gave up after ${this.o.retryForMs} ms`);
+        }
+        sent = true;
+        try {
+          return await this.send("MOVE", from, { headers: { destination: this.url(to), overwrite: overwrite ? "T" : "F" } }, async (r) => {
+            await r.body?.cancel();
+            if (r.status === 412) return false;
+            if (!r.ok) throw new StoreError(`MOVE ${from} answered ${r.status}`);
+            return true;
+          });
+        } catch (e) {
+          if (e instanceof Error) last = e;
+          if (!overwrite || !(e instanceof RetryableError) || e.why !== "lost") throw e;
+          lost = e;
+          throw new StoreError(e.message);
+        }
+      });
+    } catch (e) {
+      throw lost ?? e;
+    }
   }
 
-  /** true when something was deleted. */
-  async delete(path: string): Promise<boolean> {
-    const r = await this.req("DELETE", path);
-    await r.body?.cancel();
-    if (r.status === 404) return false;
-    if (!r.ok) throw new StoreError(`DELETE ${path} answered ${r.status}`);
-    return true;
+  /**
+   * true when something was deleted. A delete that is sent again after its answer was lost removes whatever is at the path
+   * by then, not what the caller chose: `lostRetries: 0` leaves a lost answer to the caller (423 is still retried).
+   */
+  delete(path: string, o: { retries?: number; lostRetries?: number } = {}): Promise<boolean> {
+    return this.retried(() => this.send("DELETE", path, {}, async (r) => {
+      await r.body?.cancel();
+      if (r.status === 404) return false;
+      if (!r.ok) throw new StoreError(`DELETE ${path} answered ${r.status}`);
+      return true;
+    }), o);
   }
 
   /** The members of a collection (Depth 1, without the collection itself); null when it does not exist. */
-  async propfind(path: string): Promise<DavItem[] | null> {
+  propfind(path: string): Promise<DavItem[] | null> {
     const dir = path.replace(/\/*$/, "/");
-    const body = `<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>`;
-    const r = await this.req("PROPFIND", dir, { body: Buffer.from(body), headers: { depth: "1", "content-type": "application/xml" } });
-    if (r.status === 404) return null;
-    if (r.status !== 207) throw new StoreError(`PROPFIND ${path} answered ${r.status}`);
-    return parseMultistatus((await readCapped(r, PROPFIND_MAX, `PROPFIND ${path}`)).toString("utf8"), new URL(this.url(dir)).pathname);
+    return this.req("PROPFIND", dir, propfindInit("1"), async (r) => {
+      if (r.status === 404) return (await r.body?.cancel(), null);
+      if (r.status !== 207) throw new StoreError(`PROPFIND ${path} answered ${r.status}`);
+      return parseMultistatus((await readCapped(r, PROPFIND_MAX, `PROPFIND ${path}`)).toString("utf8"), new URL(this.url(dir)).pathname);
+    });
   }
 }
+
+const propfindInit = (depth: "0" | "1"): DavInit => ({
+  body: Buffer.from(`<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:resourcetype/><D:getcontentlength/><D:getlastmodified/></D:prop></D:propfind>`) as BodyInit,
+  headers: { depth, "content-type": "application/xml" },
+});
 
 /** A listing this large means something is wrong with the store; 16 MiB holds about 50,000 entries. */
 const PROPFIND_MAX = 16 * 1024 ** 2;
@@ -178,8 +302,8 @@ async function readCapped(r: Response, max: number, what: string): Promise<Buffe
 const tag = (name: string) => `<(?:[A-Za-z][\\w.-]*:)?${name}\\b[^>]*>([\\s\\S]*?)</(?:[A-Za-z][\\w.-]*:)?${name}>`;
 const unescape = (s: string) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&#(\d+);/g, (_, d: string) => String.fromCodePoint(Number(d))).replace(/&amp;/g, "&");
 
-/** Reads a Depth-1 PROPFIND answer; `self` is the requested collection's path, left out of the result. */
-export function parseMultistatus(xml: string, self: string): DavItem[] {
+/** Reads a PROPFIND answer; `self`, the requested collection's path in a Depth-1 answer, is left out of the result. */
+export function parseMultistatus(xml: string, self?: string): DavItem[] {
   const out: DavItem[] = [];
   const norm = (p: string) => p.replace(/\/+$/, "");
   for (const m of xml.matchAll(new RegExp(tag("response"), "g"))) {
@@ -191,7 +315,7 @@ export function parseMultistatus(xml: string, self: string): DavItem[] {
     } catch {
       continue;
     }
-    if (norm(path) === norm(decodeURIComponent(self))) continue;
+    if (self !== undefined && norm(path) === norm(decodeURIComponent(self))) continue;
     const len = new RegExp(tag("getcontentlength")).exec(m[1])?.[1];
     const mod = new RegExp(tag("getlastmodified")).exec(m[1])?.[1];
     const type = new RegExp(tag("resourcetype")).exec(m[1])?.[1] ?? "";
@@ -214,6 +338,8 @@ export type StoreConfig = {
   timeoutMs?: number;
   /** Per blob or manifest transfer. */
   transferTimeoutMs?: number;
+  /** No request is retried later than this after its first attempt. */
+  retryForMs?: number;
   concurrency?: number;
   fetchImpl?: typeof fetch;
 };
@@ -254,7 +380,7 @@ export class WarmStore {
   private readonly concurrency: number;
 
   constructor(c: StoreConfig) {
-    const o: DavOptions = { timeoutMs: c.timeoutMs ?? 30_000, transferTimeoutMs: c.transferTimeoutMs ?? 600_000, fetchImpl: c.fetchImpl ?? fetch };
+    const o: DavOptions = { timeoutMs: c.timeoutMs ?? 30_000, transferTimeoutMs: c.transferTimeoutMs ?? 600_000, retryForMs: c.retryForMs ?? RETRY_FOR_MS, fetchImpl: c.fetchImpl ?? fetch };
     this.read = new WebDav(c.readUrl, undefined, o);
     if (c.writeUrl) this.write = new WebDav(c.writeUrl, c.auth, o);
     this.concurrency = c.concurrency ?? 8;
@@ -327,15 +453,15 @@ export class WarmStore {
       if (file) {
         uploadedBytes += await this.uploadBlob(dav, sha, file, true);
         uploaded++;
-      } else await dav.delete(WarmStore.blobPath(sha));
+      } else await dav.delete(WarmStore.blobPath(sha), { lostRetries: 0 });
       repaired++;
       p.log?.(`warm store: blob ${sha.slice(0, 12)} was bad, ${file ? "uploaded again" : "deleted"}`);
     }
     const stale = Date.now() - (p.minBlobAgeMs ?? DAY) / 2;
-    await mapLimit([...firstPath].filter(([sha]) => !recheck.has(sha)), this.concurrency, async ([sha, file]) => {
-      const st = await dav.head(WarmStore.blobPath(sha));
-      if (st && st.modified !== null && st.modified >= stale) return;
-      const n = await this.uploadBlob(dav, sha, file, st !== null);
+    const wanted = [...firstPath].filter(([sha]) => !recheck.has(sha));
+    const stored = await this.storedBlobs(dav, wanted.map(([sha]) => sha));
+    await mapLimit(wanted.filter(([sha]) => !((stored.get(sha) ?? 0) >= stale)), this.concurrency, async ([sha, file]) => {
+      const n = await this.uploadBlob(dav, sha, file, stored.has(sha));
       uploadedBytes += n;
       uploaded++;
     });
@@ -344,6 +470,21 @@ export class WarmStore {
     await dav.put(WarmStore.latestPath(p.key), Buffer.from(JSON.stringify(latest)), "application/json");
     p.log?.(`warm store: published ${p.key}@${p.commit.slice(0, 12)}: ${header.files} files, ${firstPath.size} blobs, ${uploaded} uploaded (${uploadedBytes} bytes compressed)`);
     return { files: header.files, bytes: header.bytes, blobs: firstPath.size, uploaded, uploadedBytes, manifestBytes: manifest.length, repaired, latest };
+  }
+
+  /**
+   * When each stored blob in the shards of `shas` was written (null when the server does not say). One listing per shard,
+   * at most 256: asking for each blob takes tens of thousands of requests.
+   */
+  private async storedBlobs(dav: WebDav, shas: string[]): Promise<Map<string, number | null>> {
+    const out = new Map<string, number | null>();
+    await mapLimit([...new Set(shas.map((s) => s.slice(0, 2)))], this.concurrency, async (shard) => {
+      for (const i of (await dav.propfind(`${WARM_ROOT}/blobs/${shard}`)) ?? []) {
+        const m = i.collection ? null : BLOB_NAME.exec(i.name);
+        if (m) out.set(m[1], i.modified);
+      }
+    });
+    return out;
   }
 
   /** Whether the stored blob exists and decompresses to content with this sha256. */
@@ -360,9 +501,15 @@ export class WarmStore {
   /**
    * Compresses and uploads one file to a temporary name, checks it, then moves it into place: a reader never sees a
    * partial blob. The stream fails before its end when the content no longer has `sha`. Without `replace`, a blob
-   * another publisher stored meanwhile wins (same content). Returns the compressed bytes sent.
+   * another publisher stored meanwhile wins (same content). An upload that broke off starts again from the file, under a
+   * new name. Returns the compressed bytes sent.
    */
   private async uploadBlob(dav: WebDav, sha: string, file: string, replace = false): Promise<number> {
+    await dav.parents(WarmStore.blobPath(sha));
+    return dav.retried(() => this.uploadOnce(dav, sha, file, replace), { retries: UPLOAD_RETRIES, forMs: Infinity });
+  }
+
+  private async uploadOnce(dav: WebDav, sha: string, file: string, replace: boolean): Promise<number> {
     const h = createHash("sha256");
     let sent = 0;
     const check = new Transform({
@@ -375,11 +522,14 @@ export class WarmStore {
     const body = pipeline(createReadStream(file), check, createZstdCompress({ params: { [zc.ZSTD_c_compressionLevel]: 3 } }), count, () => {});
     try {
       await dav.put(temp, body, "application/zstd");
-      const st = await dav.head(temp);
-      if (!st || (st.size !== null && st.size !== sent)) throw new StoreError(`blob ${sha.slice(0, 12)} was stored incompletely`);
+      const st = await dav.stat(temp);
+      if (!st || (st.size !== null && st.size !== sent)) throw new RetryableError(`blob ${sha.slice(0, 12)} was stored incompletely`, "lost");
       if (!(await dav.move(temp, final, replace))) await dav.delete(temp);
     } catch (e) {
-      await dav.delete(temp).catch(() => {});
+      // A request that never connected leaves its body, and the open file, unread.
+      body.destroy();
+      // Once: gc deletes what stays behind.
+      await dav.delete(temp, { retries: 0 }).catch(() => {});
       throw e;
     }
     return sent;
@@ -430,7 +580,7 @@ export class WarmStore {
       for (const m of kept) await reference(key, m.commit);
       for (const m of list) {
         if (kept.includes(m)) continue;
-        if (await dav.delete(WarmStore.manifestPath(key, m.commit))) stats.manifestsDeleted++;
+        if (await dav.delete(WarmStore.manifestPath(key, m.commit), { lostRetries: 0 })) stats.manifestsDeleted++;
       }
       stats.manifestsKept += kept.length;
     });
@@ -449,7 +599,7 @@ export class WarmStore {
     });
     const doomed = blobs.filter((b) => !referenced.has(b.sha) && now - b.modified > minAge);
     await mapLimit(doomed, this.concurrency, async (b) => {
-      if (await dav.delete(WarmStore.blobPath(b.sha))) {
+      if (await dav.delete(WarmStore.blobPath(b.sha), { lostRetries: 0 })) {
         stats.blobsDeleted++;
         stats.bytesDeleted += b.size;
       }

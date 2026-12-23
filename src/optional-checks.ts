@@ -7,6 +7,8 @@ import { REPO_SETTINGS, listSettings, loadTrackedRepos, saveSettings, setting, s
 import { loadCheckSamples } from "./data/mirror/index.ts";
 import type { Db } from "./db/index.ts";
 import { openDb } from "./db/open.ts";
+import { shownRepo } from "./owners.ts";
+import { repoArg } from "./cli-repo.ts";
 
 const def = REPO_SETTINGS.optionalChecks;
 const key = (repo: string) => settingKey(def.name, repo);
@@ -32,7 +34,7 @@ export async function setOptionalCheck(db: Db, by: string, repo: string, name: s
   const check = name.trim();
   if (!check) throw new Error("the check name is empty");
   if (matchesEverything(check)) throw new Error("a bare * would make every check optional; give a prefix before it, e.g. sonarcloud / *");
-  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${repo} is not tracked`);
+  if (!(await loadTrackedRepos(db, [repo])).has(repo)) throw new Error(`${shownRepo(repo)} is not tracked`);
   const cur = await optionalChecks(db, repo);
   if (cur.includes(check) === on) return false;
   const names = on ? [...cur, check] : cur.filter((c) => c !== check);
@@ -64,7 +66,7 @@ export const commands = {
         const name = rest.join(" ");
         if (!repo || !name) { console.error("usage: autocraft-server optional-checks add|remove REPO NAME|PREFIX*"); process.exit(2); }
         try {
-          const changed = await setOptionalCheck(db, "cli", repo, name, verb === "add");
+          const changed = await setOptionalCheck(db, "cli", repoArg(repo), name, verb === "add");
           console.log(changed ? `${repo}: ${verb === "add" ? "added" : "removed"} ${name}` : `${repo}: ${name} was ${verb === "add" ? "already" : "not"} listed`);
         } catch (e) {
           console.error((e as Error).message);
@@ -74,10 +76,11 @@ export const commands = {
       }
       const only = verb === "--repo" ? repo : undefined;
       if (verb && !only) { console.error("usage: autocraft-server optional-checks [--repo R] | add R NAME|PREFIX* | remove R NAME|PREFIX*"); process.exit(2); }
-      const repos = [...(await loadTrackedRepos(db)).keys()].filter((r) => !only || r === only);
+      const key = only === undefined ? undefined : repoArg(only);
+      const repos = [...(await loadTrackedRepos(db)).keys()].filter((r) => !key || r === key);
       for (const r of repos) {
         const list = await optionalChecks(db, r);
-        if (list.length || only) console.log(`${r}: ${list.length ? list.join("; ") : "none"}`);
+        if (list.length || only) console.log(`${shownRepo(r)}: ${list.length ? list.join("; ") : "none"}`);
       }
     },
   },

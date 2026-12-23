@@ -97,11 +97,22 @@ export const spanOf = (span: string, message: string): boolean => {
   return s.length > 0 && squash(message).includes(s);
 };
 
-const lower = (s: string): string => s.toLowerCase();
-const sameRef = (a: ItemRef, b: ItemRef): boolean => a.number === b.number && lower(a.repo.split("/").pop()!) === lower(b.repo.split("/").pop()!);
+/** `owner/name` or a bare name: the same name (any case), and the same owner when both are written. */
+const writtenSame = (a: string, b: string): boolean => {
+  const at = (s: string): [string | null, string] => { const i = s.indexOf("/"); return i < 0 ? [null, s.toLowerCase()] : [s.slice(0, i).toLowerCase(), s.slice(i + 1).toLowerCase()]; };
+  const [oa, na] = at(a);
+  const [ob, nb] = at(b);
+  return na === nb && (oa === null || ob === null || oa === ob);
+};
+/** The same item: the same number, and the same repo by `c.sameRepo`. */
+const sameRef = (c: PlanCheck, a: ItemRef, b: ItemRef): boolean => a.number === b.number && (c.sameRepo ?? writtenSame)(a.repo, b.repo);
 
-/** What validatePlan checks a plan against: the message as written, its items, and the items the message or the chat names. */
-export type PlanCheck = { message: string; items: readonly PlanItem[]; named: readonly ItemRef[]; repo: string };
+/**
+ * What validatePlan checks a plan against: the message as written, its items, and the items the message or the chat names.
+ * `sameRepo`: whether two repo refs name the same repo, owners compared when both have one (owners.ts sameRepo); without it only
+ * written owners are compared.
+ */
+export type PlanCheck = { message: string; items: readonly PlanItem[]; named: readonly ItemRef[]; repo: string; sameRepo?: (a: string, b: string) => boolean };
 
 /** A message this long holds words of its own beyond the commands in it. */
 const LONG_MESSAGE = 160;
@@ -155,7 +166,7 @@ export function validatePlan(p: RunPlan, c: PlanCheck): string | null {
     // An ignore's item may also be named as an after's is ("issue 450").
     const target = s.target && !(s.skill === "ignore" && itemNamed(s.target, c)) ? s.target : null;
     const named = [...(s.reason?.as === "duplicate" ? [{ repo: s.reason.of.repo ?? c.repo, number: s.reason.of.number }] : []), ...(target ? refsOf(target, c.repo) : [])];
-    if (!named.every((r) => c.named.some((n) => sameRef(n, r)))) return "names an item the message does not";
+    if (!named.every((r) => c.named.some((n) => sameRef(c, n, r)))) return "names an item the message does not";
     if (s.skill === "after") {
       if (!s.targets?.length) return "after needs the items it waits for";
       if (!s.targets.every((x) => itemNamed(x, c))) return "names an item the message does not";
@@ -190,8 +201,8 @@ function itemNamed(target: string, c: PlanCheck): boolean {
   const r = afterRef(target);
   if (!r) return false;
   const item = { repo: r.repo || c.repo, number: r.number };
-  if (c.named.some((n) => sameRef(n, item))) return true;
-  return sameRef(item, { repo: c.repo, number: r.number }) && new RegExp(String.raw`(?:(?<![\w./-])#|(?<![\w-])(?:issue|pr|pull\s+request)\s+#?)${r.number}(?!\d)`, "i").test(c.message);
+  if (c.named.some((n) => sameRef(c, n, item))) return true;
+  return sameRef(c, item, { repo: c.repo, number: r.number }) && new RegExp(String.raw`(?:(?<![\w./-])#|(?<![\w-])(?:issue|pr|pull\s+request)\s+#?)${r.number}(?!\d)`, "i").test(c.message);
 }
 
 /** A bare fix-up after an implementation: the review and fix-up the implementation's pull request gets anyway. */
@@ -218,7 +229,7 @@ function sequenceProblem(steps: readonly PlanStep[]): string | null {
 /** Items in a written target (`photocraft#12`, a link, or `#12` in `repo`). */
 function refsOf(s: string, repo: string): ItemRef[] {
   const out: ItemRef[] = [];
-  for (const m of s.matchAll(/github\.com\/[\w.-]+\/([\w.-]+)\/(?:issues|pull)\/(\d+)/gi)) out.push({ repo: m[1]!, number: Number(m[2]) });
+  for (const m of s.matchAll(/github\.com\/([\w.-]+)\/([\w.-]+)\/(?:issues|pull)\/(\d+)/gi)) out.push({ repo: `${m[1]!}/${m[2]!}`, number: Number(m[3]) });
   for (const m of s.matchAll(/((?:[\w.-]+\/)?[\w.-]+)#(\d+)/g)) out.push({ repo: m[1]!, number: Number(m[2]) });
   for (const m of s.matchAll(/(?<![\w./-])#(\d+)/g)) out.push({ repo, number: Number(m[1]) });
   return out;
@@ -231,9 +242,10 @@ function refsOf(s: string, repo: string): ItemRef[] {
  * fix-up, which has a full review find what to fix when nothing is listed, and a bare fix-up after an implementation is the review
  * and fix-up of its pull request. A fix-up's instructions are free-form work beside the fix-up; a fix's (or a merge's) are free-form
  * work alone; an implementation's are its instructions. `after` waits for its items, with a bare #n left to the item's repo.
- * `repo`: the item's, for a duplicate or an ignore written as a bare #n.
+ * `repo`: the item's, for a duplicate or an ignore written as a bare #n. `key`: the repo key a written duplicate's repo stands for
+ * (owners.ts keyOfWritten); without it the repo stays as written.
  */
-export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Command[] {
+export function planCommands(p: RunPlan, o: { repo: string; key?: (written: string) => string } = { repo: "" }): Command[] {
   if (p.kind === "answer-yes") return [{ word: "yes" }, ...(p.weight == null ? [] : [{ word: "weight", weight: p.weight } as const])];
   if (p.kind === "question") return [{ word: "do", instructions: p.text, form: "read-only" }];
   if (p.kind === "request") return [{ word: "do", instructions: p.text, form: "push" }];
@@ -271,7 +283,7 @@ export function planCommands(p: RunPlan, o: { repo: string } = { repo: "" }): Co
         break;
       case "drop": for (const n of s.parts ?? []) out.push({ word: "drop", part: n }); break;
       case "ask-author": out.push({ word: "ask-author", ...(s.instructions ? { words: s.instructions } : {}) }); break;
-      case "close": out.push(s.reason ? { word: "close", reason: s.reason.as === "duplicate" ? { as: "duplicate", of: { repo: s.reason.of.repo?.split("/").pop() ?? o.repo, number: s.reason.of.number } } : s.reason } : { word: "close" }); break;
+      case "close": out.push(s.reason ? { word: "close", reason: s.reason.as === "duplicate" ? { as: "duplicate", of: { repo: s.reason.of.repo ? (o.key ? o.key(s.reason.of.repo) : s.reason.of.repo) : o.repo, number: s.reason.of.number } } : s.reason } : { word: "close" }); break;
       case "autorepin": out.push(s.target ? { word: "autorepin", target: s.target } : { word: "autorepin" }); break;
       case "update": out.push({ word: "update" }); doWork(s.instructions); break;
       case "ignore": if (s.target) out.push({ word: "ignore", target: ignoreTarget(s.target, o.repo) }); break;

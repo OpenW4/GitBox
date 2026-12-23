@@ -8,7 +8,7 @@ import { takeRepliesQuery } from "../runners/calls-read.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import type { ItemKey } from "../../item/contract.ts";
-import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult } from "../../task/contract.ts";
+import type { ItemSession, Outcome, PassRecord, ReviewSteer, SessionForm, TaskKind, TaskResult, TurnState } from "../../task/contract.ts";
 import { STOPPED_LAYERS } from "./stops.ts";
 import { atomically, retryRows } from "../../db/rows.ts";
 
@@ -22,7 +22,7 @@ const parse = <T>(v: unknown): T | null => {
 const sessionOf = (r: Raw): ItemSession => ({
   id: Number(r.id), item: { repo: r.repo, number: Number(r.number) }, form: r.form === "push" ? "push" : "read-only",
   workspaceId: str(r.workspace_id), head: str(r.head), lastCallId: str(r.last_call_id), state: r.state === "live" ? "live" : "ended",
-  turns: Number(r.turns), cost: Number(r.cost), startedAt: r.started_at, endedAt: str(r.ended_at),
+  turns: Number(r.turns), cost: Number(r.cost), startedAt: r.started_at, endedAt: str(r.ended_at), gated: str(r.gated_call_id) === (str(r.last_call_id) ?? ""),
 });
 
 /** The item's live session of `form`; for the read-only form, the newest. 1 statement. */
@@ -34,10 +34,10 @@ export async function liveSession(db: Db, item: ItemKey, form: SessionForm): Pro
 }
 
 /** Inserts a live session; the unique index refuses a second live pushing session for the item. 1 statement. */
-export async function insertSession(db: Db, s: Omit<ItemSession, "id" | "state" | "turns" | "cost" | "endedAt">): Promise<ItemSession> {
+export async function insertSession(db: Db, s: Omit<ItemSession, "id" | "state" | "turns" | "cost" | "endedAt" | "gated">): Promise<ItemSession> {
   const q = queryDb(db);
   const r = await retryRows(db, () => atomically(db, 1, async () => await q.get(q.k.insertInto("main.item_sessions").values({
-    repo: s.item.repo, number: s.item.number, form: s.form, workspace_id: s.workspaceId, head: s.head, last_call_id: s.lastCallId,
+    repo: s.item.repo, number: s.item.number, form: s.form, workspace_id: s.workspaceId, head: s.head, last_call_id: s.lastCallId, gated_call_id: s.lastCallId ?? "",
     state: "live", turns: 0, cost: 0, started_at: s.startedAt, ended_at: null,
   }).returningAll())));
   if (!r) throw new Error(`item session of ${s.item.repo}#${s.item.number} not inserted`);
@@ -57,7 +57,8 @@ type SessionPatch = { workspaceId?: string | null; head?: string | null; lastCal
 const sessionUpdate = (db: Db, id: number, patch: SessionPatch) => queryDb(db).k.updateTable("main.item_sessions").set((eb) => ({
   ...(patch.workspaceId !== undefined && { workspace_id: patch.workspaceId }),
   ...(patch.head !== undefined && { head: patch.head }),
-  ...(patch.lastCallId !== undefined && { last_call_id: patch.lastCallId }),
+  // Only a gated session goes on (src/task/session.ts), so its next call keeps it one.
+  ...(patch.lastCallId !== undefined && { last_call_id: patch.lastCallId, gated_call_id: patch.lastCallId ?? "" }),
   turns: eb("turns", "+", patch.addTurns ?? 0),
   cost: eb("cost", "+", patch.addCost ?? 0),
 })).where("id", "=", id).where("state", "=", "live");
@@ -91,17 +92,29 @@ export async function liveSessions(db: Db): Promise<ItemSession[]> {
 export const liveSessionsQuery = (db: Db) => queryDb(db).k.selectFrom("main.item_sessions").select(kx.cols("item_sessions")).where("state", "=", "live").orderBy("id");
 export const sessionRowsOf = (rows: readonly Record<string, unknown>[]): ItemSession[] => rows.map(sessionOf);
 
-/** Records the session a task runs in (tasks.session_id). 1 statement. */
+/**
+ * Records the session a task runs in (tasks.session_id). The task's row is among its item's facts, so on Postgres the write also
+ * takes the item's row lock shared, in a CTE the update waits on, and waits for a reducer step that holds it (lockItemRow): the
+ * step's facts, read under that lock and followed in memory after its own writes (src/item/apply-plan.ts), stay what the item
+ * holds until the step commits. 1 statement.
+ */
 export async function bindTaskSession(db: Db, taskId: number, sessionId: number): Promise<void> {
   const q = queryDb(db);
-  await retryRows(db, () => atomically(db, 1, async () => await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId))));
+  await retryRows(db, () => atomically(db, 1, async () => {
+    if (db.dialect !== "postgres") return await q.run(q.k.updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId));
+    const lock = q.k.selectFrom("main.tasks as t").innerJoin("main.item_state as st", (j) => j.onRef("st.repo", "=", "t.repo").onRef("st.number", "=", "t.number"))
+      .select("st.repo").where("t.id", "=", taskId).forKeyShare("st");
+    // The count runs the locking CTE in full and is always true, so a task whose item has no item_state row is still bound.
+    await q.run(q.k.with("l", () => lock).updateTable("main.tasks").set({ session_id: sessionId }).where("id", "=", taskId)
+      .where((eb) => eb(eb.selectFrom("l").select(eb.fn.countAll().as("n")), ">=", 0)));
+  }));
 }
 
 /**
  * Records the workspace and the latest model call of a live run (its first in first_call_id), and adds a turn's cost (`addCostUnreported`: turns that reported none).
  * `fellBack`: a follow-up turn was withdrawn for a fresh session (`from`) and asked again as call `to`; a first_call_id that names
  * `from` names `to` instead, the call that ran. `firstCallId`: a call that may be the run's first but is not its call to resume
- * (a review pass's), noted in first_call_id only, never in call_id. 1 statement.
+ * (a review pass's), noted in first_call_id only, never in call_id. `turnState`: the turn loop's state before that call (TaskRun.turnState). 1 statement.
  */
 export async function noteRun(db: Db, runId: number, p: RunNote): Promise<void> {
   const stmt = runNote(db, runId, p);
@@ -122,15 +135,16 @@ export async function noteRunIfRunning(db: Db, runId: number, p: RunNote): Promi
   return !!(await retryRows(db, () => atomically(db, 1, async () => await q.get(guarded))));
 }
 
-type RunNote = { callId?: string | null; firstCallId?: string; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } };
+type RunNote = { callId?: string | null; turnState?: TurnState; firstCallId?: string; workspaceId?: string | null; requestedWorkspaceId?: string; addTurns?: number; addCost?: number; addCostUnreported?: number; addLoginCuts?: number; fellBack?: { from: string; to: string } };
 
 /** The statement of noteRun; null when `p` notes nothing. */
 function runNote(db: Db, runId: number, p: RunNote) {
-  if (p.callId === undefined && p.firstCallId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts && !p.fellBack) return null;
+  if (p.callId === undefined && p.turnState === undefined && p.firstCallId === undefined && p.workspaceId === undefined && p.requestedWorkspaceId === undefined && !p.addTurns && !p.addCost && !p.addCostUnreported && !p.addLoginCuts && !p.fellBack) return null;
   const fellBack = p.fellBack;
   const firstCallId = p.callId == null && !fellBack ? p.firstCallId : undefined;
   return queryDb(db).k.updateTable("main.task_runs").set((eb) => ({
     ...(p.callId !== undefined && { call_id: p.callId }),
+    ...(p.turnState !== undefined && { turn_state: JSON.stringify(p.turnState) }),
     ...(p.callId != null && !fellBack && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(p.callId)) }),
     ...(firstCallId !== undefined && { first_call_id: eb.fn.coalesce("first_call_id", eb.val(firstCallId)) }),
     ...(fellBack && { first_call_id: eb.case().when("first_call_id", "=", fellBack.from).then(eb.val(fellBack.to)).else(p.callId != null ? eb.fn.coalesce("first_call_id", eb.val(p.callId)) : eb.ref("first_call_id")).end() }),

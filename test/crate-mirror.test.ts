@@ -88,10 +88,10 @@ before(async () => {
     writeFileSync(join(work, "lib.rs"), `// ${repo}\n`);
     git(work, "add", ".");
     git(work, "commit", "--quiet", "-m", "first");
-    mkdirSync(join(upstreamGit, "storytold"), { recursive: true });
-    git(root, "clone", "--quiet", "--bare", work, join(upstreamGit, "storytold", `${repo}.git`));
+    mkdirSync(join(upstreamGit, "home-org"), { recursive: true });
+    git(root, "clone", "--quiet", "--bare", work, join(upstreamGit, "home-org", `${repo}.git`));
   }
-  writeFileSync(allowFile, "# test\nstorytold/craft-libs\n");
+  writeFileSync(allowFile, "# test\nhome-org/craft-libs\n");
   mirror = await startMirror(
     { listen: "127.0.0.1:0", dataDir, tlsDir, gitAllowlistFile: allowFile, crateCapBytes: crateBody("1.0.0").length * 2.5, indexCapBytes: 1024 * 1024 },
     { log: process.env.MIRROR_TEST_LOG ? undefined : () => undefined, fetch: fakeFetch, indexUpstream: "https://idx.test", staticUpstream: "https://static.test", gitUpstream: upstreamGit, crateMaxBytes: 1024, now: () => clock },
@@ -115,7 +115,7 @@ test("the server name picks the certificate; an unknown name gets none", { skip:
     s.on("error", reject);
   }));
   assert.equal((await get("static.crates.io", "/crates/demo/1.0.0/download", { headers: { host: "github.com" } })).status, 421);
-  assert.equal((await get("api.github.com", "/repos/storytold/craft-libs/commits/main")).status, 404);
+  assert.equal((await get("api.github.com", "/repos/home-org/craft-libs/commits/main")).status, 404);
 });
 
 test("index files are cached briefly and served stale while upstream fails", { skip: !hasTools }, async () => {
@@ -166,23 +166,23 @@ test("git serves allowlisted repos to a real client and 404s the rest", { skip: 
   const dest = join(root, "clone");
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_SSL_CAINFO: join(tlsDir, "ca.pem"), GIT_TERMINAL_PROMPT: "0" };
   // Async: the mirror runs in this process, so a synchronous child would block it.
-  await promisify(execFile)("git", ["-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "clone", "--quiet", `https://github.com:${mirror.port}/storytold/craft-libs`, dest], { env });
+  await promisify(execFile)("git", ["-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "clone", "--quiet", `https://github.com:${mirror.port}/home-org/craft-libs`, dest], { env });
   assert.equal(readFileSync(join(dest, "lib.rs"), "utf8"), "// craft-libs\n");
   const commitsOnly = join(root, "clone-blobless");
-  await promisify(execFile)("git", ["-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "clone", "--quiet", "--no-checkout", "--filter=blob:none", `https://github.com:${mirror.port}/storytold/craft-libs`, commitsOnly], { env });
+  await promisify(execFile)("git", ["-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "clone", "--quiet", "--no-checkout", "--filter=blob:none", `https://github.com:${mirror.port}/home-org/craft-libs`, commitsOnly], { env });
   const objects = execFileSync("git", ["-C", commitsOnly, "rev-list", "--objects", "--missing=print", "HEAD"], { env, encoding: "utf8" });
   assert.ok(objects.split("\n").some((l) => l.startsWith("?")), "a blob:none fetch gets the commits without their files");
-  assert.ok(existsSync(join(dataDir, "git", "storytold", "craft-libs.git")));
+  assert.ok(existsSync(join(dataDir, "git", "home-org", "craft-libs.git")));
 
-  assert.equal((await get("github.com", "/storytold/other/info/refs?service=git-upload-pack")).status, 404);
-  assert.equal((await get("github.com", "/storytold/craft-libs/info/refs?service=git-receive-pack")).status, 404);
-  assert.equal((await get("github.com", "/storytold/craft-libs/git-receive-pack", { method: "POST" })).status, 404);
-  assert.equal((await get("github.com", "/storytold/craft-libs")).status, 404);
+  assert.equal((await get("github.com", "/home-org/other/info/refs?service=git-upload-pack")).status, 404);
+  assert.equal((await get("github.com", "/home-org/craft-libs/info/refs?service=git-receive-pack")).status, 404);
+  assert.equal((await get("github.com", "/home-org/craft-libs/git-receive-pack", { method: "POST" })).status, 404);
+  assert.equal((await get("github.com", "/home-org/craft-libs")).status, 404);
 });
 
 test("a fetch of a commit no branch or tag reaches gets it from upstream by id, over protocol v0 and v2", { skip: !hasTools }, async () => {
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_SSL_CAINFO: join(tlsDir, "ca.pem"), GIT_TERMINAL_PROMPT: "0", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
-  const upstream = join(upstreamGit, "storytold", "craft-libs.git");
+  const upstream = join(upstreamGit, "home-org", "craft-libs.git");
   // Each commit is reachable only from a pull request ref upstream, as a Cargo.toml rev pinned to a closed pull request's head.
   const pinned = ["24", "25"].map((n) => {
     const id = execFileSync("git", ["-C", upstream, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", `pull ${n}`], { env, encoding: "utf8" }).trim();
@@ -191,7 +191,7 @@ test("a fetch of a commit no branch or tag reaches gets it from upstream by id, 
   });
   const client = join(root, "pinned-client");
   execFileSync("git", ["init", "--quiet", "--bare", client], { env });
-  const fetch = (id: string, protocol: string) => promisify(execFile)("git", ["-C", client, "-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "-c", `protocol.version=${protocol}`, "fetch", "--quiet", `https://github.com:${mirror.port}/storytold/craft-libs`, id], { env });
+  const fetch = (id: string, protocol: string) => promisify(execFile)("git", ["-C", client, "-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "-c", `protocol.version=${protocol}`, "fetch", "--quiet", `https://github.com:${mirror.port}/home-org/craft-libs`, id], { env });
   for (const [i, protocol] of ["0", "2"].entries()) {
     await fetch(pinned[i]!, protocol);
     assert.equal(execFileSync("git", ["-C", client, "cat-file", "-t", pinned[i]!], { env, encoding: "utf8" }).trim(), "commit", `protocol v${protocol}`);
@@ -201,8 +201,8 @@ test("a fetch of a commit no branch or tag reaches gets it from upstream by id, 
 
 test("a commit the mirror holds but no ref reaches is pinned again, so a protocol v0 client gets it", { skip: !hasTools }, async () => {
   const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_SSL_CAINFO: join(tlsDir, "ca.pem"), GIT_TERMINAL_PROMPT: "0", GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.invalid" };
-  const upstream = join(upstreamGit, "storytold", "craft-libs.git");
-  const mirrored = join(dataDir, "git", "storytold", "craft-libs.git");
+  const upstream = join(upstreamGit, "home-org", "craft-libs.git");
+  const mirrored = join(dataDir, "git", "home-org", "craft-libs.git");
   const id = execFileSync("git", ["-C", upstream, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "deleted branch"], { env, encoding: "utf8" }).trim();
   execFileSync("git", ["-C", upstream, "update-ref", "refs/pull/26/head", id], { env });
   // The mirror fetched the commit through a branch, which a later fetch --prune deleted: the object stays until gc.
@@ -211,22 +211,22 @@ test("a commit the mirror holds but no ref reaches is pinned again, so a protoco
   assert.equal(execFileSync("git", ["-C", mirrored, "cat-file", "-t", id], { env, encoding: "utf8" }).trim(), "commit");
   const client = join(root, "unreachable-client");
   execFileSync("git", ["init", "--quiet", "--bare", client], { env });
-  await promisify(execFile)("git", ["-C", client, "-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "-c", "protocol.version=0", "fetch", "--quiet", `https://github.com:${mirror.port}/storytold/craft-libs`, id], { env });
+  await promisify(execFile)("git", ["-C", client, "-c", `http.curloptResolve=github.com:${mirror.port}:127.0.0.1`, "-c", "protocol.version=0", "fetch", "--quiet", `https://github.com:${mirror.port}/home-org/craft-libs`, id], { env });
   assert.equal(execFileSync("git", ["-C", client, "cat-file", "-t", id], { env, encoding: "utf8" }).trim(), "commit");
 });
 
 test("an unreadable allowlist keeps the previous list and deletes no mirror", { skip: !hasTools }, async () => {
-  const mirrorDir = join(dataDir, "git", "storytold", "craft-libs.git");
-  assert.equal((await get("github.com", "/storytold/craft-libs/info/refs?service=git-upload-pack")).status, 200);
+  const mirrorDir = join(dataDir, "git", "home-org", "craft-libs.git");
+  assert.equal((await get("github.com", "/home-org/craft-libs/info/refs?service=git-upload-pack")).status, 200);
   renameSync(allowFile, `${allowFile}.away`);
   await mirror.git.sync();
   assert.ok(existsSync(mirrorDir));
-  assert.equal((await get("github.com", "/storytold/craft-libs/info/refs?service=git-upload-pack")).status, 200);
+  assert.equal((await get("github.com", "/home-org/craft-libs/info/refs?service=git-upload-pack")).status, 200);
 
-  writeFileSync(allowFile, "storytold/other\n");
+  writeFileSync(allowFile, "home-org/other\n");
   await mirror.git.sync();
   assert.ok(!existsSync(mirrorDir), "a readable list without the repo removes its mirror");
-  assert.equal((await get("github.com", "/storytold/craft-libs/info/refs?service=git-upload-pack")).status, 404);
+  assert.equal((await get("github.com", "/home-org/craft-libs/info/refs?service=git-upload-pack")).status, 404);
 });
 
 test("requests past the upstream slots wait in line, and identical ones share one fetch", async () => {

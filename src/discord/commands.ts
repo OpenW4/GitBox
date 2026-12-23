@@ -23,15 +23,24 @@ import { DISCORD_PRIVACY_PATH } from "../dash/server/discord-privacy.ts";
 import { DISCORD_TERMS_PATH } from "../dash/server/discord-terms.ts";
 import { optIn, optOut } from "./store.ts";
 import type { ItemKey } from "./refs.ts";
+import { keyOfWritten, shownOf, shownRef, shownRepo, writtenRepo } from "../owners.ts";
+import { fitText, repoId, repoOfId } from "./repo-ids.ts";
 
 const ATTEMPTS = { n: 5, ms: 60_000 };
 const READ_LIMIT = { n: 10, ms: 60_000 };
-const REF = /^\s*([\w.-]+)#(\d+)\s*$/;
+const REF = /^\s*(?:([A-Za-z0-9-]+)\/)?([\w.-]+)#(\d+)\s*$/;
+
+/** The item a status command's `owner/name#n` or bare `name#n` names (writtenRepo's rules), or null. */
+export function statusRef(written: string): ItemKey | null {
+  const m = REF.exec(written);
+  const repo = m && writtenRepo(m[1] ?? null, m[2]!);
+  return m && repo !== null ? { repo, number: Number(m[3]) } : null;
+}
 
 export function formatStats(s: PublicStats): string {
   const median = s.medianOpenToMergeHours30Days === null ? "no merges" : `${s.medianOpenToMergeHours30Days} h`;
   return [
-    `Public repos: ${s.repo ?? "all"}`,
+    `Public repos: ${s.repo === null ? "all" : shownRepo(s.repo)}`,
     `Open issues: ${s.openIssues}, open pull requests: ${s.openPrs}`,
     `Merged in the last 7 days: ${s.mergedLast7Days} (${s.mergedByAutoCraftLast7Days} by AutoCraft)`,
     `Reviews posted in the last 7 days: ${s.reviewsPostedLast7Days}`,
@@ -42,7 +51,7 @@ export function formatStats(s: PublicStats): string {
 
 export function formatStatus(s: PublicStatus): string {
   const place = s.queue ? ` (#${s.queue.position} of ${s.queue.of})` : "";
-  return `${s.ref} ${plain(s.title).slice(0, 100)}\n${s.step}${place}`;
+  return `${shownOf(s.ref)} ${plain(s.title).slice(0, 100)}\n${s.step}${place}`;
 }
 
 /** Most items one status answer shows: one row of link buttons. */
@@ -57,9 +66,9 @@ export async function statusReply(db: Db, refs: readonly ItemKey[]): Promise<{ c
   const shown = refs.slice(0, STATUS_ITEMS);
   const statuses = await publicStatuses(db, shown);
   const found = shown.map((r) => ({ r, s: statuses.get(`${r.repo}#${r.number}`) ?? null }));
-  const buttons = found.flatMap(({ s }) => s ? [{ type: 2, style: 5, label: s.ref.slice(0, 80), url: s.url }] : []);
+  const buttons = found.flatMap(({ s }) => s ? [{ type: 2, style: 5, label: fitText(shownOf(s.ref), 80), url: s.url }] : []);
   if (!buttons.length && shown.length <= 1) return { content: NO_ITEM, components: [] };
-  const blocks = found.map(({ r, s }) => s ? formatStatus(s) : t("{ref}: no item found.", { ref: `${r.repo}#${r.number}` }));
+  const blocks = found.map(({ r, s }) => s ? formatStatus(s) : t("{ref}: no item found.", { ref: shownRef(r.repo, r.number) }));
   if (refs.length > shown.length) blocks.push(t("(+{n} more)", { n: refs.length - shown.length }));
   return { content: blocks.join("\n\n").slice(0, 1990), components: buttons.length ? [{ type: 1, components: buttons }] : [] };
 }
@@ -79,12 +88,15 @@ const COMMAND_SKILLS = SKILLS.filter((s) => s.available && s.id !== "weight" && 
 /** Discord's longest option description. */
 const DESCRIPTION_MAX = 100;
 
+/** What ends a description that leaves names out. */
+const MORE = ", …";
+
 /** `head` and as many of `names` as fit in Discord's description limit, then an ellipsis for the rest. */
 function fitted(head: string, names: readonly string[]): string {
   let out = head;
   for (const [i, n] of names.entries()) {
     const next = `${out}${i ? ", " : " "}${n}`;
-    if (next.length + (i < names.length - 1 ? 2 : 0) > DESCRIPTION_MAX) return `${out}, …`;
+    if (next.length + (i < names.length - 1 ? MORE.length : 0) > DESCRIPTION_MAX) return `${out}${MORE}`;
     out = next;
   }
   return out;
@@ -230,7 +242,9 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
   ix.autocomplete("autocraft status", async (call) => {
     if (call.focused()?.name !== "repo") return [];
     const typed = (call.focused()?.value ?? "").toLowerCase();
-    return (await publicRepoNames(db)).filter((r) => r.toLowerCase().includes(typed)).map((r) => ({ name: r, value: r }));
+    // A choice's name and value hold 100 characters: a longer name is shortened, and its value is the repo's repoId.
+    return (await publicRepoNames(db)).map((k) => ({ k, shown: shownRepo(k) })).filter((r) => r.shown.toLowerCase().includes(typed))
+      .map((r) => ({ name: fitText(r.shown, 100), value: r.shown.length <= 100 ? r.shown : repoId(r.k) }));
   });
   ix.command("autocraft do", null, async (call) => {
     if (!call.userId) return void (await call.edit({ content: "This command needs a Discord user." }));
@@ -279,10 +293,12 @@ export function installAccountCommands(ix: Interactions, deps: { db: Db; keys: D
     if (!mayRead(call)) return void (await call.edit({ content: TOO_MANY }));
     const item = call.option("item")?.trim();
     if (!item) {
-      const s = await publicStats(db, call.option("repo")?.trim() || undefined);
+      const repo = call.option("repo")?.trim();
+      const key = !repo ? undefined : repo.startsWith("~") ? repoOfId(repo, await publicRepoNames(db)) ?? repo : keyOfWritten(repo);
+      const s = await publicStats(db, key);
       return void (await call.edit({ content: s ? formatStats(s) : "No public repo by that name." }));
     }
-    const m = REF.exec(item);
-    await call.edit(await statusReply(db, m ? [{ repo: m[1]!, number: Number(m[2]) }] : []));
+    const ref = statusRef(item);
+    await call.edit(await statusReply(db, ref ? [ref] : []));
   });
 }

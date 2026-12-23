@@ -15,10 +15,16 @@ async function send(db: Db, events: RecheckEvent[]): Promise<void> {
   }
 }
 
-/** Repo switches that changed; `null` for the global pipeline switch (ref `switch:*`). */
+/**
+ * Repo switches that changed; `null` for the global pipeline switch (ref `switch:*`). A repo's switch also stops the automatic
+ * merges already queued: their rows wait `ci` on the repo's queue.
+ */
 export async function switchesChanged(db: Db, repos: (string | null)[]): Promise<void> {
   const at = new Date().toISOString();
-  await send(db, repos.map((repo): RecheckEvent => ({ kind: "switch-changed", repo, at, keys: [{ kind: "paused", ref: `switch:${repo ?? "*"}` }] })));
+  await send(db, repos.map((repo): RecheckEvent => ({
+    kind: "switch-changed", repo, at,
+    keys: [{ kind: "paused", ref: `switch:${repo ?? "*"}` }, ...(repo !== null ? [{ kind: "ci" as const, ref: `queue:${repo}` as const }] : [])],
+  })));
 }
 
 /** Breakers (stage_trips keys: `<stage>` or `<stage>:<repo>`) that tripped or were resumed. */

@@ -9,7 +9,7 @@ import { CHECKS_PER_QUERY, checksPerQuery, checksQueryTimedOut, learnContexts, p
 import { ciReadRows, type CiReadRow } from "../data/item/index.ts";
 import { SAVE_CHECKS_ROWS } from "../data/mirror/index.ts";
 import { perAlias, type Answer, type Field } from "../github/aliased.ts";
-import { ownerOf } from "../owners.ts";
+import { ghNameOf, ownerOf } from "../owners.ts";
 import { emit } from "./events.ts";
 import { loadUnknownMarks, noteUnknown, requestUnknown, restMergeable, type RestRead } from "../merge/mergeable.ts";
 import { CI_READ_PER_REPO, type ItemEvent } from "./contract.ts";
@@ -111,7 +111,7 @@ export type CiReadPass = { repo: string; read: number; error?: string; left?: tr
 
 /** The checks of PRs `numbers` of `repo` as one aliased field (prChecksFields in src/github/pr-checks.ts) under the repo. */
 export function checksField(repo: string, numbers: number[], owner: string = ownerOf(repo)): Field {
-  return { vars: { o: owner, n: repo }, decl: "$o: String!, $n: String!", body: `repository(owner: $o, name: $n) {${prChecksFields(numbers)}}` };
+  return { vars: { o: owner, n: ghNameOf(repo) }, decl: "$o: String!, $n: String!", body: `repository(owner: $o, name: $n) {${prChecksFields(numbers)}}` };
 }
 
 type Part = { repo: string; numbers: number[]; field: Field };

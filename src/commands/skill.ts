@@ -6,6 +6,7 @@ import type { Facts } from "../item/contract.ts";
 import { availableEntries, entryNamed, type RegistryEntry, type Take } from "../skills/registry.ts";
 import { applicable } from "./apply.ts";
 import type { Command } from "./contract.ts";
+import { keyOfWritten } from "../owners.ts";
 import { COMMAND_TEXT_MAX, WEIGHT_MAX, WEIGHT_MIN, WEIGHT_WORDS, type WeightWord } from "./parsed.ts";
 import { readClose } from "./parse.ts";
 
@@ -72,7 +73,7 @@ export function skillCommands(name: string, a: SkillArgs, repo: string): SkillCo
       if (!words) { out.push({ word: "close" }); break; }
       const reason = readClose(`close ${words}`);
       if (!reason) return no(t("A close reason is completed, not planned, or duplicate of <item>."));
-      out.push({ word: "close", reason: reason.as === "duplicate" ? { as: "duplicate", of: { repo: reason.of.repo?.split("/").pop() ?? repo, number: reason.of.number } } : { as: reason.as } });
+      out.push({ word: "close", reason: reason.as === "duplicate" ? { as: "duplicate", of: { repo: reason.of.repo ? keyOfWritten(reason.of.repo) : repo, number: reason.of.number } } : { as: reason.as } });
       break;
     }
     case "weight": {

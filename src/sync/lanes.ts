@@ -43,6 +43,12 @@ export const REREAD_EVERY_MS = 5_000;
 /** How long one drain reads at most, and how many rows it takes at most. */
 const REREAD_BUDGET_MS = 20_000;
 const REREAD_ROWS = 100;
+/**
+ * Longest wait for one GitHub read of the re-read lane (an item, or the new items of an owner), which take a second or two: a
+ * connection GitHub stopped answering ends as a transient failure that leaves its request queued for the next round, instead of
+ * holding every request behind it.
+ */
+const REREAD_READ_MS = 30_000;
 /** How often the re-read lane first checks GitHub for new items the mirror lacks. */
 export const NEW_ITEMS_EVERY_MS = 60_000;
 /** How long the bulk lane rests after a round; a poll is due at most once a minute (mirror.ts pollReason). */
@@ -228,7 +234,7 @@ export async function runLanes(db: Db, o: LaneOptions): Promise<void> {
   let reread: RereadState | null = null;
 
   const rereadLane = async (): Promise<void> => {
-    const c = clientOf("reread", SYNC_RESERVE);
+    const c = o.clients?.reread ?? new Client(SYNC_RESERVE, undefined, { timeoutMs: REREAD_READ_MS });
     let newItemsAt = 0;
     await loop("re-read", signal, log, async () => {
       await seedRate(db, c);

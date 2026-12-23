@@ -1,4 +1,4 @@
-import { CaretDownIcon, KeyIcon, PencilSimpleIcon, TerminalWindowIcon } from "@phosphor-icons/react";
+import { CaretDownIcon, KeyIcon, PencilSimpleIcon, PlusIcon, TerminalWindowIcon } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { t } from "../../../../src/i18n/index.ts";
@@ -13,13 +13,14 @@ import { Switch } from "../../ui/atoms/Switch";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { Block } from "../../ui/molecules/Block";
 import { CheckRow } from "../../ui/molecules/CheckRow";
+import { CodeBlock } from "../../ui/molecules/CodeBlock";
 import { ConfirmButton } from "../../ui/molecules/ConfirmButton";
 import { clock, day, nowMs } from "../../lib/format";
 import { useWrite } from "../../lib/hooks";
 import { cn } from "../../ui/cn";
 import { Fold } from "./Fold";
-import { SectionTitle } from "./SectionTitle";
-import { RunnerSetup } from "./Setup";
+import { SectionTitle, touch } from "./SectionTitle";
+import { loginCommand, RunnerSetup } from "./Setup";
 
 /** A runner made this recently carries a "new" badge, so one the user did not add stands out. */
 const NEW_MS = 24 * 3600_000;
@@ -76,14 +77,31 @@ export function PendingLogin() {
 /** The user's Task Runners (credentials that run model calls), each with its status and quota, and the setup steps. */
 export function TaskRunners() {
   const { data, error } = useQuery("runners", (a) => a.runners.list());
+  const { role } = useUser();
+  const [adding, setAdding] = useState(false);
+  const addButton = useRef<HTMLButtonElement>(null);
   const runners = data?.runners.filter((r) => r.taskRunner) ?? [];
   const title = (
     <SectionTitle icon={TerminalWindowIcon}>
       {t("Task Runners")} <span className="font-normal text-ink/55">{t("optional")}</span>
     </SectionTitle>
   );
+  const aside = role !== "viewer" && data && !adding && (
+    <Button ref={addButton} size="sm" icon={PlusIcon} onClick={() => setAdding(true)} className={touch}>
+      {t("Add Task Runner")}
+    </Button>
+  );
   return (
-    <Block dense flush className="mt-4" title={title}>
+    <Block dense flush className="mt-4" title={title} aside={aside}>
+      {adding && (
+        <AddRunner
+          answering={!!data?.answering}
+          onDone={() => {
+            setAdding(false);
+            requestAnimationFrame(() => addButton.current?.focus());
+          }}
+        />
+      )}
       <ErrorLine error={error?.message} className="px-3 pt-2" />
       {runners.length > 0 ? (
         <>
@@ -105,6 +123,72 @@ export function TaskRunners() {
         )
       )}
     </Block>
+  );
+}
+
+/**
+ * Adds a Task Runner: a name and its scopes, then its login command, with its credential, shown this once. Escape or Cancel
+ * closes the form; Done closes the command.
+ */
+function AddRunner({ answering, onDone }: { answering: boolean; onDone: () => void }) {
+  const api = useApi();
+  const write = useWrite();
+  const [label, setLabel] = useState("");
+  const [scopes, setScopes] = useState<LoginScopes>({ agent: false, answer: false });
+  const [token, setToken] = useState<string | null>(null);
+  const shown = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (token) shown.current?.focus();
+  }, [token]);
+  const add = () =>
+    void write.run("add", async () => {
+      const r = await api.runners.add(label.trim(), { agent: scopes.agent, answer: answering && scopes.answer });
+      setToken(r.token);
+    });
+  if (token)
+    return (
+      <div ref={shown} tabIndex={-1} role="group" aria-labelledby="add-runner-once" className="space-y-2 border-b border-line bg-accent/[0.04] px-3 py-2.5 focus:outline-none">
+        <div className="flex items-center gap-2">
+          <p id="add-runner-once" className="flex-1 text-sm font-medium">
+            {t("Task Runner added. Copy this credential now: it is shown only this once.")}
+          </p>
+          <Button size="sm" variant="ghost" onClick={onDone} className={touch}>
+            {t("Done")}
+          </Button>
+        </div>
+        <p className="text-xs text-ink/65">{t("Run the login command on the Task Runner's machine, after `autocraft setup`, and paste the credential when it waits for input. Anyone who holds the credential runs calls as you.")}</p>
+        <CodeBlock compact title={t("Login command")} text={loginCommand(location.origin)} />
+        <CodeBlock compact title={t("Credential")} text={token} />
+      </div>
+    );
+  return (
+    <form
+      className="space-y-2 border-b border-line bg-ink/[0.02] px-3 py-2.5"
+      aria-label={t("Add Task Runner")}
+      onSubmit={(e) => {
+        e.preventDefault();
+        add();
+      }}
+      onKeyDown={(e) => {
+        // Cancelling while the runner is being made would lose its one-time credential.
+        if (e.key === "Escape" && write.busy !== "add") onDone();
+      }}
+    >
+      <Input autoFocus value={label} onChange={(e) => setLabel(e.target.value)} maxLength={60} placeholder={t("Name, e.g. desk")} aria-label={t("Task Runner name")} className="w-full sm:max-w-xs" />
+      <div className="-mx-2">
+        <CheckRow checked={scopes.agent} onChange={(on) => setScopes(withAgent(scopes, on))} title={t(AGENT)} />
+        {answering && <CheckRow checked={scopes.answer} onChange={(on) => setScopes(withAnswer(scopes, on))} title={t(ANSWER)} />}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <Button type="submit" variant="primary" loading={write.busy === "add"}>
+          {t("Add")}
+        </Button>
+        <Button type="button" variant="ghost" onClick={onDone} disabled={write.busy === "add"}>
+          {t("Cancel")}
+        </Button>
+      </div>
+      <ErrorLine error={write.error} />
+    </form>
   );
 }
 

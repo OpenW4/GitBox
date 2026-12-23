@@ -9,9 +9,10 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { TASK_PROMPT_IDS } from "../prompts/tasks.ts";
 import { scoped } from "../runner/job-scope.ts";
 import { weightTier } from "../remote/level.ts";
+import { repoDisabledText } from "../core/scope.ts";
 
 /** Set by the job process: which job and step the calls belong to, and whether a cancel was asked. */
-export type CallContext = { jobId: number; step: string; stage: number; /** Queue class of the step (StepDef.priority). */ class?: 0 | 1 | 2; /** The job's repo param. */ repo?: string; cancelled(): Promise<boolean>; /** True once the job is cancelled or the pipeline is switched off: no new model call starts. */ stopping?(): Promise<boolean> };
+export type CallContext = { jobId: number; step: string; stage: number; /** Queue class of the step (StepDef.priority). */ class?: 0 | 1 | 2; /** The job's repo param. */ repo?: string; cancelled(): Promise<boolean>; /** True once the job is cancelled or the pipeline is switched off: no new model call starts. */ stopping?(): Promise<boolean>; /** True once the AutoCraft Enabled switch of the job's repo is off: no new model call starts. */ repoOff?(): Promise<boolean> };
 /** The running job's call context (src/runner/job-scope.ts): each job of a worker process has its own. */
 const callSlot = scoped<{ c: CallContext | null }>(() => ({ c: null }));
 export const setCallContext = (c: CallContext | null): void => void (callSlot().c = c);
@@ -21,11 +22,15 @@ const ctx = (): CallContext | null => callSlot().c;
 export const currentJobId = (): number | null => ctx()?.jobId ?? null;
 /** The job and step running here, or null outside a job. */
 export const currentJob = (): { id: number; step: string } | null => { const c = ctx(); return c ? { id: c.jobId, step: c.step } : null; };
-/** Throws CancelledError or StoppedError when the job was cancelled or the pipeline switched off: a waiting call gives up. */
+/**
+ * Throws CancelledError or StoppedError when the job was cancelled or the pipeline switched off, RepoDisabledError when AutoCraft
+ * was switched off for the job's repo: a waiting call gives up.
+ */
 export async function throwIfHalted(what: string): Promise<void> {
   const c = ctx();
   if (await c?.cancelled()) throw new CancelledError(`cancelled while ${what}`);
   if (await c?.stopping?.()) throw new StoppedError("the pipeline was switched off");
+  if (c?.repo && await c.repoOff?.()) throw new RepoDisabledError(c.repo);
 }
 /** A pool unit (classify/run.ts pool) runs in a store of its own: `called` turns true once it queued a model call (enqueueCall). */
 export type PoolUnit = { called: boolean };
@@ -75,6 +80,18 @@ export const allocation = { pollMs: 3000, logEveryMs: 5 * 60_000, staleMs: 30_00
 export class CancelledError extends Error {}
 /** The pipeline was switched off: the job ends as done, not failed. */
 export class StoppedError extends Error {}
+/**
+ * Work for a repo whose AutoCraft Enabled switch is off: a GitHub write src/github/write.ts refused, or a model call not started.
+ * A stop, not a failure: the job ends done and the work waits, unretried, until the switch is on again.
+ */
+export class RepoDisabledError extends StoppedError {
+  readonly repo: string;
+  constructor(repo: string) {
+    super(repoDisabledText(repo));
+    this.name = "RepoDisabledError";
+    this.repo = repo;
+  }
+}
 /**
  * A user-local call was withdrawn because no Task Runner could take it (src/remote/takers.ts): the unit of work that made it
  * is skipped and left for a later pass, with no failure counted (pool skips it; a job it ends finishes as done).

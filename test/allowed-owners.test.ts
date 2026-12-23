@@ -1,6 +1,6 @@
 // The GitHub App's allowed owners: turning enforcement on removes nothing that exists; afterwards an installation on an
-// account that is not listed is uninstalled through the audited write, unless it covers a tracked repo; installations
-// match the list by account id; owners of tracked repos and of the app stay on the list.
+// account that is not listed is uninstalled through the audited write, unless it covers a tracked repo (a same-name fork
+// does not count); installations match the list by account id; owners of tracked repos and of the app stay on the list.
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -23,13 +23,15 @@ let github: Server;
 let apiBase = "";
 let listed = 0;
 const deleted: string[] = [];
-// Installation id → account and the repos it covers. mirrorco's installation covers a tracked repo.
+// Installation id → account and the repos it covers. mirrorco's photocraft is a fork of the tracked repo, not the repo.
 const INSTALLS: Record<number, { login: string; id: number; repos: string[] }> = {
   1: { login: "Glasswing", id: 101, repos: [] },
   2: { login: "lumenworks", id: 102, repos: ["lumenworks/inkwell"] },
-  3: { login: "storytold", id: 103, repos: ["storytold/photocraft"] },
+  3: { login: "home-org", id: 103, repos: ["home-org/photocraft"] },
   4: { login: "mirrorco", id: 104, repos: ["mirrorco/photocraft"] },
 };
+// GitHub's repo ids by `owner/name`; the tracked repo's old name still answers with its id, as GitHub's redirect does.
+const REPO_IDS: Record<string, number> = { "home-org/photocraft": 3001, "home-org-studio/photocraft": 3001, "mirrorco/photocraft": 4001, "lumenworks/inkwell": 2001 };
 const log = () => {};
 
 before(async () => {
@@ -44,8 +46,10 @@ before(async () => {
     if (req.method === "POST" && token) return send(201, { token: `t${token[1]}` });
     if (url.startsWith("/installation/repositories")) {
       const id = Number((req.headers.authorization ?? "").replace("Bearer t", ""));
-      return send(200, { repositories: (INSTALLS[id]?.repos ?? []).map((full_name) => ({ full_name })) });
+      return send(200, { repositories: (INSTALLS[id]?.repos ?? []).map((full_name) => ({ full_name, id: REPO_IDS[full_name] })) });
     }
+    const repo = /^\/repos\/([^/]+\/[^/]+)$/.exec(url);
+    if (repo && REPO_IDS[repo[1]!]) return send(200, { id: REPO_IDS[repo[1]!], full_name: repo[1] });
     if (url === "/users/harborlight") return send(200, { id: 500, login: "harborlight" });
     const del = /^\/app\/installations\/(\d+)$/.exec(url);
     if (req.method === "DELETE" && del) {
@@ -59,7 +63,7 @@ before(async () => {
   });
   await new Promise<void>((r) => github.listen(0, "127.0.0.1", r));
   apiBase = `http://127.0.0.1:${(github.address() as AddressInfo).port}`;
-  await putRepos(db, { name: "photocraft", owner: "storytold" });
+  await putRepos(db, { name: "photocraft", owner: "home-org" });
   await db.run(db.k.insertInto("main.tracked_repos").values({ name: "photocraft" }).onConflict((oc) => oc.column("name").doNothing()));
 });
 after(async () => {
@@ -75,37 +79,38 @@ test("enforcement removes only installations it may, matching accounts by id", a
   // Turning enforcement on lists every installed account with the one allowed, so nothing is removed.
   await allowOwner(db, "op", "harborlight", app, { apiBase });
   const logins = (await allowedOwners(db)).map((o) => o.login.toLowerCase());
-  for (const l of ["harborlight", "glasswing", "lumenworks", "storytold", "mirrorco"]) assert.ok(logins.includes(l), l);
+  for (const l of ["harborlight", "glasswing", "lumenworks", "home-org", "mirrorco"]) assert.ok(logins.includes(l), l);
   assert.equal(await sweepInstallations(db, app, { apiBase, log }), 0);
   assert.deepEqual(deleted, []);
 
-  // Owners of a tracked repo and of the app stay, and so does an account whose installation covers a tracked repo's name.
+  // Owners of a tracked repo and of the app stay; an account whose installation covers only a fork of one does not.
   const deps = { apiBase };
-  await assert.rejects(removeOwner(db, "op", "storytold", app, deps), AllowedOwnerError);
+  await assert.rejects(removeOwner(db, "op", "home-org", app, deps), AllowedOwnerError);
   await assert.rejects(removeOwner(db, "op", "glasswing", app, deps), AllowedOwnerError);
-  await assert.rejects(removeOwner(db, "op", "mirrorco", app, deps), AllowedOwnerError);
   assert.equal(await removeOwner(db, "op", "lumenworks", app, deps), true);
+  assert.equal(await removeOwner(db, "op", "mirrorco", app, deps), true);
   const unlist = (login: string) => db.run(db.k.deleteFrom("app_allowed_owners").where("login", "=", login));
-  await unlist("mirrorco");
 
-  // lumenworks is removed; mirrorco covers the tracked repo, so it is kept and the refusal recorded.
-  assert.equal(await sweepInstallations(db, app, { apiBase, log }), 1);
-  assert.deepEqual(deleted, ["/app/installations/2"]);
+  // lumenworks and mirrorco (the fork) are removed.
+  assert.equal(await sweepInstallations(db, app, { apiBase, log }), 2);
+  assert.deepEqual(deleted, ["/app/installations/2", "/app/installations/4"]);
   const row = await db.get(db.k.selectFrom("audit").select(["details"]).where("action", "=", "app-install-removed").where("target", "=", "lumenworks"));
   const d = JSON.parse(row!.details!) as { state: string; installation: number; identity: string; accountId: number };
   assert.deepEqual([d.state, d.installation, d.identity, d.accountId], ["done", 2, "app", 102]);
   const warned = await unackedRemovals(db, Date.now());
-  assert.ok(warned.some((r) => r.account === "lumenworks" && !r.refused) && warned.some((r) => r.account === "mirrorco" && r.refused === "mirrorco/photocraft"));
+  assert.ok(warned.some((r) => r.account === "lumenworks" && !r.refused) && warned.some((r) => r.account === "mirrorco" && !r.refused));
 
-  // storytold renames itself; `repos` still names the old login. Its row follows the id, cannot be removed, and even
+  // home-org renames itself; `repos` still names the old login. Its row follows the id, cannot be removed, and even
   // unlisted the installation stays because it covers the tracked repo.
-  INSTALLS[3] = { login: "storytold-studio", id: 103, repos: ["storytold-studio/photocraft"] };
+  INSTALLS[3] = { login: "home-org-studio", id: 103, repos: ["home-org-studio/photocraft"] };
   assert.equal(await sweepInstallations(db, app, { apiBase, log }), 0);
-  assert.ok((await allowedOwners(db)).some((o) => o.login === "storytold-studio" && o.accountId === 103));
-  await assert.rejects(removeOwner(db, "op", "storytold-studio", app, deps), AllowedOwnerError);
-  await unlist("storytold-studio");
+  assert.ok((await allowedOwners(db)).some((o) => o.login === "home-org-studio" && o.accountId === 103));
+  await assert.rejects(removeOwner(db, "op", "home-org-studio", app, deps), AllowedOwnerError);
+  await unlist("home-org-studio");
   assert.equal(await sweepInstallations(db, app, { apiBase, log }), 0);
-  assert.deepEqual(deleted, ["/app/installations/2"]);
+  assert.deepEqual(deleted, ["/app/installations/2", "/app/installations/4"]);
+  const kept = await unackedRemovals(db, Date.now());
+  assert.ok(kept.some((r) => r.account === "home-org-studio" && r.refused === "home-org-studio/photocraft"));
 
   // A renamed account matches its row by id and keeps its installation; the row takes the new login.
   assert.equal(await installationEvent(db, "installation", { action: "created", installation: { id: 7, account: { login: "harborlight-studio", id: 500 } } }, { app, apiBase, log }), false);

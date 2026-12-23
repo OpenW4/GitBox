@@ -12,7 +12,7 @@ import { headField, mainCiQuery } from "../src/mainci/index.ts";
 import { nodeIdsQuery, repoLabelsQuery } from "../src/labels/github.ts";
 import { addLabelsMutation } from "../src/github/write.ts";
 import { liveQuery } from "../src/dupes/compare.ts";
-import { FORMAL_REVIEWS } from "../src/merge/changes-requested.ts";
+import { FORMAL_REVIEWS, THREAD_COMMENTS } from "../src/merge/changes-requested.ts";
 import { authorIdsQuery } from "../src/author-ids.ts";
 import { lockField, visibilityField } from "../src/build/mirror-sources.ts";
 import { aliasedQuery } from "../src/github/aliased.ts";
@@ -85,7 +85,7 @@ function scan(file: string, src: string): Found[] {
 const walk = (dir: string): string[] =>
   readdirSync(dir, { withFileTypes: true }).flatMap((e) => e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith(".ts") ? [join(dir, e.name)] : []);
 
-const KNOWN: Record<string, string> = { ORG: "storytold", COMMON, COMMENTS, PR_EXTRA, PR_FULL, FORMAL_REVIEWS, MERGED_PRS_FIELD };
+const KNOWN: Record<string, string> = { ORG: "home-org", COMMON, COMMENTS, PR_EXTRA, PR_FULL, FORMAL_REVIEWS, MERGED_PRS_FIELD, THREAD_COMMENTS };
 
 // Documents with computed parts, called with plausible arguments. Keyed by source file.
 const BUILT: Record<string, string[]> = {

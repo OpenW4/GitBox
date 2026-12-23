@@ -1,11 +1,11 @@
-// A repo's merge breaker (design 5.1 paused): `merge:<repo>` pauses every merge of the repo (facts.ts pausesOf) but the
-// red-main PR's. Nothing trips it now. A bug a review finds in code that landed, or a red default branch, never does: a post-merge review's blocking findings get follow-up issues,
-// fixed through ordinary pull requests (src/effects/followups.ts). It is kept for a future trigger. Operators and the repo's maintainers resume an open one.
+// A repo's merge breaker (design 5.1 paused): `merge:<repo>` pauses every merge of the repo (facts.ts pausesOf) and stops its merge
+// train (src/merge/adapter.ts runQueue, src/github/guard.ts). It is the repo's Merge train switch (src/data/control/switch.ts):
+// operators and the repo's maintainers pull it with the switch or from the Discord panel, and switch it back on. AutoCraft trips it
+// on nothing: a post-merge review's blocking findings get follow-up issues, fixed through ordinary pull requests (src/effects/followups.ts).
 import { loadTrips, resumeTrips } from "../data/control/index.ts";
 import type { Db } from "../db/index.ts";
 
-/** The breaker key of a repo's merges (stage_trips.stage); its paused wait's ref is `breaker:merge:<repo>`. */
-export const mergeBreakerKey = (repo: string): string => `merge:${repo}`;
+export { mergeBreakerKey } from "../data/control/index.ts";
 export const isMergeBreakerKey = (key: string): boolean => key.startsWith("merge:") && key.length > "merge:".length;
 
 /** The evidence of a trip a post-merge review made (`postmerge:<repo>#<number>@<task>`), from when its findings paused merges. */

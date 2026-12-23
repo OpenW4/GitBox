@@ -19,7 +19,7 @@ import {
   type OldFixSession, type OldItem, type OldPart, type OldRec, type OldReview, type OldWorkflow,
 } from "../db/core-v2-cutover.ts";
 import { endWorkspace } from "../build/workspaces.ts";
-import { loadTrackedRepos, loadTrips, readConfig, resumeTrips, SETTINGS } from "../data/control/index.ts";
+import { loadTrackedRepos, loadTrips, readConfig, repoGates, resumeTrips, SETTINGS } from "../data/control/index.ts";
 import { ensureItemRow, ensureItemRows, eventApplied, insertEventLine, loadItemRows, writeItemRow } from "../data/item/index.ts";
 import { insertTask, moveTask } from "../data/task/index.ts";
 import { dropDuplicateRunReads } from "../data/merge/index.ts";
@@ -276,12 +276,13 @@ export function intentsOf(items: readonly OldItem[], openPr: (k: ItemKey) => Old
 
 /**
  * The automatic rule's conditions (design 2.4, 10.4): the old planner put the PR on the rule's path (classification, author
- * whitelist, no duplicate), the repo's switch is on, and a Task Runner that opted in for the repo takes up its review as the
- * reducer's `auto-eligible` does (ruleTakesUp). `review` is the repo's review route for work nobody started. Null when they hold.
+ * whitelist, no duplicate), the repo's Merge switch lets the rule work (`mergeOn`: src/core/scope.ts gatesOf), and a Task Runner
+ * that opted in for the repo takes up its review as the reducer's `auto-eligible` does (ruleTakesUp). `review` is the repo's review
+ * route for work nobody started. Null when they hold.
  */
-export function ruleWhyOf(o: OldItem, repoOn: (repo: string) => boolean, review: (repo: string) => RunnerFacts): string | null {
+export function ruleWhyOf(o: OldItem, mergeOn: (repo: string) => boolean, review: (repo: string) => RunnerFacts): string | null {
   if (!o.auto) return "not on the automatic merge rule's path (an automatic review or other automatic work)";
-  if (!repoOn(o.item.repo)) return "the repo's switch is off";
+  if (!mergeOn(o.item.repo)) return "the repo's Merge switch is off";
   const r = review(o.item.repo);
   if (ruleTakesUp(r)) return null;
   if (r.why === "manual-only") return "the repo's ready Task Runners take only work a person asks for (Manual only)";
@@ -338,7 +339,7 @@ export const migrateDeps: MigrateDeps = {
   },
   ruleCheck: async (db, now) => {
     const [tracked, route] = await db.together(() => Promise.all([loadTrackedRepos(db), loadRouteView(db, Date.parse(now))]));
-    return (o) => ruleWhyOf(o, (repo) => tracked.get(repo)?.on ?? false, (repo) => runnerRoute(route, { row: null, repo, kind: "review" }));
+    return (o) => ruleWhyOf(o, (repo) => repoGates(tracked.get(repo)).merge, (repo) => runnerRoute(route, { row: null, repo, kind: "review" }));
   },
   endWorkspace: (db, id) => endWorkspace(db, id),
 };

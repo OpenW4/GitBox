@@ -1,4 +1,4 @@
-// Filing-only repos: a public repo of another owner is added after GitHub confirms it (names stay unique across owners),
+// Filing-only repos: a public repo of another owner is added after GitHub confirms it (the list holds one repo of a name),
 // the bot offers it and, where the app covers it, "Submit for me" files there as the app under that owner, while search and tracking never see
 // it. No network: the GitHub read, the token minter and `gh` are fakes.
 import assert from "node:assert/strict";
@@ -33,13 +33,13 @@ test("a filing-only repo is offered and filed into as the app under its owner, a
   assert.equal((await addFilingRepo(db, "op", "example-studio/early", { read, mint: async (o) => { throw new AppNotInstalledError(o); } })).mode, "link", "a repo the app does not cover is added link-only");
   await removeFilingRepo(db, "op", "example-studio/early");
   await addFilingRepo(db, "op", "example-studio/Sketchpad", { read, mint });
-  await assert.rejects(addFilingRepo(db, "op", "another-org/sketchpad", { read, mint }), /already on the list/, "names stay unique across owners");
+  await assert.rejects(addFilingRepo(db, "op", "another-org/sketchpad", { read, mint }), /already on the list/, "the list holds one repo of a name");
 
   assert.deepEqual((await botRepos(db)).map((r) => `${r.owner}/${r.name}`).filter((s) => s.endsWith("sketchpad")), ["example-studio/sketchpad"]);
   assert.ok(!(await publicRepoNames(db)).includes("sketchpad"), "search stays on tracked repos");
   assert.ok(!(await trackedNames(db)).includes("sketchpad"), "sync and the pipeline never see it");
   assert.throws(() => slugOf("sketchpad"), UnknownOwnerError, "only the filing grant knows its owner");
-  await assert.rejects(trackRepo(db, "op", "other-org/sketchpad"), /filing-only/, "tracking cannot take a filing-only name");
+  await assert.rejects(trackRepo(db, "op", "example-studio/sketchpad"), /filing-only/, "tracking cannot take a filing-only repo");
   assert.equal(await botRefusal(db, "rep", "sketchpad"), null);
 
   const ran: { args: string[]; owner?: string }[] = [];

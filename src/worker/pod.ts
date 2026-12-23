@@ -152,7 +152,7 @@ async function sourceStage(e: PodEnv): Promise<number> {
   } catch (err) {
     return fail(`source: the task file is missing (${(err as Error).message})`);
   }
-  const slugOf = slugIn(t.owners);
+  const slugOf = slugIn(t);
   const src = join(e.work, "src");
   for (const d of [src, join(e.work, "target"), join(e.work, "cache", "cargo"), join(e.work, "ext"), join(e.work, "scratch"), ...t.steps.map((_, i) => join(e.work, "out", String(i)))]) {
     mkdirSync(d, { recursive: true });

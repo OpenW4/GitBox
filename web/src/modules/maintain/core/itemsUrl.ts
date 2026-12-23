@@ -1,30 +1,30 @@
-// The Items URLs (design: Items, URLs): `/items?q=…` is the list, `&open=repo/number` the item beside it, `/items/repo/number` the
+// The Items URLs (design: Items, URLs): `/items?q=…` is the list, `&open=owner/name/number` the item beside it, `/items/owner/name/number` the
 // item's full page. The list's last search is kept for the session, so Show list on a full page returns to it.
 import type { ItemKey } from "../../../api/v2";
-import { readableQuery, shortRepo } from "../../../lib/links";
+import { readableQuery, repoOfRef, repoSegments } from "../../../lib/links";
 
-/** `repo/number`, the form of `open=` and of a row's `data-item`. */
-export const openKey = (k: ItemKey): string => `${shortRepo(k.repo)}/${k.number}`;
+/** `owner/name/number`, the form of `open=` and of a row's `data-item`. */
+export const openKey = (k: ItemKey): string => `${repoSegments(k.repo)}/${k.number}`;
 
-/** The item `open=` names: `repo/number`, or the older `repo#number`. */
+/** The item `open=` names: `owner/name/number`, or an older link's `repo/number` or `repo#number` (repoOfRef). */
 export function openOf(v: string | null): ItemKey | null {
   const m = /^(.+)[/#](\d+)$/.exec(v ?? "");
-  return m ? { repo: m[1]!, number: Number(m[2]) } : null;
+  return m ? { repo: repoOfRef(m[1]!), number: Number(m[2]) } : null;
 }
 
 /** The item pane's own parameters: they belong to the open item and go when another item opens or the item closes. */
 const PANE_PARAMS = new Set(["open", "tab", "event"]);
 
 /**
- * A query string with readable values (`q=is:open+label:bug&open=photocraft/12031`), `open` set to `item` or left out. The
+ * A query string with readable values (`q=is:open+label:bug&open=acme/photocraft/12031`), `open` set to `item` or left out. The
  * pane's tab and event stay only while `item` is the item already open.
  */
 export function searchOf(params: URLSearchParams, item: ItemKey | null): string {
   const was = openOf(params.get("open"));
-  const same = !!item && !!was && shortRepo(was.repo) === shortRepo(item.repo) && was.number === item.number;
+  const same = !!item && !!was && openKey(was) === openKey(item);
   const parts: string[] = [];
   for (const [k, v] of params) if (k === "open" ? false : !PANE_PARAMS.has(k) || same) parts.push(`${encodeURIComponent(k)}=${readableQuery(v)}`);
-  if (item) parts.push(`open=${encodeURIComponent(shortRepo(item.repo))}/${item.number}`);
+  if (item) parts.push(`open=${openKey(item)}`);
   return parts.length ? `?${parts.join("&")}` : "";
 }
 

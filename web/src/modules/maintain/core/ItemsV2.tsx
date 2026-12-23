@@ -9,7 +9,7 @@ import type { ItemKey } from "../../../api/v2";
 import type { Command, ViewProps } from "../../../registry/types";
 import { ResizeHandle } from "../../../ui/atoms/ResizeHandle";
 import { cn } from "../../../ui/cn";
-import { itemPath } from "../../../lib/links";
+import { itemPath, repoLabel } from "../../../lib/links";
 import { useShortcutHelp } from "../../../shell/keyboard";
 import { LayoutBoundary } from "../../../shell/LayoutBoundary";
 import { layoutStorage } from "../../../shell/layoutStorage";
@@ -59,7 +59,7 @@ export function ItemsV2View({ user }: ViewProps) {
   // registers the item panel, while its layout still has one entry, and that asserts ("Previous layout not found").
   return (
     <>
-      <p className="sr-only" aria-live="polite">{open ? t("Showing {item}", { item: `${open.repo}#${open.number}` }) : ""}</p>
+      <p className="sr-only" aria-live="polite">{open ? t("Showing {item}", { item: `${repoLabel(open.repo)}#${open.number}` }) : ""}</p>
       <LayoutBoundary autoSaveId="items:split" storage={storage}>
         {(gen) => (
         <PanelGroup key={gen} direction="horizontal" autoSaveId="items:split" storage={storage} className="h-full">

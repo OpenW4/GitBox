@@ -76,9 +76,11 @@ function RunnerStep({ done }: { done?: boolean }) {
       </Bullets>
       <Steps>
         <li>
-          {t("Run the first command of the")} <A to="/connect/setup">{t("Setup guide")}</A>. {t("It installs the runner and logs it in.")}
+          {t("Run the first command of the")} <A to="/connect/setup">{t("Setup guide")}</A>. {t("It installs the runner.")}
         </li>
-        <li>{t("Open the link it prints and approve the code.")}</li>
+        <li>
+          {t("Press Add Task Runner under Task Runners on the")} <A to="/connect">{t("Connect page")}</A> {t("and run the login command it shows on that machine. It is shown only once.")}
+        </li>
         <li>
           <div className="flex flex-col gap-1.5">
             <span>{t("If setup did not pick a model login, pick one:")}</span>
@@ -349,7 +351,7 @@ function FollowStep() {
           {view("Needs answer")}, {view("Working")}, {view("Waiting")}, {view("Waiting for author")}, {view("On hold")}
         </Term>
         <Term term={<A to="/queue">{t("Work queue")}</A>}>{t("the tasks running and waiting")}</Term>
-        <Term term={<A to="/landing-queue">{t("Landing queue")}</A>}>{t("when the queued pull requests land: each repo's landing queue, car by car, with who queued each one")}</Term>
+        <Term term={<A to="/merge-train">{t("Merge train")}</A>}>{t("when the queued pull requests land: each repo's merge train, car by car, with who queued each one")}</Term>
         <Term term={<A to="/agents">{t("Agents")}</A>}>{t("tasks running, waiting and finished, and on which Task Runner")}</Term>
         <Term term={t("An item's page")}>{t("its state line and the chat with AutoCraft, with the open question last; GitHub and Events beside them")}</Term>
       </Bullets>
@@ -368,9 +370,9 @@ function AgentStep() {
       </Steps>
       <Steps>
         <li>
-          {t("Or log in the CLI:")} <Code>autocraft login &lt;url&gt;</Code>, {t("then approve the code it prints.")}
+          {t("Or log in the CLI: press Add Task Runner on the Connect page with Agent access on, and run the login command it shows once.")}
         </li>
-        <li>{t("To let it send commands, turn on Can send commands in its row under Agent and CLI access.")}</li>
+        <li>{t("To let it send commands, turn on Can send commands in its row under Task Runners.")}</li>
       </Steps>
       <Bullets>
         <li>{t("Your agent reads your items and questions.")}</li>

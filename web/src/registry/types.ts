@@ -5,7 +5,7 @@ import type { User } from "../api/types";
 export type Permission = "viewer" | "staff" | "operator" | `write:${string}`;
 
 export interface ViewProps {
-  /** Route params (`:id`, `:repo` ...). */
+  /** Route params (`:id`, `:owner` ...). */
   params: Record<string, string | undefined>;
   user: User;
 }
@@ -37,7 +37,7 @@ export interface ViewDef {
 }
 
 export interface RouteDef {
-  /** react-router path, relative to the root (`items/:repo/:number`). */
+  /** react-router path, relative to the root (`items/:owner/:name/:number`). */
   path: string;
   view: ViewDef;
   permission?: Permission;

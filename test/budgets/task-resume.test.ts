@@ -80,7 +80,7 @@ const unit = async (k: number) => {
   const raw = await connectDb(file);
   const db = withLocalNotify(raw);
   await saveSettings(db, [{ key: "core_v2", value: "1" }, { key: "runner_park", value: "1" }, { key: "workspace_tool_host", value: "pool" }], "test");
-  await putRepos(db, { name: item.repo, owner: "storytold", visibility: "public" });
+  await putRepos(db, { name: item.repo, owner: "home-org", visibility: "public" });
   const now = new Date().toISOString();
   await db.run(db.k.insertInto("items").values({ repo: item.repo, number: item.number, kind: "pr", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
   const ws = Number((await db.get(db.k.insertInto("workspaces").values({ repo: item.repo, base_sha: HEAD, env_id: "k", state: "ready", state_at: now, created_at: now, updated_at: now }).returning("id")))!.id);

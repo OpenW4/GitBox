@@ -1,6 +1,6 @@
 // The release check of restricted Task Runners (src/remote/restricted.ts): a live sweep of every route the dashboard server answers,
 // every MCP tool, and every Discord command and component, with a restricted Task Runner's credential connected through the real
-// path (login start over HTTP, `/autocraft runner connect` and its Approve button in Discord, login poll over HTTP). Everything
+// path (`/autocraft runner connect` in Discord, which replies with the credential, used as the Task Runner uses it). Everything
 // refuses it, or answers it exactly as it answers no credential at all (public pages), except the Task Runner's own routes: its login
 // poll, status and claim, whose claim leases only its owner's review-channel review. The lease secret that claim returns reaches no
 // other route either.
@@ -28,7 +28,6 @@ import { startServer } from "../src/dash/server/index.ts";
 import { FakeProvider } from "../src/dash/server/provider.ts";
 import { Alerts } from "../src/discord/alerts.ts";
 import { installInteractions } from "../src/discord/index.ts";
-import { RUNNER_BUTTON } from "../src/discord/runner-connect.ts";
 import { Interactions, type Interaction, type InteractionOption } from "../src/discord/interactions.ts";
 import { DiscordKeys } from "../src/discord/keys.ts";
 import type { CallbackData, CommandDef, EditBody, MessageBody } from "../src/discord/rest.ts";
@@ -49,7 +48,7 @@ const config = loadConfig({ AUTOCRAFT_DEV_AUTH: "1", AUTOCRAFT_LISTEN: "127.0.0.
 const routes = apiRoutes();
 let base = "";
 let close: () => Promise<void>;
-const credential = `acrun_${randomToken(32)}`;
+let credential = "";
 
 // ---- Discord: the bot's interactions with a fake REST client that keeps every answer by interaction token.
 
@@ -114,14 +113,14 @@ const command = async (key: string, options: InteractionOption[] = OPTIONS): Pro
 const component = async (prefix: string): Promise<string> => await interact({ type: 3, data: { custom_id: prefix, values: [] } });
 
 /**
- * Every command and component but the runner commands and their Approve and Deny buttons (tested in discord-runner-connect.test.ts)
+ * Every command and component but the runner commands (tested in discord-runner-connect.test.ts)
  * and unlink (which ends the runner, last).
  */
 const everyInteraction = async (): Promise<Map<string, string>> => {
   const { commands, components } = ix.registered();
   const out = new Map<string, string>();
   for (const key of commands.filter((k) => !RUNNER_COMMANDS.includes(k) && k !== "autocraft account unlink")) out.set(key, await command(key));
-  for (const prefix of components.filter((p) => p !== RUNNER_BUTTON)) out.set(`component ${prefix}`, await component(prefix));
+  for (const prefix of components) out.set(`component ${prefix}`, await component(prefix));
   return out;
 };
 let beforeRunner: Map<string, string>;
@@ -239,7 +238,7 @@ before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values({ name: "photocraft", pipeline: 1 }).onConflict((oc) => oc.doNothing()));
   await putRepos(db, [{ name: "photocraft", visibility: "public" }]);
   for (const [number, author] of [[4, "olli"], [5, "pia"]] as const) {
-    await db.run(db.k.insertInto("items").values({ repo: "photocraft", number, kind: "pr", state: "OPEN", title: `Fix ${number}`, body: "", author, head_oid: `sha${number}`, url: `https://github.com/storytold/photocraft/pull/${number}` }));
+    await db.run(db.k.insertInto("items").values({ repo: "photocraft", number, kind: "pr", state: "OPEN", title: `Fix ${number}`, body: "", author, head_oid: `sha${number}`, url: `https://github.com/home-org/photocraft/pull/${number}` }));
     await db.run(db.k.insertInto("item_state").values({ repo: "photocraft", number, kind: "pr", state: "working", goal: "review", started_by: author, started_at: startedAt, started_via: "discord", updated_at: startedAt }));
     await addReviewStart(db, { author: keys.hash("author", author === "olli" ? OLLI : "pia"), repo: "photocraft", number, head: `sha${number}`, at: startedAt, shared: false, login: author });
     await db.run(db.k.insertInto("tasks").values({ repo: "photocraft", number, kind: "review", pushes: 0, state: "running", created_at: startedAt }));
@@ -253,23 +252,12 @@ after(async () => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("Olli connects a restricted Task Runner through the real path: login start, /autocraft runner connect, login poll", async () => {
+test("Olli connects a restricted Task Runner through the real path: /autocraft runner connect hands him its credential", async () => {
   beforeRunner = await everyInteraction();
-  const start = await call("POST", ROUTES.loginStart, undefined, { credentialHash: sha256hex(credential), label: "laptop", machine: { hostname: "h", platform: "linux", arch: "x64" }, helperVersion: REQUIRED_HELPER });
-  assert.equal(start.status, 200, start.text);
-  const { userCode } = JSON.parse(start.text) as { userCode: string };
-  assert.match(await command("autocraft runner connect", [{ name: "code", type: 3, value: userCode }]), /Approve only if you started it yourself/);
-  const buttons = (rest.answers.get(`tok${ids}`)?.at(-1)?.edit?.components ?? []) as { components: { label: string; custom_id: string }[] }[];
-  const approve = buttons.flatMap((r) => r.components).find((b) => b.label === "Approve");
-  assert.ok(approve, "the connect reply carries an Approve button");
-  // The press is acknowledged first (a deferred update) and edited into its answer after.
-  await interact({ type: 3, data: { custom_id: approve.custom_id, values: [] } });
-  const edited = (): string => JSON.stringify((rest.answers.get(`tok${ids}`) ?? []).filter((a) => a.edit));
-  for (let k = 0; k < 400 && !edited().includes("Connected"); k++) await new Promise((r) => setTimeout(r, 5));
-  assert.match(edited(), /Connected/);
-  const poll = await call("POST", ROUTES.loginPoll, credential);
-  assert.equal(poll.status, 200, poll.text);
-  assert.equal((JSON.parse(poll.text) as { state: string }).state, "approved");
+  const reply = await command("autocraft runner connect", []);
+  const shown = /--stdin --runner\\n```\\n```\\n(acrun_[A-Za-z0-9_-]+)\\n```/.exec(reply);
+  assert.ok(shown, `the reply carries the login command: ${reply}`);
+  credential = shown[1]!;
   const rows = await db.all(db.k.selectFrom("main.mcp_tokens").select(["login", "restricted", "can_agent", "can_answer"]).where("token_hash", "=", sha256hex(credential)));
   assert.deepEqual(rows.map((r) => ({ ...r })), [{ login: "olli", restricted: 1, can_agent: 0, can_answer: 0 }]);
 });

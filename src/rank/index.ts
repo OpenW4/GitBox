@@ -7,6 +7,8 @@ import { currentRunReady, loadRankInputs, loadRanks, saveRanks, type RankPut } f
 import { rankOf, sizeOfLines, type RankBreakdown, type RankInput, type Size } from "./score.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { shownRef } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 
 /** Size of an item: the changed lines for a PR; for an issue its newest plan's estimate (default without one). */
 export function sizeOfItem(kind: string, lines: number | null, planSize: Size | null = null): Pick<RankInput, "size" | "sizeSource"> {
@@ -45,15 +47,16 @@ export async function rankOfItem(db: Db, repo: string, number: number): Promise<
 
 export const commands = {
   rank: {
-    summary: "rank [show <repo> <n>]: recompute the work rank of open items; show prints one item's key and its parts",
+    summary: "rank [show <[owner/]repo> <n>]: recompute the work rank of open items; show prints one item's key and its parts",
     async run(args: string[]): Promise<void> {
       const db = await openDb();
       if (args[0] === "show") {
-        const repo = args[1], n = Number(args[2]);
-        if (!repo || !Number.isInteger(n)) throw new Error("usage: rank show <repo> <n>");
+        const n = Number(args[2]);
+        if (!args[1] || !Number.isInteger(n)) throw new Error("usage: rank show <[owner/]repo> <n>");
+        const repo = repoArg(args[1]);
         const r = await rankOfItem(db, repo, n);
-        if (!r) { console.log(`${repo}#${n}: no rank (not open, or the rank step has not run)`); return; }
-        console.log(`${repo}#${n}: ${r.score} (changed ${r.computedAt})`);
+        if (!r) { console.log(`${shownRef(repo, n)}: no rank (not open, or the rank step has not run)`); return; }
+        console.log(`${shownRef(repo, n)}: ${r.score} (changed ${r.computedAt})`);
         const b = r.breakdown;
         console.log(`  level     ${b.level}${b.security ? " (raised by the security flag)" : ""}${b.rated ? "" : " (not rated yet)"}`);
         console.log(`  type      ${b.type ?? "not settled"}`);
@@ -61,7 +64,7 @@ export const commands = {
         console.log(`  reach     ${b.reach}`);
         return;
       }
-      if (args.length) throw new Error("usage: rank | rank show <repo> <n>");
+      if (args.length) throw new Error("usage: rank | rank show <[owner/]repo> <n>");
       const r = await runRank(db);
       console.log(`${r.items} open items ranked, ${r.changed} changed, ${r.removed} removed`);
     },

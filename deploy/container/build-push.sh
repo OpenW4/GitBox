@@ -84,7 +84,7 @@ else
   fi
   # The image this one replaces, whose recent dashboard assets the new image keeps serving (the Dockerfile's
   # PREVIOUS_IMAGE): the local `latest` (`standalone` for --standalone) when this machine has it, else none, rather
-  # than the published image the Dockerfile defaults to. BUILD_ARGS="--build-arg PREVIOUS_IMAGE=<image>" names another.
+  # than the published image CI uses. BUILD_ARGS="--build-arg PREVIOUS_IMAGE=<image>" names another.
   previous=(--build-arg "PREVIOUS_IMAGE=no-previous-image")
   if "$engine" image inspect "$predecessor" >/dev/null 2>&1; then previous=(--build-arg "PREVIOUS_IMAGE=$predecessor"); fi
   echo "building ${tags[0]} with $engine"

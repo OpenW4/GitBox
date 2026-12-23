@@ -296,7 +296,7 @@ test("an after clause at the end of goal work names the items it waits for, and 
   assert.deepEqual(words(series), ["review", "implement", "merge", "after"]);
   assert.deepEqual(series.kind === "commands" ? series.items : null, [], "the items after `after` are not the items the commands are for");
   assert.deepEqual(after(series), { word: "after", on: [{ repo: null, number: 443 }] });
-  assert.deepEqual(after(parse("implement after #3, storytold/craft-libs#12 and #5")), { word: "after", on: [{ repo: null, number: 3 }, { repo: "storytold/craft-libs", number: 12 }, { repo: null, number: 5 }] });
+  assert.deepEqual(after(parse("implement after #3, home-org/craft-libs#12 and #5")), { word: "after", on: [{ repo: null, number: 3 }, { repo: "home-org/craft-libs", number: 12 }, { repo: null, number: 5 }] });
   assert.deepEqual(words(parse("merge urgent after #3")), ["merge", "after", "weight"]);
   // Anything else is the router's: a condition, a repo written without its owner, no goal work beside it, a model's own words.
   for (const text of ["merge after CI", "merge after repo#12", "urgent after #3", "hold after #3", "yes after #3"]) assert.equal(parse(text).kind, "ambiguous", text);

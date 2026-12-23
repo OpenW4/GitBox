@@ -4,14 +4,15 @@ import { loadQuiet } from "../data/security/index.ts";
 import type { Db } from "../db/index.ts";
 import { publicRepoNames } from "../public/status.ts";
 import type { ItemRef } from "../commands/parsed.ts";
+import { keyOrWritten } from "../owners.ts";
 
 /** `full`: results may be posted as they are on GitHub; `status`: only status lines and links. */
 export type DiscordDetail = "full" | "status";
 
 /** The detail each item may show, by `repo#number` (the repo's short name). */
 export async function discordDetail(db: Db, items: readonly ItemRef[]): Promise<Map<string, DiscordDetail>> {
-  const keyOf = (i: ItemRef): string => `${i.repo.split("/").pop()!}#${i.number}`;
+  const keyOf = (i: ItemRef): string => `${keyOrWritten(i.repo)}#${i.number}`;
   const [pub, quiet] = await Promise.all([publicRepoNames(db), loadQuiet(db, items.map(keyOf))]);
   const open = new Set(pub);
-  return new Map(items.map((i) => [keyOf(i), open.has(i.repo.split("/").pop()!) && !quiet.has(keyOf(i)) ? "full" : "status"]));
+  return new Map(items.map((i) => [keyOf(i), open.has(keyOrWritten(i.repo)) && !quiet.has(keyOf(i)) ? "full" : "status"]));
 }

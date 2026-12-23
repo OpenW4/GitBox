@@ -21,8 +21,8 @@ const cfg = { db: snap, diffs: null };
 process.env.AUTOCRAFT_DB = mirrorFile;
 
 const src = await connectDb(mirrorFile);
-for (const r of ["open", "later"]) await src.prepare("INSERT INTO repos (name, owner, visibility) VALUES (?, 'storytold', 'public')").run(r);
-await src.prepare("INSERT INTO repos (name, owner, visibility) VALUES ('hidden', 'storytold', 'private')").run();
+for (const r of ["open", "later"]) await src.prepare("INSERT INTO repos (name, owner, visibility) VALUES (?, 'home-org', 'public')").run(r);
+await src.prepare("INSERT INTO repos (name, owner, visibility) VALUES ('hidden', 'home-org', 'private')").run();
 const item = src.prepare("INSERT INTO items (repo, number, kind, state, title, body) VALUES (?, ?, 'issue', 'OPEN', ?, ?)");
 for (let i = 1; i <= 300; i++) await item.run("open", i, `Open ${i}`, "x".repeat(2000));
 await item.run("later", 1, "Soon private", "about glitter");

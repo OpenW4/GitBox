@@ -1,4 +1,6 @@
 // Explicit references to tracked GitHub items in a Discord message: item URLs and `repo#123`.
+import { writtenRepo } from "../owners.ts";
+
 export type TrackedRepo = { owner: string; name: string };
 export type ItemKey = { repo: string; number: number };
 
@@ -11,15 +13,18 @@ export type TextMessage = { content?: string | null; message_snapshots?: { messa
 export const messageText = (m: TextMessage): string =>
   [m.content ?? "", ...(m.message_snapshots ?? []).map((s) => s.message?.content ?? "")].join("\n").replace(/^\n+|\n+$/g, "");
 
-/** Each referenced item once, in order of first appearance. A repo that is not tracked never matches. */
+/**
+ * Each referenced item once, in order of first appearance. A ref names its repo by writtenRepo's rules (`owner/name`, or a bare
+ * name of the home owner's); a repo that is not in `repos` never matches.
+ */
 export function parseRefs(text: string, repos: TrackedRepo[]): ItemKey[] {
-  const byName = new Map(repos.map((r) => [r.name.toLowerCase(), r]));
+  const tracked = new Set(repos.map((r) => r.name));
   const out = new Map<string, ItemKey>();
   const add = (owner: string | undefined, name: string, n: string): void => {
-    const r = byName.get(name.toLowerCase());
-    if (!r || (owner !== undefined && owner.toLowerCase() !== r.owner.toLowerCase())) return;
+    const repo = writtenRepo(owner ?? null, name);
+    if (repo === null || !tracked.has(repo)) return;
     const number = Number(n);
-    if (number > 0) out.set(`${r.name}#${number}`, { repo: r.name, number });
+    if (number > 0) out.set(`${repo}#${number}`, { repo, number });
   };
   const rest = text.replace(URL_RE, (_m, owner: string, name: string, n: string) => (add(owner, name, n), " "));
   for (const m of rest.matchAll(SHORT_RE)) add(m[1], m[2]!, m[3]!);

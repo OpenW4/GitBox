@@ -8,6 +8,7 @@ import { needVisible } from "../visible.ts";
 import type { Db } from "../../../db/index.ts";
 import { reader, refOf, veiled } from "./common.ts";
 import type { ItemGithubResponse } from "./shapes.ts";
+import { shownRef } from "../../../owners.ts";
 
 export async function get(db: Db, req: Req): Promise<ItemGithubResponse> {
   const number = Number(req.params.n);
@@ -16,7 +17,7 @@ export async function get(db: Db, req: Req): Promise<ItemGithubResponse> {
   await needVisible(db, req, item.repo);
   const [r, text] = await Promise.all([reader(db, req), loadItems(db, [item], "text")]);
   const row = text.get(refOf(item));
-  if (!row) throw new HttpError(404, `no item ${refOf(item)}`);
+  if (!row) throw new HttpError(404, `no item ${shownRef(item.repo, item.number)}`);
   if (veiled(r, item)) return { item, url: null, author: null, body: "", ci: null, ciLog: null, comments: [] };
   const pull = row.kind === "pr";
   const [comments, pr, runs, repo] = await Promise.all([

@@ -12,6 +12,7 @@ import { ErrorLine } from "../../ui/atoms/ErrorLine";
 import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { Block } from "../../ui/molecules/Block";
 import { cn } from "../../ui/cn";
+import { repoLabel } from "../../lib/links";
 
 const FRESHNESS: Record<CacheFreshness, [string, Tone]> = {
   current: ["Up to date", "ok"],
@@ -49,7 +50,7 @@ function RepoRow({ r }: { r: CacheRepo }) {
   return (
     <li className="border-t border-line px-4 py-2.5 first:border-t-0">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <span className="code text-sm font-semibold">{r.repo}</span>
+        <span className="code text-sm font-semibold">{repoLabel(r.repo)}</span>
         <Badge tone={tone}>{label}</Badge>
         {r.coverage !== "pipeline" && <Badge>{COVERAGE[r.coverage]}</Badge>}
       </div>

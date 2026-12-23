@@ -8,7 +8,7 @@ import { resetOwners, slugOf, UnknownOwnerError } from "../src/owners.ts";
 import { podPhase } from "../src/worker/pod.ts";
 import { SCRATCH } from "./scratch.ts";
 
-test("a pod resolves the task's repo from the owners in its task file, and fails without them", async () => {
+test("a pod resolves the task's repo from the slugs in its task file, else its owners, and fails without them", async () => {
   const dir = mkdtempSync(join(SCRATCH, "pod-owner-"));
   const tree = join(dir, "tree", "app-1");
   mkdirSync(tree, { recursive: true });
@@ -19,19 +19,24 @@ test("a pod resolves the task's repo from the owners in its task file, and fails
     urls.push(String(u));
     return u.hostname === "codeload.github.com" ? new Response(tgz) : new Response("", { status: 404 });
   }) as unknown as typeof fetch;
-  const run = async (owners: Record<string, string> | undefined) => {
-    const work = join(dir, owners ? "with" : "without");
+  const run = async (repos: { slugs?: Record<string, string>; owners?: Record<string, string> }, name: string) => {
+    const work = join(dir, name);
     mkdirSync(work, { recursive: true });
     const message = join(work, "message");
-    writeFileSync(join(work, "task.json"), JSON.stringify({ id: 1, repo: "designcraft", headSha: "a".repeat(40), baseSha: "b".repeat(40), sourceUrl: "https://codeload.github.com/acme/designcraft/tar.gz/x", steps: [], gateConfig: { workflow: "acme/shared/.github/workflows/gate.yml", checkouts: [] }, ...(owners ? { owners } : {}) }));
+    writeFileSync(join(work, "task.json"), JSON.stringify({ id: 1, repo: "designcraft", headSha: "a".repeat(40), baseSha: "b".repeat(40), sourceUrl: "https://codeload.github.com/acme/designcraft/tar.gz/x", steps: [], gateConfig: { workflow: "acme/shared/.github/workflows/gate.yml", checkouts: [] }, ...repos }));
     resetOwners();
     const rc = await podPhase("source", { AUTOCRAFT_POD_WORK: work, AUTOCRAFT_POD_MESSAGE: message }, fetchImpl);
     return { rc, report: JSON.parse(readFileSync(message, "utf8")) as { ok: boolean; summary?: string } };
   };
-  const ok = await run({ designcraft: "acme" });
+  const ok = await run({ owners: { designcraft: "acme" } }, "owners");
   assert.equal(ok.rc, 0, ok.report.summary ?? "");
   assert.ok(urls.some((u) => u.includes("/acme/designcraft/")), "the gate is read under the task's owner");
-  const bad = await run(undefined);
+  urls.length = 0;
+  const renamed = await run({ slugs: { designcraft: "acme/design-kit" }, owners: { designcraft: "acme" } }, "slugs");
+  assert.equal(renamed.rc, 0, renamed.report.summary ?? "");
+  const reads = urls.filter((u) => !u.startsWith("https://codeload.github.com/"));
+  assert.ok(reads.some((u) => u.includes("/acme/design-kit/")) && !reads.some((u) => u.includes("/acme/designcraft/")), "the gate is read under the repo's name on GitHub, not its key");
+  const bad = await run({}, "without");
   assert.equal(bad.rc, 1);
   assert.match(bad.report.summary ?? "", /owner unknown/);
   resetOwners();

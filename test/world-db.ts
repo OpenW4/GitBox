@@ -115,12 +115,12 @@ export async function world() {
     },
 
     // ---- tracked repo, operators, switch ----
-    /** The tracked repo "app" with its switch `on` (on unless false), an operator, and the global pipeline switch on. */
+    /** The tracked repo "app" with its switches of automatic work `on` (on unless false), an operator, and the global pipeline switch on. */
     async repo(on = true) {
       await db.prepare("INSERT OR IGNORE INTO tracked_repos (name, added_by, added_at, pipeline) VALUES ('app', ?, ?, 0)").run(OPERATOR, T0);
       await db.prepare("INSERT OR IGNORE INTO access (login, role) VALUES (?, 'operator')").run(OPERATOR);
       await db.prepare("INSERT OR IGNORE INTO whitelist_overrides (login, status, by, at, github_id) VALUES ('regular', 'allow', ?, ?, ?)").run(OPERATOR, T0, REGULAR_ID);
-      await setRepoSwitches(db, [{ repo: "app", on }], OPERATOR);
+      await setRepoSwitches(db, on ? [{ repo: "app", on }, { repo: "app", on, switch: "fix" }, { repo: "app", on, switch: "merge" }] : [{ repo: "app", on }], OPERATOR);
       return await w.pipeline(true);
     },
     /** The app identity, and the people who may act on the repo: write permission on it, read just now. */

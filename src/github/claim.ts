@@ -5,7 +5,7 @@
 import type { Querier } from "../mirror.ts";
 import type { Grant } from "./guard.ts";
 import { assignTo, unassignFrom, type AssignApplied, type Writer } from "./write.ts";
-import { ownerOf } from "../owners.ts";
+import { ghNameOf, ownerOf } from "../owners.ts";
 import { isRateLimited } from "./unsent.ts";
 import type { Db } from "../db/index.ts";
 import { isFenced } from "../db/fence.ts";
@@ -68,7 +68,7 @@ export async function claimForWork(w: Writer, g: Grant, q: Querier, repo: string
   try {
     const me = typeof who === "function" ? await who() : who;
     if (!me) return false;
-    const info = await (kind === "pr" ? pullRequestInfo(q, ownerOf(repo), repo, number) : issueInfo(q, ownerOf(repo), repo, number));
+    const info = await (kind === "pr" ? pullRequestInfo(q, ownerOf(repo), ghNameOf(repo), number) : issueInfo(q, ownerOf(repo), ghNameOf(repo), number));
     if (!info || await weAssigned(w.db, repo, number, me.login) || !(await claimItem(w, g, q, repo, number, info, me, details))) return false;
     log(`  ${repo}#${number}: assigned to ${me.login}`);
     return true;

@@ -266,3 +266,16 @@ both("workspace calls: a claim takes only the live lease's queued calls, refusal
   const stub = JSON.parse((await loadCallResult(db, shot!))!.result!) as { images: { bytes: number; sha256: string }[] };
   assert.equal(stub.images[0]!.bytes, 3);
 });
+
+both("workspace calls: a stuck call's failure writes the arguments cutArgs gives, for the calls it names only", async ({ db }) => {
+  await seedEnv(db);
+  const [w] = await requestWorkspaces(db, [req("a")], AT);
+  const row = (tool: string, args: string) => ({ workspace_id: w!, tool, args, state: "running", created_at: AT, run_id: null, n: null, result: null, started_at: AT, deadline_at: AT, finished_at: null });
+  const [setup, other] = await addWorkspaceCalls(db, [row("agent-setup", JSON.stringify({ patch: "x".repeat(5000) })), row("shell", '{"cmd":"ls"}')]);
+  const failed = await failStuckCalls(db, LATER, CALL_GRACE_MS, (tool) => (tool === "agent-setup" ? '{"patch":"cut"}' : null));
+  assert.deepEqual(failed, [setup, other]);
+  const rows = await loadToolCalls(db, w!, {});
+  assert.equal(rows.find((r) => r.id === setup)!.args, '{"patch":"cut"}');
+  assert.equal(rows.find((r) => r.id === other)!.args, '{"cmd":"ls"}');
+  assert.deepEqual(rows.map((r) => r.state), ["failed", "failed"]);
+});

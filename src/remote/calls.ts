@@ -2,7 +2,7 @@
 // heartbeats while it runs and submits the reply. The rows and their writers live in the runners module
 // (src/data/runners); this file holds the rules: the claim order, eligibility, the lease routes' checks and the caller's poll.
 import type { ItemRef } from "../../web/src/api/types.ts";
-import { allocation, callQueue, GivenBackError, ItemWithdrawnError, NoTakerError, stepOf, throwIfHalted, unitCalled, WaitLimitError } from "../agents/call.ts";
+import { allocation, callQueue, GivenBackError, ItemWithdrawnError, NoTakerError, RepoDisabledError, stepOf, throwIfHalted, unitCalled, WaitLimitError } from "../agents/call.ts";
 import { packPrompt } from "../agents/runs.ts";
 import { scrubError } from "../agents/text.ts";
 import type { Usage } from "../classify/run.ts";
@@ -14,7 +14,7 @@ import { joinParts, TASK_BUDGET_CLAUDE, taskBudgetOf, withoutTaskBudget, withTas
 import { TURN_LIMIT_SUBTYPE } from "./turn-limit.ts";
 import { scrub } from "../runner/scrub.ts";
 import { remoteToolRows } from "../agents/tools.ts";
-import { setting, SETTINGS } from "../data/control/index.ts";
+import { setting, SETTINGS, snapshotTrackedRepos } from "../data/control/index.ts";
 import { loadPublicNamesOf, pruneReviewStarts } from "../data/discord/index.ts";
 import { CALL_WAIT_LIMIT, onWake, wakeKey, wakeListening } from "../data/jobs/index.ts";
 import * as runners from "../data/runners/index.ts";
@@ -156,8 +156,17 @@ export const enqueueDomain = (promptId: string): string => runners.jobCallsDomai
  * resumed job (src/runner/resuming.ts) it adopts an equal call of the job's earlier run instead: the reply a Task Runner
  * sends, or sent during the restart, lands there.
  */
+/** Starts no model call for a tracked repo whose AutoCraft Enabled switch is off: its items' repos and the job's. */
+async function refuseDisabled(db: Db, items: readonly { repo: string }[], jobRepo: string | null): Promise<void> {
+  const repos = new Set([...items.map((i) => i.repo), ...(jobRepo ? [jobRepo] : [])]);
+  if (!repos.size) return;
+  const tracked = await snapshotTrackedRepos(db);
+  for (const r of repos) if (tracked.get(r)?.enabled === false) throw new RepoDisabledError(r);
+}
+
 export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()): Promise<number> {
   const s = stepOf(c.promptId), q = callQueue(c.promptId);
+  await refuseDisabled(db, c.items, q.repo);
   const { dataRepos, ...call } = c;
   const repos = c.promptId.startsWith("discord.") ? await privateRepos(db, [...c.items.map((i) => i.repo), ...(q.repo ? [q.repo] : []), ...(dataRepos ?? [])]) : undefined;
   const id = await runners.enqueueCall(db, { ...call, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo }, ...(repos && { repos }) }, nowMs);
@@ -170,8 +179,9 @@ export async function enqueueCall(db: Db, c: NewCall, nowMs: number = Date.now()
  * workspace and noted on task run `runId` in one write, under the job's calls domain and `locks`; refused, queuing nothing, while
  * the run's task does not run, the workspace is not live or another call holds it.
  */
-export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { runId: number; locks: readonly string[]; liveStates: readonly string[] }, nowMs: number = Date.now()): ReturnType<typeof runners.enqueueBoundCall> {
+export async function enqueueBoundCall(db: Db, c: Omit<NewCall, "level">, o: { runId: number; locks: readonly string[]; liveStates: readonly string[]; turnState?: string }, nowMs: number = Date.now()): ReturnType<typeof runners.enqueueBoundCall> {
   const s = stepOf(c.promptId), q = callQueue(c.promptId);
+  await refuseDisabled(db, c.items, q.repo);
   const { dataRepos: _, ...call } = c;
   const r = await runners.enqueueBoundCall(db, { ...call, job: { jobId: s.jobId, step: s.step, stage: s.stage, cls: q.cls, repo: q.repo } }, { ...o, locks: [runners.jobCallsDomain(s.jobId), ...o.locks] }, nowMs);
   if ("id" in r) unitCalled();
@@ -806,7 +816,7 @@ export async function bundleOf(db: Db, secret: string | undefined): Promise<Task
   const l = secret ? await runners.loadLeaseBundle(db, secret, Date.now()) : null;
   // A claim always records its harness.
   if (!l || l.harness === null) return null;
-  const { itemSession: _stored, workspaceTools: _enforced, ...b } = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
+  const { itemSession: _stored, workspaceTools: _enforced, writersOnly: _gated, ...b } = JSON.parse(l.bundle) as Omit<TaskBundle, "callId">;
   const room = l.lease.leaseTimeoutMs === null ? null : Math.floor(l.lease.leaseTimeoutMs / 1000);
   // The cut applies to the limit each helper runs to: the fixed one, and the cap of the progress limits.
   const cut = room === null ? {} : { timeoutSeconds: Math.min(b.timeoutSeconds, room), ...(b.capSeconds !== undefined && { capSeconds: Math.min(b.capSeconds, room) }) };
@@ -870,6 +880,67 @@ function usageOf(raw: unknown): { input: number; output: number; cacheRead: numb
   return { input: count(u.inputTokens), output: count(u.outputTokens), cacheRead: count(u.cacheReadTokens), cacheWrite: count(u.cacheWriteTokens) };
 }
 
+type Tokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
+/**
+ * A reply's usage as the `usage` column stores it. `session`: the harness session's totals as the helper reported them, kept on
+ * a follow-up stored as its own share, so the follow-up after it takes its share from them.
+ */
+export type StoredUsage = Tokens & { byModel?: Record<string, Tokens>; costUsd?: number; session?: Tokens & { byModel?: Record<string, Tokens>; costUsd?: number } };
+
+/**
+ * What a follow-up's own share is taken from (loadSessionBase): its parent's session and stored usage, the tokens and cost its
+ * earlier attempts counted on their runs, and the harness of its lease.
+ */
+export type SessionBase = { sessionId: string | null; usage: string | null; harness: string | null; earlier: Tokens; earlierCost: number };
+
+/**
+ * Which of a submit's figures are its harness session's totals, by what each harness reports. Claude: a reply's tokens when it
+ * reported them per model (the result's modelUsage; without it, the result's usage is the last call's), and its cost
+ * (total_cost_usd); a failure's tokens when it read a result (it names the result's `subtype`), not the tokens of a run it killed
+ * (the sum of that run's own messages), and no cost. Codex: tokens, done or failed, are the thread's total (turn.completed's usage;
+ * a failure without it reports none), and no cost.
+ */
+export function sessionTotals(harness: string | null, s: Submit): { tokens: boolean; cost: boolean } {
+  if (harness === "codex") return { tokens: true, cost: false };
+  if (harness !== "claude") return { tokens: false, cost: false };
+  if (s.ok === true) return { tokens: !!s.modelUsage && typeof s.modelUsage === "object", cost: typeof s.costUsd === "number" };
+  return { tokens: typeof s.subtype === "string", cost: false };
+}
+
+/**
+ * The usage of a follow-up as its own: a harness reports a resumed session's totals (the turns of the session's earlier calls
+ * included; `totals`, sessionTotals), so a follow-up of a parent (`base`) is stored as the increase over the session's totals
+ * before it: the parent's (its `session`, or its usage when it kept none) plus what the follow-up's own earlier attempts already
+ * counted on their runs. Its reported figures are kept as its `session`. Tokens and cost are each taken as totals only when
+ * `totals` says they are and every figure is at least the one before; a reply of another session (`sessionId`; a failure names
+ * none) is its own as it came.
+ */
+export function ownUsage(reported: Omit<StoredUsage, "session">, base: SessionBase | null, o: { sessionId?: string | null; reply: boolean; totals: { tokens: boolean; cost: boolean } }): StoredUsage {
+  if (!base?.usage || (o.reply && (o.sessionId == null || base.sessionId !== o.sessionId))) return reported;
+  const p = parseJson(base.usage) as Partial<StoredUsage> | null;
+  if (!p || typeof p !== "object") return reported;
+  const before = p.session ?? p;
+  const keys = ["input", "output", "cacheRead", "cacheWrite"] as const;
+  const less = (a: Tokens, b: Tokens): boolean => keys.some((k) => a[k] < b[k]);
+  const plus = (a: Tokens, b: Tokens): Tokens => ({ input: a.input + b.input, output: a.output + b.output, cacheRead: a.cacheRead + b.cacheRead, cacheWrite: a.cacheWrite + b.cacheWrite });
+  const minus = (a: Tokens, b: Tokens): Tokens => ({ input: a.input - b.input, output: a.output - b.output, cacheRead: a.cacheRead - b.cacheRead, cacheWrite: a.cacheWrite - b.cacheWrite });
+  const was = plus(storedTokens(before), base.earlier);
+  const wasByModel = Object.entries(before.byModel ?? {}).map(([m, u]) => [m, storedTokens(u)] as const);
+  const wasCost = typeof before.costUsd === "number" ? before.costUsd + base.earlierCost : null;
+  const tokens = o.totals.tokens && !less(reported, was) && wasByModel.every(([m, u]) => !reported.byModel || (reported.byModel[m] !== undefined && !less(reported.byModel[m]!, u)));
+  const cost = o.totals.cost && wasCost !== null && reported.costUsd !== undefined && reported.costUsd >= wasCost;
+  if (!tokens && !cost) return reported;
+  const byModel = !tokens ? reported.byModel : reported.byModel && Object.fromEntries(Object.entries(reported.byModel).flatMap(([m, u]) => {
+    const own = minus(u, wasByModel.find(([x]) => x === m)?.[1] ?? storedTokens({}));
+    return keys.some((k) => own[k] > 0) ? [[m, own]] : [];
+  }));
+  return {
+    ...(tokens ? minus(reported, was) : storedTokens(reported)), ...(byModel && Object.keys(byModel).length > 0 && { byModel }),
+    ...(reported.costUsd !== undefined && { costUsd: cost ? reported.costUsd - wasCost! : reported.costUsd }),
+    session: reported,
+  };
+}
+
 /** Tokens as stored in the `usage` column (usageOf's shape). */
 const storedTokens = (v: unknown): { input: number; output: number; cacheRead: number; cacheWrite: number } => {
   const u = (v ?? {}) as Record<string, unknown>;
@@ -891,7 +962,10 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
   if (!l) return await gone();
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new HttpError(400, "the body must be a Submit object");
   const s = raw as Submit;
-  const usage = usageOf((s as { usage?: unknown }).usage);
+  // A follow-up's tokens and cost are its own share of its harness session's totals (ownUsage), on every path below.
+  const base = l.parentId !== null ? await runners.loadSessionBase(db, l.parentId, l.id, l.runId) : null;
+  const reportedTokens = usageOf((s as { usage?: unknown }).usage);
+  const usage = reportedTokens && (s.ok === true ? reportedTokens : storedTokens(ownUsage(reportedTokens, base, { reply: false, totals: sessionTotals(base?.harness ?? null, s) })));
   const duration = count((s as { durationMs?: unknown }).durationMs);
   // Once the reply is recorded the helper sends the full session to ROUTES.transcript (helpers 1.5.0 and 1.5.1 sent it in
   // the submit); it is stored in the background, and a transcript that cannot be stored never fails the submit.
@@ -921,16 +995,17 @@ export async function submitCall(db: Db, secret: string | undefined, raw: unknow
       await keep("failed");
       return { accepted: false, reason: `the claim declared ${l.model} for this tier` };
     }
-    const byModel: Record<string, ReturnType<typeof usageOf>> = {};
+    const byModel: Record<string, Tokens> = {};
     const mu = (s as { modelUsage?: unknown }).modelUsage;
-    if (mu && typeof mu === "object" && !Array.isArray(mu)) for (const [m, u] of Object.entries(mu).slice(0, 20)) if (m.length <= 100 && usageOf(u)) byModel[m] = usageOf(u);
+    if (mu && typeof mu === "object" && !Array.isArray(mu)) for (const [m, u] of Object.entries(mu).slice(0, 20)) { const t = usageOf(u); if (m.length <= 100 && t) byModel[m] = t; }
     const turns = Number.isInteger(s.turns) && s.turns! >= 0 ? s.turns! : null;
     const sessionId = typeof s.sessionId === "string" && s.sessionId.length <= 200 ? s.sessionId : null;
     const costUsd = typeof s.costUsd === "number" && Number.isFinite(s.costUsd) && s.costUsd >= 0 ? s.costUsd : null;
     const tools = l.runId !== null ? remoteToolRows(rootless((s as { tools?: unknown }).tools, l.root)) : [];
+    const reported = { ...(usage ?? usageOf({})!), ...(Object.keys(byModel).length > 0 && { byModel }), ...(costUsd !== null && { costUsd }) };
     // The lease can end between the check above and this write (another process expired it): then the reply is not taken.
     const r = await runners.submitLease(db, l, {
-      reply: unrooted(s.text, l.root), model: s.model, usage: { ...(usage ?? usageOf({})), ...(Object.keys(byModel).length > 0 && { byModel }), ...(costUsd !== null && { costUsd }) },
+      reply: unrooted(s.text, l.root), model: s.model, usage: ownUsage(reported, base, { sessionId, reply: true, totals: sessionTotals(base?.harness ?? null, s) }),
       turns, sessionId, tools, durationMs: duration,
     }, nowMs);
     if (r.accepted) await keep("done");

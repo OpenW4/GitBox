@@ -4,6 +4,7 @@
 // empty home and the account's credentials: its credentials file, or with a
 // long-lived token only that token (no credentials file, so no refresh token). Network is
 // shared because the API needs it; everything else is a new namespace. The environment is the exact one in the returned `env`.
+import { ALLOCATED_KEY } from "../owners.ts";
 
 /** Where the checkout appears inside the sandbox: outside the working directory, so claude never loads its instruction files as project memory. */
 export const REPO_PATH = "/repo";
@@ -17,7 +18,9 @@ export const reposPath = (name: string): string => `${REPOS_ROOT}/${name}`;
 /** Where the generated agents file (src/sandbox/agents.ts) appears. */
 export const AGENTS_PATH = "/agents.json";
 /** A repository name that is safe as a mount point. */
-export const SHARED_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const SHARED_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+/** Whether a repo key is safe as the directory name of its shared checkout. */
+export const sharedName = (s: string): boolean => SHARED_NAME.test(s) || ALLOCATED_KEY.test(s);
 /** The empty working directory. */
 export const WORK_PATH = "/work";
 const HOME = "/home/sandbox";
@@ -61,7 +64,7 @@ export const BWRAP = "/usr/bin/bwrap";
  * can read in /proc/<pid>/cmdline; the long-lived token is only in `env`.
  */
 export function sandboxCommand(s: SandboxSpec): { cmd: string; args: string[]; env: Record<string, string> } {
-  for (const x of s.shared ?? []) if (!SHARED_NAME.test(x.name)) throw new Error(`unsafe repository name: ${x.name}`);
+  for (const x of s.shared ?? []) if (!sharedName(x.name)) throw new Error(`unsafe repository name: ${x.name}`);
   for (const m of s.extraMounts ?? []) if (!MOUNT_PATH.test(m.path) || m.path.includes("..")) throw new Error(`unsafe mount path: ${m.path}`);
   const env: [string, string][] = [
     ["HOME", HOME], ["CLAUDE_CONFIG_DIR", CONFIG], ["PATH", "/usr/bin"], ["LANG", "C.UTF-8"], ["DISABLE_AUTOUPDATER", "1"],

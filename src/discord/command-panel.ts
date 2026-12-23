@@ -1,23 +1,33 @@
 // The operators' control panel: one pinned bot message in each channel an operator flagged `command` (set with the Discord page,
 // `set_discord_channel` or `autocraft-server discord command-channel on|off`), edited in place. It lists the repos that need
-// attention (a merge break pulled, AutoCraft switched off, cars queued, open decisions) and the open decisions per maintainer.
-// A select picks an attention repo and a button finds any tracked repo by name; either opens an ephemeral control view for that
-// repo, with its break and its AutoCraft switch. The panel is staff-channel safe: counts, times, logins, reasons and repo names only,
+// attention (the merge train off, AutoCraft or its automatic reviews switched off, main branch red, cars in the merge queue, open
+// decisions), the 24 hour counts (merged PRs, cars in the merge queue, red main) and the open decisions per maintainer. A select picks
+// an attention repo and a button finds any tracked repo by name; either opens an ephemeral control view for that repo, with its
+// switches: AutoCraft Enabled, Automatic reviews, Automatic fixes, Automatic merges and Merge train. A repo with open decisions has an Open decisions
+// button: its list, where a decision is picked and moved to a person through reassignDecision (src/item/reassign.ts), the dashboard's rule.
+// The panel is staff-channel safe: counts, times, logins, reasons and repo names only,
 // never question text or item titles. It is kept current from the live topics that change with it (repos, steps, limits, queue),
 // and re-rendered in full every minute for what has no topic (open questions).
-import { loadRepoSwitches, loadTrackedRepos, loadTrips, pulledBy, pullBreak, resumeStage, setRepoSwitches, parseRepoName } from "../data/control/index.ts";
+import { loadRepoSwitches, loadTrackedRepos, mergeBreakerKey, loadTrips, pulledBy, setRepoSwitch, TRAIN_OFF_REASON } from "../data/control/index.ts";
+import { isRepoKey, keyOfWritten, shownRepo } from "../owners.ts";
+import { TRAIN_NAME } from "../core/scope.ts";
 import { loadCommandPanels, setCommandMessage } from "../data/discord/index.ts";
-import { mergeBreakerKey } from "../item/merge-breaker.ts";
 import type { TripRow } from "../data/control/types.ts";
-import { activeBatchCounts } from "../data/merge/index.ts";
-import { openDecisions, type DecisionLogin, type DecisionRepo } from "../data/item/index.ts";
+import { activeBatchCounts, countMergedSince } from "../data/merge/index.ts";
+import { loadMainCi } from "../data/mirror/index.ts";
+import { mainNowOf } from "../item/red-main.ts";
+import { loadLiveAccess } from "../data/access/index.ts";
+import { loadQuestion, openDecisions, openDecisionsOf, type DecisionLogin, type DecisionRepo, type OpenDecision } from "../data/item/index.ts";
 import type { Db } from "../db/index.ts";
+import { reassignCandidates, reassignDecision } from "../item/reassign.ts";
 import type { Interactions, Call } from "./interactions.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { MessageBody } from "./rest.ts";
-import { commandAccess, type Access } from "./command-access.ts";
-import type { PermissionFn } from "../remote/permission.ts";
+import { commandAccess, NO_ROLE, type Access } from "./command-access.ts";
+import { fitText, repoId, repoOfId } from "./repo-ids.ts";
+import { writeAccess, type PermissionFn } from "../remote/permission.ts";
 import { exclusive } from "../async-seq.ts";
+import { t } from "../i18n/index.ts";
 
 /** What the panel does to Discord: the same calls as the issue panel, plus a delete for a channel the flag left. */
 export type CommandRest = {
@@ -30,48 +40,76 @@ export type CommandRest = {
 /** A tracked repo's state, as the panel shows it. */
 export type RepoBoard = {
   repo: string;
+  /** The AutoCraft Enabled switch: off, AutoCraft starts and writes nothing in the repo. */
+  enabled: boolean;
+  enabledBy: string | null;
+  enabledAt: string | null;
+  /** The Review switch: off, AutoCraft does nothing on its own in the repo. */
   on: boolean;
+  /** The Fix and Merge switches (src/core/scope.ts SwitchName), off while Review is off. */
+  fix: boolean;
+  merge: boolean;
   switchedBy: string | null;
   switchedAt: string | null;
-  /** The merge break, while it is pulled (an expired one is not: the trip reader leaves it out). */
-  pulled: { reason: string; by: string | null; at: string; until: string | null } | null;
+  /** The Merge train while it is off (its merge break; an expired one is not: the trip reader leaves it out). `reason`: AutoCraft's own, or none for a flip of the switch. */
+  pulled: { reason: string | null; by: string | null; at: string; until: string | null } | null;
+  /** The cars of the merge queue still being worked on (merge batches): the queue's depth. */
   queue: number;
+  /** The pull requests the mirror shows merged in the last 24 hours. */
+  merged: number;
+  /** The default branch's stored head is red now (src/item/red-main.ts mainNowOf). */
+  redMain: boolean;
   decisions: DecisionRepo | null;
 };
 
 export type Board = { repos: RepoBoard[]; logins: DecisionLogin[]; decisionTotal: number };
 
-/** Discord's limits: a select holds 25 options, a message 2000 characters, a button's custom id 100. */
-const SELECT_MAX = 25, LOGINS_MAX = 10, CONTENT_MAX = 2000, CUSTOM_ID_MAX = 100, REASON_SHOWN = 80;
+/** Discord's limits: a select holds 25 options, an option's label 100 characters, a message 2000. */
+const SELECT_MAX = 25, LABEL_MAX = 100, LOGINS_MAX = 10, CONTENT_MAX = 2000, REASON_SHOWN = 80;
 
+const DAY_MS = 24 * 60 * 60 * 1000;
 const ms = (iso: string): number => Date.parse(iso);
 /** Discord's relative timestamp: "in 3 hours", "2 days ago". */
 const ago = (iso: string): string => `<t:${Math.floor(ms(iso) / 1000)}:R>`;
 
 /** The repos, their switches, merge breaks, queues and open decisions. 4 statements in one wave. */
-export async function loadBoard(db: Db): Promise<Board> {
-  const [tracked, switches, trips, queue, open] = await db.together(() => Promise.all([
+export async function loadBoard(db: Db, now = Date.now()): Promise<Board> {
+  const since = new Date(now - DAY_MS).toISOString();
+  const [tracked, switches, trips, queue, open, merged, heads] = await db.together(() => Promise.all([
     loadTrackedRepos(db), loadRepoSwitches(db, "all"), loadTrips(db, { active: true }), activeBatchCounts(db), openDecisions(db),
+    countMergedSince(db, since), loadMainCi(db),
   ]));
   const repos = [...tracked.keys()].sort().map((repo): RepoBoard => {
     const sw = switches.get(repo);
     const trip: TripRow | undefined = trips.get(mergeBreakerKey(repo));
     return {
       repo,
+      enabled: sw?.switches.enabled.on ?? false,
+      enabledBy: sw?.switches.enabled.by ?? null,
+      enabledAt: sw?.switches.enabled.at ?? null,
       on: sw?.on ?? false,
+      fix: sw?.switches.fix.on ?? false,
+      merge: sw?.switches.merge.on ?? false,
       switchedBy: sw?.by ?? null,
       switchedAt: sw?.at ?? null,
-      pulled: trip ? { reason: trip.reason, by: pulledBy(trip), at: trip.trippedAt, until: trip.expiresAt } : null,
+      pulled: trip ? { reason: trip.reason === TRAIN_OFF_REASON ? null : trip.reason, by: pulledBy(trip), at: trip.trippedAt, until: trip.expiresAt } : null,
       queue: queue.get(repo) ?? 0,
+      merged: merged.get(repo) ?? 0,
+      redMain: mainNowOf(heads.get(repo) ?? [], now)?.red === true,
       decisions: open.repos.get(repo) ?? null,
     };
   });
   return { repos, logins: open.logins, decisionTotal: open.total };
 }
 
-/** How urgent a repo is for the panel: a pulled break, then a switched-off repo, then open decisions, then queued cars. */
-const severity = (r: RepoBoard): number => (r.pulled ? 0 : !r.on ? 1 : r.decisions ? 2 : 3);
-export const needsAttention = (r: RepoBoard): boolean => !!r.pulled || !r.on || !!r.decisions || r.queue > 0;
+/** The queue's depth in words: "1 car in merge queue", "3 cars in merge queue". */
+const queuedOf = (n: number): string => (n === 1 ? t("{n} car in merge queue", { n }) : t("{n} cars in merge queue", { n }));
+/** The count of repos whose main branch is red, in words. */
+const redOf = (n: number): string => (n === 1 ? t("main branch red in {n} repo", { n }) : t("main branch red in {n} repos", { n }));
+
+/** How urgent a repo is for the panel: AutoCraft off, then any other switch off that stops work, then open decisions, then queued cars. */
+const severity = (r: RepoBoard): number => (!r.enabled ? 0 : r.pulled || !r.on ? 1 : r.redMain || r.decisions ? 2 : 3);
+export const needsAttention = (r: RepoBoard): boolean => !!r.pulled || !r.enabled || !r.on || r.redMain || !!r.decisions || r.queue > 0;
 
 /** The attention repos, most urgent first; within a severity, the oldest open decision first. */
 export function attentionOf(board: Board): RepoBoard[] {
@@ -84,19 +122,25 @@ export function attentionOf(board: Board): RepoBoard[] {
 /** A reason as one short line of text, with markdown characters escaped. */
 const reasonText = (s: string): string => s.replace(/\s+/g, " ").trim().slice(0, REASON_SHOWN).replace(/[\\`*_~|<>[\]()@#]/g, (c) => `\\${c}`);
 
+/** The Merge train off, as the panel says it: "Merge train off by mira 2 hours ago", with AutoCraft's own reason and an end when it has them. */
+const trainLine = (p: NonNullable<RepoBoard["pulled"]>): string =>
+  `${TRAIN_NAME} off by ${p.by ?? "AutoCraft"} ${ago(p.at)}${p.until ? `, until ${ago(p.until)}` : ""}${p.reason ? `: "${reasonText(p.reason)}"` : ""}`;
+
 /** One repo's line for the panel: what needs attention, in short. */
 function repoLine(r: RepoBoard): string {
   const parts: string[] = [];
-  if (r.pulled) parts.push(`break pulled by ${r.pulled.by ?? "the pipeline"}${r.pulled.until ? `, until ${ago(r.pulled.until)}` : ", until released"}: "${reasonText(r.pulled.reason)}"`);
-  if (!r.on) parts.push(`AutoCraft off${r.switchedBy ? ` by ${r.switchedBy}` : ""}${r.switchedAt ? ` ${ago(r.switchedAt)}` : ""}`);
-  if (r.queue) parts.push(`${r.queue} queued`);
+  if (!r.enabled) parts.push(`AutoCraft off${r.enabledBy ? ` by ${r.enabledBy}` : ""}${r.enabledAt ? ` ${ago(r.enabledAt)}` : ""}`);
+  if (r.pulled) parts.push(trainLine(r.pulled));
+  else if (!r.on) parts.push(`${t("automatic reviews off")}${r.switchedBy ? ` by ${r.switchedBy}` : ""}${r.switchedAt ? ` ${ago(r.switchedAt)}` : ""}`);
+  if (r.redMain) parts.push(t("main branch red"));
+  if (r.queue) parts.push(queuedOf(r.queue));
   if (r.decisions) parts.push(`${r.decisions.count} open decision${r.decisions.count === 1 ? "" : "s"}, oldest ${ago(r.decisions.oldestAt)}`);
-  return `- \`${r.repo}\`: ${parts.join(" · ")}`;
+  return `- \`${shownRepo(r.repo)}\`: ${parts.join(" · ")}`;
 }
 
 /** The select's description for a repo: a short summary Discord shows under its name (100 characters at most). */
 function summaryOf(r: RepoBoard): string {
-  const parts = [r.pulled ? "break pulled" : null, !r.on ? "AutoCraft off" : null, r.queue ? `${r.queue} queued` : null, r.decisions ? `${r.decisions.count} decisions` : null];
+  const parts = [!r.enabled ? "AutoCraft off" : null, r.pulled ? `${TRAIN_NAME.toLowerCase()} off` : null, r.enabled && !r.on ? t("automatic reviews off") : null, r.redMain ? t("main branch red") : null, r.queue ? queuedOf(r.queue) : null, r.decisions ? `${r.decisions.count} decisions` : null];
   return parts.filter((p): p is string => p !== null).join(", ").slice(0, 100);
 }
 
@@ -105,6 +149,9 @@ export function renderPanel(board: Board): MessageBody {
   const attention = attentionOf(board);
   const quiet = board.repos.length - attention.length;
   const lines: string[] = ["**AutoCraft control panel**"];
+  // The totals over every tracked repo; each repo's own numbers are in its control view.
+  const merged = board.repos.reduce((n, r) => n + r.merged, 0), cars = board.repos.reduce((n, r) => n + r.queue, 0), red = board.repos.filter((r) => r.redMain).length;
+  lines.push(t("Last 24 hours: {merged} merged · {queued} · {red}", { merged, queued: queuedOf(cars), red: redOf(red) }));
   lines.push(attention.length
     ? `**${attention.length} repo${attention.length === 1 ? "" : "s"} need${attention.length === 1 ? "s" : ""} attention**${quiet ? `, ${quiet} other${quiet === 1 ? "" : "s"} have nothing to report` : ""}`
     : `Nothing needs attention: ${board.repos.length} tracked repo${board.repos.length === 1 ? "" : "s"} with nothing to report.`);
@@ -125,13 +172,13 @@ export function renderPanel(board: Board): MessageBody {
   text += repoOverflow(attention.length - kept) + decisionsHeader;
   let shownLogins = 0;
   for (const g of logins) {
-    const row = `\n- ${g.login}: ${g.count}, oldest ${ago(g.oldestAt)}, ${g.kinds.join(", ")}; ${g.repos.map((r) => `\`${r}\``).join(", ")}`;
+    const row = `\n- ${g.login}: ${g.count}, oldest ${ago(g.oldestAt)}, ${g.kinds.join(", ")}; ${g.repos.map((r) => `\`${shownRepo(r)}\``).join(", ")}`;
     if (shownLogins >= LOGINS_MAX || text.length + row.length + loginOverflow(logins.length - shownLogins - 1).length > CONTENT_MAX) break;
     text += row;
     shownLogins++;
   }
   text += loginOverflow(logins.length - shownLogins);
-  const options = attention.filter((r) => r.repo.length <= 100).slice(0, SELECT_MAX).map((r) => ({ label: r.repo, value: r.repo, description: summaryOf(r) || undefined }));
+  const options = attention.slice(0, SELECT_MAX).map((r) => ({ label: fitText(shownRepo(r.repo), LABEL_MAX), value: repoId(r.repo), description: summaryOf(r) || undefined }));
   const components: unknown[] = [];
   if (options.length) components.push({ type: 1, components: [{ type: 3, custom_id: "cpanel:pick", placeholder: "Choose a repo", min_values: 1, max_values: 1, options }] });
   components.push({ type: 1, components: [button("Find a repo", "cpanel:find", 2)] });
@@ -143,30 +190,94 @@ const button = (label: string, custom_id: string, style: 1 | 2 | 3 | 4) => ({ ty
 /** The ephemeral control view for one repo: its state and its buttons. `notice`: what the last action did, or why it did not. */
 export function renderRepoView(board: Board, repo: string, notice?: string): MessageBody {
   const r = board.repos.find((x) => x.repo === repo);
-  if (!r) return { content: `${repo} is not a tracked repo.`, allowed_mentions: { parse: [] }, components: [] };
-  const lines = [`**\`${r.repo}\`**`];
-  lines.push(r.on
-    ? `AutoCraft: on${r.switchedBy ? `, switched on by ${r.switchedBy}` : ""}${r.switchedAt ? `, ${ago(r.switchedAt)}` : ""}`
-    : `AutoCraft: off${r.switchedBy ? `, switched off by ${r.switchedBy}` : ""}${r.switchedAt ? `, ${ago(r.switchedAt)}` : ""}`);
-  lines.push(r.pulled
-    ? `Merge break: pulled by ${r.pulled.by ?? "the pipeline"}, ${ago(r.pulled.at)}, ${r.pulled.until ? `until ${ago(r.pulled.until)}` : "until released"}. Reason: "${reasonText(r.pulled.reason)}"`
-    : "Merge break: not pulled");
-  lines.push(`Queue: ${r.queue} car${r.queue === 1 ? "" : "s"} being worked on`);
+  if (!r) return { content: `${shownRepo(repo)} is not a tracked repo.`, allowed_mentions: { parse: [] }, components: [] };
+  const lines = [`**\`${shownRepo(r.repo)}\`**`];
+  const flipped = (on: boolean, by: string | null, at: string | null) => `${on ? "on" : "off"}${by ? `, switched ${on ? "on" : "off"} by ${by}` : ""}${at ? `, ${ago(at)}` : ""}`;
+  lines.push(`AutoCraft: ${flipped(r.enabled, r.enabledBy, r.enabledAt)}`);
+  lines.push(t("*Off: AutoCraft starts and writes nothing in this repo, and requests from people do not run either.*"));
+  lines.push(`${t("Automatic reviews")}: ${flipped(r.on, r.switchedBy, r.switchedAt)}`);
+  lines.push(t("*AutoCraft chooses the items it reviews and triages new issues itself only while this is on. Reviews people ask for still run.*"));
+  if (r.on) {
+    lines.push(`${t("Automatic fixes")}: ${r.fix ? "on" : "off"} · ${t("Automatic merges")}: ${r.merge ? "on" : "off"}`);
+    lines.push(t("*Automatic fixes and merges are AutoCraft's own pushes and merges on the work it chooses itself. Ones people ask for still run.*"));
+  }
+  lines.push(r.pulled ? trainLine(r.pulled) : `${TRAIN_NAME}: on`);
+  lines.push(t("*{train} is the repo's whole merge queue. Off: no merge lands in this repo, whoever asks, app manager included.*", { train: TRAIN_NAME }));
+  lines.push(r.queue === 1 ? t("Merge queue: {n} car being worked on", { n: r.queue }) : t("Merge queue: {n} cars being worked on", { n: r.queue }));
+  lines.push(t("Merged in the last 24 hours: {n}", { n: r.merged }));
+  lines.push(r.redMain ? t("Main branch: red") : t("Main branch: not red"));
   lines.push(r.decisions
     ? `Open decisions: ${r.decisions.count}, oldest ${ago(r.decisions.oldestAt)}, ${r.decisions.kinds.join(", ")}`
     : "Open decisions: none");
   if (notice) lines.push("", notice);
-  const buttons: unknown[] = [];
-  const pull = `cpanel:pull:${repo}`, release = `cpanel:release:${repo}`;
-  const toggle = `cpanel:switch:${repo}:${r.on ? "off" : "on"}`, refresh = `cpanel:view:${repo}`;
-  if ([pull, release, toggle, refresh].every((id) => id.length <= CUSTOM_ID_MAX)) {
-    buttons.push(
-      ...(r.pulled ? [button("Release break", release, 3), button("Replace break", pull, 4)] : [button("Pull break", pull, 4)]),
-      button(r.on ? "Turn AutoCraft off" : "Turn AutoCraft on", toggle, r.on ? 4 : 3),
-      button("Refresh", refresh, 2),
-    );
-  } else lines.push("This repo's name is too long for the buttons here; use the dashboard.");
-  return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: buttons.length ? [{ type: 1, components: buttons }] : [] };
+  // The custom ids carry repoId, which fits Discord's 100 characters whatever the repo's name.
+  const id = repoId(repo);
+  const toggle = `cpanel:switch:${id}:${r.enabled ? "off" : "on"}`, refresh = `cpanel:view:${id}`;
+  // The decisions button only where the repo has one: its list, and reassigning a decision from it.
+  const decisions = r.decisions ? [button(t("Open decisions"), `cpanel:decisions:${id}`, 1)] : [];
+  const buttons = [button(r.enabled ? "Turn AutoCraft off" : "Turn AutoCraft on", toggle, r.enabled ? 4 : 3), ...decisions, button("Refresh", refresh, 2)];
+  // The other switches on a row of their own, Fix and Merge while Review is on.
+  const flip = (name: string, on: boolean) => `cpanel:switch:${id}:${name}:${on ? "off" : "on"}`;
+  const turn = (label: string, name: string, on: boolean) => button(on ? t("Turn {what} off", { what: label }) : t("Turn {what} on", { what: label }), flip(name, on), on ? 4 : 3);
+  const train = !r.pulled;
+  const gates = [turn(t("automatic reviews"), "review", r.on), ...(r.on ? [turn(t("automatic fixes"), "fix", r.fix), turn(t("automatic merges"), "merge", r.merge)] : []), turn(t("merge train"), "train", train)];
+  const rows = [buttons, gates].filter((b) => b.length).map((components) => ({ type: 1, components }));
+  return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
+}
+
+/** A select holds 25 options, so a longer list of decisions or people is shown a page at a time. */
+const PAGE = SELECT_MAX;
+const pageCount = (n: number): number => Math.max(1, Math.ceil(n / PAGE));
+const pageOf = (page: number, n: number): number => Math.min(Math.max(0, Math.floor(page) || 0), pageCount(n) - 1);
+
+/** Previous and next buttons for a paged list (none on a single page); `to(p)` is the custom id that shows page p. */
+const pager = (page: number, pages: number, to: (p: number) => string): unknown[] => [
+  ...(page > 0 ? [button(t("Previous"), to(page - 1), 2)] : []),
+  ...(page < pages - 1 ? [button(t("Next"), to(page + 1), 2)] : []),
+];
+
+/** The open decisions of a repo, for the ephemeral decisions view: a select to pick one, paged. Only counts, times, numbers and logins. */
+export function renderDecisions(repo: string, list: OpenDecision[], page: number, notice?: string): MessageBody {
+  const id = repoId(repo);
+  const p = pageOf(page, list.length), pages = pageCount(list.length);
+  const lines = [`**\`${shownRepo(repo)}\`**`];
+  if (!list.length) lines.push(t("No open decisions."));
+  else {
+    lines.push(t("Open decisions: {count}, oldest {age}. Pick one to reassign it.", { count: list.length, age: ago(list[0]!.askedAt) }));
+    if (pages > 1) lines.push(t("Page {page} of {pages}.", { page: p + 1, pages }));
+  }
+  if (notice) lines.push("", notice);
+  const shown = list.slice(p * PAGE, p * PAGE + PAGE);
+  const rows: unknown[] = [];
+  if (shown.length) {
+    const options = shown.map((d) => ({
+      label: fitText(t("#{n} {kind}", { n: d.number, kind: d.kind }), LABEL_MAX),
+      value: String(d.id),
+      description: fitText(t("with {logins}, asked {date}", { logins: d.inbox.join(", ") || t("no one"), date: d.askedAt.slice(0, 10) }), LABEL_MAX),
+    }));
+    rows.push({ type: 1, components: [{ type: 3, custom_id: `cpanel:decide:${id}`, placeholder: t("Choose a decision"), min_values: 1, max_values: 1, options }] });
+  }
+  rows.push({ type: 1, components: [...pager(p, pages, (x) => `cpanel:decisions:${id}:${x}`), button(t("Back"), `cpanel:view:${id}`, 2)] });
+  return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
+}
+
+/** The ephemeral reassign view of one open decision: the people it may move to, a page at a time, and a select to pick one. */
+export function renderReassign(repo: string, q: { id: number; item: { number: number }; kind: string; inbox: string[] }, candidates: string[], page: number, notice?: string): MessageBody {
+  const id = repoId(repo);
+  const p = pageOf(page, candidates.length), pages = pageCount(candidates.length);
+  const ref = `${shownRepo(repo)}#${q.item.number}`;
+  const lines = [t("Move the decision on {ref} ({kind}), now with {logins}, to:", { ref, kind: q.kind, logins: q.inbox.join(", ") || t("no one") })];
+  if (!candidates.length) lines.push(t("No one else may take it: a person needs write access to the repository and a role above viewer."));
+  else if (pages > 1) lines.push(t("Page {page} of {pages}.", { page: p + 1, pages }));
+  if (notice) lines.push("", notice);
+  const shown = candidates.slice(p * PAGE, p * PAGE + PAGE);
+  const rows: unknown[] = [];
+  if (shown.length) {
+    const options = shown.map((login) => ({ label: fitText(login, LABEL_MAX), value: login }));
+    rows.push({ type: 1, components: [{ type: 3, custom_id: `cpanel:move:${id}:${q.id}`, placeholder: t("Choose a person"), min_values: 1, max_values: 1, options }] });
+  }
+  rows.push({ type: 1, components: [...pager(p, pages, (x) => `cpanel:to:${id}:${q.id}:${x}`), button(t("Back"), `cpanel:decisions:${id}`, 2)] });
+  return { content: lines.join("\n"), allowed_mentions: { parse: [] }, components: rows };
 }
 
 // The watcher and interaction handlers share one Discord client/database in this process. Serialize the read/create/write pass
@@ -260,32 +371,79 @@ export function watchCommandPanels(db: Db, rest: CommandRest, log: (l: string) =
   signal.addEventListener("abort", () => clearInterval(timer), { once: true });
 }
 
-/** How long a pulled break lasts, by the choice in its modal; null: until released. */
-export const DURATIONS: Record<string, { label: string; ms: number | null }> = {
-  "1h": { label: "1 hour", ms: 3_600_000 },
-  "4h": { label: "4 hours", ms: 4 * 3_600_000 },
-  "24h": { label: "24 hours", ms: 24 * 3_600_000 },
-  until: { label: "Until released", ms: null },
-};
-
-const REASON_MAX = 200;
+/** A repo as a person types it: `owner/name`, or a bare name of the home owner's (keyOfWritten). */
+const WRITTEN_REPO = /^(?:[A-Za-z0-9-]{1,39}\/)?[A-Za-z0-9._-]{1,100}$/;
 
 export type PanelDeps = { db: Db; keys: DiscordKeys; rest: CommandRest; log: (l: string) => void; permission?: PermissionFn };
 
-/** Shows the view of a tracked repo to a code-linked operator or maintainer after acknowledging the interaction. */
-async function openView(call: Call, d: PanelDeps, repo: string): Promise<void> {
+/**
+ * Shows the view of a tracked repo to a code-linked operator or maintainer after acknowledging the interaction. `written`: the
+ * repo as the person typed it, for the answer when it names no tracked repo.
+ */
+async function openView(call: Call, d: PanelDeps, repo: string, written = shownRepo(repo)): Promise<void> {
   const who = await commandAccess(d.db, d.keys, call.userId, null, d.permission);
   if (!who.ok) return void await call.edit({ content: who.why });
-  const tracked = parseRepoName(repo) !== null && (await loadTrackedRepos(d.db, [repo])).has(repo);
-  if (!tracked) return void await call.edit({ content: `${repo} is not a tracked repo.` });
+  const tracked = isRepoKey(repo) && (await loadTrackedRepos(d.db, [repo])).has(repo);
+  if (!tracked) return void await call.edit({ content: `${written} is not a tracked repo.` });
   await call.edit(renderRepoView(await loadBoard(d.db), repo));
 }
+
+/** The tracked repo a component's repoId names; null when it names none now. */
+async function repoOf(d: PanelDeps, id: string): Promise<string | null> {
+  return id.startsWith("~") ? repoOfId(id, (await loadTrackedRepos(d.db)).keys()) : id;
+}
+
+/** The answer to a component whose repo is no longer tracked. */
+const GONE = "That repo is no longer tracked.";
 
 /** Runs an action on a repo for the sender, with the full permission check after acknowledging the interaction. */
 async function acting(call: Call, d: PanelDeps, repo: string): Promise<Access> {
   const a = await commandAccess(d.db, d.keys, call.userId, repo, d.permission);
   if (!a.ok) await call.edit({ content: a.why });
   return a;
+}
+
+/** The open decisions of a tracked repo, for the code-linked operator or maintainer with live write access on it (the rule of every later step). */
+async function openDecisionsView(call: Call, d: PanelDeps, repo: string, page: number): Promise<void> {
+  const tracked = isRepoKey(repo) && (await loadTrackedRepos(d.db, [repo])).has(repo);
+  if (!tracked) {
+    // Link and role first, so an unlinked or role-less sender gets that refusal rather than learning the repo's state.
+    const who = await commandAccess(d.db, d.keys, call.userId, null, d.permission);
+    return void await call.edit({ content: who.ok ? GONE : who.why });
+  }
+  if (!(await acting(call, d, repo)).ok) return;
+  await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), page));
+}
+
+/** The people an open decision of `repo` may move to, and the view that picks one. A decision no longer open goes back to its list. */
+async function showReassign(call: Call, d: PanelDeps, repo: string, qid: number, page: number, notice?: string): Promise<void> {
+  const q = Number.isInteger(qid) ? await loadQuestion(d.db, qid) : null;
+  if (!q || q.item.repo !== repo || q.state !== "open") {
+    return void await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), 0, t("That decision is no longer open.")));
+  }
+  // The one it is with already is not offered: a move to them alone is refused as the same.
+  const sole = q.inbox.length === 1 ? q.inbox[0]!.toLowerCase() : null;
+  const people = (await reassignCandidates(d.db, repo)).filter((l) => l.toLowerCase() !== sole);
+  await call.edit(renderReassign(repo, q, people, page, notice));
+}
+
+/**
+ * Moves an open decision of `repo` to `to`, for `login`, a code-linked operator or maintainer whose write access the caller checked.
+ * The same reassignDecision as the dashboard and the MCP tool: its rule, refusals and audit. The decisions view shows the outcome.
+ */
+async function moveDecision(call: Call, d: PanelDeps, repo: string, qid: number, login: string, to: string): Promise<void> {
+  const q = Number.isInteger(qid) ? await loadQuestion(d.db, qid) : null;
+  if (!q || q.item.repo !== repo) return void await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), 0, t("That decision is no longer open.")));
+  if (!to.trim()) return void await showReassign(call, d, repo, q.id, 0, t("Choose a person to move it to."));
+  const role = (await loadLiveAccess(d.db, [login])).get(login.toLowerCase())?.role;
+  if (!role) return void await call.edit({ content: NO_ROLE });
+  const r = await reassignDecision(d.db, {
+    item: q.item, questionId: q.id, to: to.trim(), at: new Date().toISOString(),
+    by: { login, role, canWrite: writeAccess(d.db, login, d.permission).canWrite },
+  });
+  // The board counts take the move: the shared panel is refreshed, as after a switch.
+  if (r.ok) void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
+  await call.edit(renderDecisions(repo, await openDecisionsOf(d.db, repo), 0, r.line));
 }
 
 /** The control panel's components: the pinned panel's select and find button, the view's buttons, and the modals. */
@@ -296,10 +454,11 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
     const rest = parts.slice(2).join(":");
     switch (action) {
       case "pick": {
-        const repo = call.values()[0];
+        const id = call.values()[0];
         await call.defer();
+        const repo = id ? await repoOf(d, id) : null;
         if (repo) await openView(call, d, repo);
-        else await call.edit({ content: "Choose a repo." });
+        else await call.edit({ content: id ? GONE : "Choose a repo." });
         return;
       }
       case "find":
@@ -309,72 +468,70 @@ export function installCommandPanel(ix: Interactions, d: PanelDeps): void {
         });
       case "findform": {
         const repo = (call.fields().repo ?? "").trim();
-        if (!parseRepoName(repo)) return void await call.reply({ content: "Type a repo name: the letters, digits, dots, dashes and underscores of a tracked repo." });
+        if (!WRITTEN_REPO.test(repo)) return void await call.reply({ content: "Type a repo name: the letters, digits, dots, dashes and underscores of a tracked repo, as owner/name for another owner than the home owner." });
         await call.defer();
-        return await openView(call, d, repo);
+        return await openView(call, d, keyOfWritten(repo), repo);
       }
-      case "view":
+      case "view": {
         await call.ack();
-        return await openView(call, d, rest);
-      case "pull": {
-        // Opening a modal must be the first response. Do not wait on GitHub until it is submitted.
-        const who = await commandAccess(d.db, d.keys, call.userId, null);
-        if (!who.ok) return void await call.reply({ content: who.why });
-        return void await call.showModal({
-          custom_id: `cpanel:pullform:${rest}`, title: "Pull or replace the merge break",
-          components: [
-            { type: 18, label: "Reason", description: "Shown in the panel and the audit log.", component: { type: 4, custom_id: "reason", style: 2, min_length: 1, max_length: REASON_MAX, required: true } },
-            { type: 18, label: "How long", component: { type: 3, custom_id: "duration", required: true, options: Object.entries(DURATIONS).map(([value, o]) => ({ label: o.label, value, default: value === "until" })) } },
-          ],
-        });
-      }
-      case "pullform": {
-        const f = call.fields();
-        const reason = (f.reason ?? "").trim();
-        const choice = DURATIONS[f.duration ?? ""];
-        if (!reason || reason.length > REASON_MAX) return void await call.reply({ content: `Give a reason of 1 to ${REASON_MAX} characters.` });
-        if (!choice) return void await call.reply({ content: "Choose how long the break lasts." });
-        await call.defer();
-        const a = await acting(call, d, rest);
-        if (!a.ok) return;
-        const expiresAt = choice.ms === null ? null : new Date(Date.now() + choice.ms).toISOString();
-        const { replaced } = await pullBreak(d.db, mergeBreakerKey(rest), { reason, by: a.login, expiresAt, via: "discord" });
-        await call.edit(renderRepoView(await loadBoard(d.db), rest, `Break pulled ${choice.ms === null ? "until released" : `for ${choice.label}`}${replaced ? " (it replaces the break already pulled)" : ""}.`));
-        void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
-        return;
-      }
-      case "release": {
-        await call.ack();
-        const a = await acting(call, d, rest);
-        if (!a.ok) return;
-        let notice: string;
-        try {
-          await resumeStage(d.db, mergeBreakerKey(rest), a.login);
-          notice = "Break released.";
-        } catch (e) {
-          notice = (e as Error).message;
-        }
-        await call.edit(renderRepoView(await loadBoard(d.db), rest, notice));
-        void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
-        return;
+        const repo = await repoOf(d, rest);
+        return void await (repo ? openView(call, d, repo) : call.edit({ content: GONE }));
       }
       case "switch": {
-        const m = /^(.+):(on|off)$/.exec(rest);
+        // `<repo>:<on|off>` flips AutoCraft Enabled, `<repo>:<review|fix|merge|train>:<on|off>` that switch; a repoId has no colon.
+        const m = /^([^:]+)(?::(review|fix|merge|train))?:(on|off)$/.exec(rest);
         if (!m) return;
-        const repo = m[1]!, on = m[2] === "on";
+        const which = (m[2] ?? "enabled") as "enabled" | "review" | "fix" | "merge" | "train", on = m[3] === "on";
+        const what = which === "enabled" ? "AutoCraft" : which === "train" ? t("The merge train") : which === "review" ? t("Automatic reviews") : which === "fix" ? t("Automatic fixes") : t("Automatic merges");
+        const one = which === "enabled" || which === "train";
+        const are = one ? "is" : "are", were = one ? "was" : "were";
         await call.ack();
+        const repo = await repoOf(d, m[1]!);
+        if (!repo) return void await call.edit({ content: GONE });
         const a = await acting(call, d, repo);
         if (!a.ok) return;
         let notice: string;
         try {
-          const { changed } = await setRepoSwitches(d.db, [{ repo, on }], a.login);
-          notice = changed.length ? `AutoCraft is ${on ? "on" : "off"} for ${repo}.` : `AutoCraft was already ${on ? "on" : "off"} for ${repo}.`;
+          const changed = await setRepoSwitch(d.db, repo, which, on, a.login);
+          notice = changed ? `${what} ${are} ${on ? "on" : "off"} for ${shownRepo(repo)}.` : `${what} ${were} already ${on ? "on" : "off"} for ${shownRepo(repo)}.`;
         } catch (e) {
           notice = (e as Error).message;
         }
         await call.edit(renderRepoView(await loadBoard(d.db), repo, notice));
         void ensureCommandPanels(d.db, d.rest, d.log).catch((e: Error) => d.log(`discord: control panel refresh failed: ${e.message}`));
         return;
+      }
+      // Decisions: `<repo>[:<page>]` lists a repo's open decisions; `decide` picks one (its repo id in the custom id, its id as the value);
+      // `to` pages the people it may move to, `<repo>:<decision>:<page>`; `move` moves it to the person picked, `<repo>:<decision>`.
+      case "decisions": {
+        await call.ack();
+        const [id, page] = rest.split(":");
+        const repo = await repoOf(d, id ?? "");
+        return void await (repo ? openDecisionsView(call, d, repo, Number(page ?? 0)) : call.edit({ content: GONE }));
+      }
+      case "decide": {
+        await call.ack();
+        const repo = await repoOf(d, rest);
+        if (!repo) return void await call.edit({ content: GONE });
+        if (!(await acting(call, d, repo)).ok) return;
+        return void await showReassign(call, d, repo, Number(call.values()[0]), 0);
+      }
+      case "to": {
+        await call.ack();
+        const [id, qid, page] = rest.split(":");
+        const repo = await repoOf(d, id ?? "");
+        if (!repo) return void await call.edit({ content: GONE });
+        if (!(await acting(call, d, repo)).ok) return;
+        return void await showReassign(call, d, repo, Number(qid), Number(page ?? 0));
+      }
+      case "move": {
+        await call.ack();
+        const [id, qid] = rest.split(":");
+        const repo = await repoOf(d, id ?? "");
+        if (!repo) return void await call.edit({ content: GONE });
+        const a = await acting(call, d, repo);
+        if (!a.ok) return;
+        return void await moveDecision(call, d, repo, Number(qid), a.login, call.values()[0] ?? "");
       }
       default:
         return;

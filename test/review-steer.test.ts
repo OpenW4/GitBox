@@ -36,7 +36,7 @@ after(async () => {
 const A = "a".repeat(40), B = "b".repeat(40);
 const item = { repo: "photocraft", number: 7 };
 const now = new Date().toISOString();
-await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
+await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
 await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "pr", state: "OPEN", title: "Export loses quality", body: "b", author: "alice", created_at: now, updated_at: now }));
 await addLogin(db, "cli", "bob", "maintainer", null);
 const caller: Caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" };
@@ -109,6 +109,19 @@ test("each live call of a kept review gets one message with the new commits; the
   assert.ok(prompts[0]!.includes(NEW_COMMITS_PATH), "a fresh call gets the note");
   assert.equal(prompts[1], "Review the pull request.", "a follow-up of the steered session gets none");
   assert.equal(await tracker.steeredTo(), B);
+  for (const c of r.calls) await end(c.secret);
+});
+
+test("a review that ends with an earlier call's report because its lint fix turn gave none covers the new head only when that call took it", async () => {
+  const r = await review();
+  await steerKeptReviews(db, item, [r.task.id], B, deps().d);
+  for (const c of r.calls) await leaseHeartbeat(db, c.secret, { phase: "running", steerAck: 1 });
+  const steered = steerTracker(db, r.task, r.run.id);
+  await steered.lintFixLost(String(r.calls[0]!.id));
+  assert.equal(await steered.steeredTo(), B, "the report's call was steered");
+  const unsteered = steerTracker(db, r.task, r.run.id);
+  await unsteered.lintFixLost("900009");
+  assert.equal(await unsteered.steeredTo(), null, "a report written before the steer stays at its own head, so the delta review runs");
   for (const c of r.calls) await end(c.secret);
 });
 

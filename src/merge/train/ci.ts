@@ -7,7 +7,7 @@
 // well: green waits for it, and only its success passes. A workflow run is judged by its newest run per workflow and event, so a run that a newer one of the same workflow
 // replaced does not count. The repo's optional checks and AutoCraft's own merge check play no part. In a repo with no CI,
 // AutoCraft's build and test of the tip is the check (src/merge/no-ci.ts).
-import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS } from "../required-checks.ts";
+import { recalledRequired, rememberRequired, REQUIRED_KEEP_MS, type RequiredReading } from "../required-checks.ts";
 import { cancelTasks, ciRunKey, loadCiRunsAt, type CiConclusion, type CiRunRow } from "../../data/build/index.ts";
 import { CI_CHECK_NAME, ciRepos, rerunCi } from "../../autoci/index.ts";
 import { loadItemRows } from "../../data/item/index.ts";
@@ -300,34 +300,61 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
     return JSON.parse(r.stdout) as T;
   };
 
-  /** Checks the default branch's rules and protection require, or null when neither could be read. */
-  async function requiredOf(repo: string): Promise<Set<string> | null> {
+  /**
+   * The default branch's required checks and whether they must run on a branch up to date with it (RequiredReading), read from its
+   * active rules (readable without admin) and its classic protection. Classic protection's `strict` needs admin to read; without
+   * it, the branch's summary tells whether classic protection requires any check: none counts as not strict, some as strict. A
+   * ruleset that requires AutoCraft's own merge check counts as strict: that check is the freshness gate. So does a repo whose
+   * settings allow no merge commits. A reading that could not tell keeps the strictness read before (rememberRequired).
+   */
+  async function rulesOf(repo: string): Promise<RequiredReading> {
     const memo = recalledRequired(repo);
-    if (memo && now().getTime() - memo.at < REQUIRED_KEEP_MS) return memo.names;
+    if (memo && now().getTime() - memo.at < REQUIRED_KEEP_MS) return memo;
     const branch = await branchOf(db, repo);
     let names: Set<string> | null = null;
+    // Each side: true or false once read, null when it could not be read.
+    let ruleStrict: boolean | null = null;
+    let classicStrict: boolean | null = null;
     const r = await deps.exec("gh", ["api", `repos/${slugOf(repo)}/rules/branches/${branch}`]);
     if (r.code === 0) {
       try {
-        type Rule = { type?: string; parameters?: { required_status_checks?: { context?: string }[] } };
+        type Rule = { type?: string; parameters?: { required_status_checks?: { context?: string }[]; strict_required_status_checks_policy?: boolean } };
         const list = JSON.parse(r.stdout) as Rule[];
         if (Array.isArray(list)) {
           names = new Set();
-          for (const x of list) if (x.type === "required_status_checks") for (const c of x.parameters?.required_status_checks ?? []) if (c.context) names.add(c.context);
+          ruleStrict = false;
+          for (const x of list) {
+            if (x.type !== "required_status_checks") continue;
+            if (x.parameters?.strict_required_status_checks_policy) ruleStrict = true;
+            for (const c of x.parameters?.required_status_checks ?? []) if (c.context) names.add(c.context);
+          }
+          if (names.has(MERGE_CHECK_NAME)) ruleStrict = true;
         }
       } catch { /* not read */ }
     }
     const p = await deps.exec("gh", ["api", `repos/${slugOf(repo)}/branches/${branch}/protection/required_status_checks`]);
     if (p.code === 0) {
       try {
-        const v = JSON.parse(p.stdout) as { contexts?: string[]; checks?: { context?: string }[] };
+        const v = JSON.parse(p.stdout) as { strict?: boolean; contexts?: string[]; checks?: { context?: string }[] };
         names ??= new Set();
+        classicStrict = !!v.strict;
         for (const c of v.contexts ?? []) names.add(c);
         for (const c of v.checks ?? []) if (c.context) names.add(c.context);
       } catch { /* not read */ }
+    } else if (/Branch not protected|Required status checks not enabled|Upgrade to GitHub Pro/i.test(`${p.stderr} ${p.stdout}`)) {
+      classicStrict = false;
+    } else {
+      // No admin: the branch's summary shows whether classic protection requires any check, though not whether it is strict.
+      const b = await deps.exec("gh", ["api", `repos/${slugOf(repo)}/branches/${branch}`, "--jq", ".protection.required_status_checks.enforcement_level // \"off\""]);
+      if (b.code === 0 && b.stdout.trim()) classicStrict = b.stdout.trim() !== "off";
     }
-    rememberRequired(repo, now().getTime(), names);
-    return names;
+    // A repo whose settings allow no merge commits keeps a linear history: it lands by fast-forward only.
+    const m = await deps.exec("gh", ["api", `repos/${slugOf(repo)}`, "--jq", ".allow_merge_commit"]);
+    const linear = m.code === 0 && /^(true|false)$/.test(m.stdout.trim()) ? m.stdout.trim() === "false" : null;
+    const sides = [ruleStrict, classicStrict, linear];
+    const strict = sides.includes(true) ? true : sides.every((x) => x === false) ? false : null;
+    rememberRequired(repo, now().getTime(), names, strict);
+    return recalledRequired(repo)!;
   }
 
   /** Everything GitHub reports on `sha`: its runs, check runs and statuses, and the jobs of the runs still going or not passed. */
@@ -355,7 +382,7 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
 
   async function judgeAt(repo: string, sha: string): Promise<{ facts: TipFacts; judged: TipJudgement; rules: TipRules }> {
     const facts = await factsAt(repo, sha);
-    const [optional, required, ours] = await Promise.all([optionalChecks(db, repo), requiredOf(repo), ciRepos(db)]);
+    const [optional, required, ours] = await Promise.all([optionalChecks(db, repo), rulesOf(repo).then((x) => x.names), ciRepos(db)]);
     const rules: TipRules = { optional: optionalMatcher(optional), required, expected: ours.has(repo) ? [CI_CHECK_NAME] : [] };
     return { facts, judged: judgeTip(facts, rules, at()), rules };
   }
@@ -524,8 +551,8 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         const links = car.members.map((m) => `- [${repo}#${m.number}](https://github.com/${slugOf(repo)}/pull/${m.number})${approvalText(granted.rows.get(`${repo}#${m.number}`)?.approved ?? null)}`).join("\n");
         const body = `${on}Lands ${car.members.length} approved pull request${car.members.length === 1 ? "" : "s"} together. Each one is merged with its own commits.\n\n${links}\n`;
         const title = `Integration batch ${car.branch}`;
-        // The open PR of this branch on the pipeline's fork: one a rebuilt car took over from the car it replaces (outside.ts
-        // rebuildFrom), or one a crash after `gh pr create` left, adopted instead of failing on "already exists". Its text is
+        // The open PR of this branch on the pipeline's fork: one a rebuilt car reuses from a car it replaces (outside.ts
+        // reusePrs), or one a crash after `gh pr create` left, adopted instead of failing on "already exists". Its text is
         // rewritten for this car before the push: a text that cannot be rewritten fails the start, so the PR never runs a tip whose
         // PRs and approvals it does not list, and the publish retry tries again.
         const owner = fork.split("/")[0]!;
@@ -692,6 +719,10 @@ export function githubCarCi(db: Db, deps: TrainDeps, o: CarCiOptions = {}): CarC
         }
       }
       await cancel(car);
+    },
+
+    async upToDate(repo) {
+      return (await rulesOf(repo)).strict ?? true;
     },
 
     async tipGreen(repo, sha): Promise<TipGreen> {

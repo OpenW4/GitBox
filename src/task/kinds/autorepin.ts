@@ -9,7 +9,7 @@ import { loadTrackedRepos } from "../../data/control/index.ts";
 import { InfraError } from "../../effects/infra.ts";
 import { exec, fixupDir, Git } from "../../github/git.ts";
 import { t } from "../../i18n/index.ts";
-import { ownerOf, slugOf } from "../../owners.ts";
+import { ghNameOf, ownerOf, slugOf } from "../../owners.ts";
 import { gh } from "../review/diff.ts";
 import { firstHolding } from "../../deps/history.ts";
 import { integrationBranches, MERGED_PRS_FIELD, mergedOf } from "../../deps/on-default.ts";
@@ -59,7 +59,7 @@ type MergeJson = { data?: { repository?: { defaultBranchRef?: { name: string } |
 export const repinDeps: RepinDeps = {
   tracked: async (db) => [...(await loadTrackedRepos(db)).keys()],
   async merge(dep) {
-    const r = await gh(["api", "graphql", "-f", `query=${MERGE_QUERY}`, "-f", `owner=${ownerOf(dep.repo)}`, "-f", `name=${dep.repo}`, "-F", `n=${dep.number}`]);
+    const r = await gh(["api", "graphql", "-f", `query=${MERGE_QUERY}`, "-f", `owner=${ownerOf(dep.repo)}`, "-f", `name=${ghNameOf(dep.repo)}`, "-F", `n=${dep.number}`]);
     if (r.code !== 0) throw new InfraError("github", `${refText(dep)} could not be read: ${r.err.trim().split("\n")[0] ?? r.code}`);
     const pr = (JSON.parse(r.out) as MergeJson).data?.repository;
     const p = pr?.pullRequest;
@@ -74,7 +74,7 @@ export const repinDeps: RepinDeps = {
     const git = new Git(exec, fixupDir(), dep.repo);
     let tip: string;
     try {
-      tip = await git.fetchBase(ownerOf(dep.repo), dep.repo, branch, `refs/repin/branch/${createHash("sha256").update(branch).digest("hex")}`);
+      tip = await git.fetchBase(ownerOf(dep.repo), ghNameOf(dep.repo), branch, `refs/repin/branch/${createHash("sha256").update(branch).digest("hex")}`);
     } catch (e) {
       throw new InfraError("github", `${slugOf(dep.repo)}'s branch ${branch} could not be fetched: ${(e as Error).message}`, { cause: e });
     }

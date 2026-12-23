@@ -48,6 +48,7 @@ import { trackedRepos } from "./store.ts";
 import { answerAndFollow, type ThreadRest } from "./threads.ts";
 import { restrictedRunnerRoom } from "../remote/restricted.ts";
 import { WindowLimits } from "./window-limit.ts";
+import { shownRef } from "../owners.ts";
 
 const THREAD_PERMS = CREATE_PUBLIC_THREADS | SEND_MESSAGES_IN_THREADS | READ_MESSAGE_HISTORY;
 const SEEN_MAX = 2000;
@@ -223,7 +224,7 @@ export class ReviewChannel {
       const counted = [...times, ...start.slice(own).map(() => now)];
       const at = max > 0 ? Math.ceil((Date.parse(counted[counted.length - max]!) + dc.REVIEW_WINDOW_MS) / 1000) : 0;
       for (const x of eligible.slice(room)) {
-        const ref = refOf(x.item);
+        const ref = shownRef(x.item.repo, x.item.number);
         refused(x.item, "limit", max > 0
           ? t("{ref}: you have started {count} of the {max} reviews allowed in 24 hours; the next is possible <t:{at}:R>.", { ref, count: counted.length, max, at })
           : t("{ref}: reviews are not started from review channels now; nothing ran.", { ref }));
@@ -256,7 +257,7 @@ export class ReviewChannel {
       const shownLines = await publicShown(db, shown);
       const many = items.length > 1;
       if (shown.items.length) {
-        for (const [i, s] of shown.items.entries()) lines.push({ item: s, line: shown.items.length === 1 && many && !shownLines[i]!.includes(`#${s.number}`) ? t("{ref}: {line}", { ref: refOf(s), line: shownLines[i]! }) : shownLines[i]! });
+        for (const [i, s] of shown.items.entries()) lines.push({ item: s, line: shown.items.length === 1 && many && !shownLines[i]!.includes(`#${s.number}`) ? t("{ref}: {line}", { ref: shownRef(s.repo, s.number), line: shownLines[i]! }) : shownLines[i]! });
       } else {
         lines.push(...shownLines.map((line) => ({ item: start[0]!.item, line })));
       }

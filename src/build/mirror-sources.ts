@@ -25,6 +25,7 @@ import { loadRepos } from "../data/mirror/index.ts";
 import type { Head } from "../mainci/index.ts";
 import type { Querier } from "../mirror.ts";
 import { perAlias, type Answer, type Field } from "../github/aliased.ts";
+import { ghNameOf } from "../owners.ts";
 import { MIRROR_ALLOWLIST_CONFIGMAP, MIRROR_ALLOWLIST_DATA_KEY, MIRROR_DERIVED_CONFIGMAP, parseAllowlist } from "./caches.ts";
 import type { ConfigMapApi } from "./kube-api.ts";
 import { detectToolchain, PRESENCE_FILES, TOOLCHAIN_FILES } from "./toolchain-choice.ts";
@@ -104,7 +105,7 @@ async function publicRepos(db: Db, client: Querier, repos: string[]): Promise<Se
   const out = new Set<string>();
   if (!repos.length) return out;
   const known = new Map<string, string | null>();
-  for (const r of (await loadRepos(db, { all: true })).values()) known.set(`${r.owner}/${r.name}`.toLowerCase(), r.visibility?.toLowerCase() ?? null);
+  for (const r of (await loadRepos(db, { all: true })).values()) known.set(`${r.owner}/${ghNameOf(r.name)}`.toLowerCase(), r.visibility?.toLowerCase() ?? null);
   const ask: string[] = [];
   for (const r of repos) {
     const v = known.get(r);
@@ -196,7 +197,7 @@ export async function derivedAllowlist(db: Db, listed: Iterable<string>): Promis
   for (const name of tracked) {
     const row = rows.get(name);
     if (!row) continue;
-    const full = `${row.owner}/${name}`.toLowerCase();
+    const full = `${row.owner}/${ghNameOf(name)}`.toLowerCase();
     owners.add(full.split("/")[0]!);
     if (row.visibility && row.visibility.toLowerCase() !== "public") privateRepos.add(full);
   }

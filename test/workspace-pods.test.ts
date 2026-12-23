@@ -9,13 +9,15 @@
 // back no pool: the workspace moves to a new volume, and pods left on the node are deleted.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { gzipSync } from "node:zlib";
 import { computeCapacity, poolRoom, toCapNode, type CapNode } from "../src/build/capacity.ts";
 import { createEnv, envSettings, updateEnv, workspaceSlotsOf } from "../src/build/envs.ts";
 import { loadEnvs } from "../src/data/build/index.ts";
-import type { CapacityApi, ExecOptions, ExecResult, KNode, KPod, KubeApi } from "../src/build/kube-api.ts";
+import { KubeError, kubeletUnreachable, type CapacityApi, type ExecOptions, type ExecResult, type KNode, type KPod, type KubeApi } from "../src/build/kube-api.ts";
 import { SELECTED_NODE } from "../src/build/lost-nodes.ts";
 import { launcherPass, LauncherState, type LauncherDeps } from "../src/build/launcher.ts";
 import { queueWorkspaceCall } from "../src/build/workspace-call.ts";
@@ -101,6 +103,7 @@ function breakClone(): void {
 type Pod = Omit<KPod, "spec"> & { spec: Record<string, any> };
 const matches = (labels: Record<string, string> | undefined, selector: string) => selector.split(",").every((kv) => labels?.[kv.split("=")[0]!] === kv.split("=")[1]);
 const DIFF = Buffer.from("diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n-hello\n+hello, workspace\n");
+const PACKED = gzipSync(DIFF);
 const POD_COMMIT = "c".repeat(40);
 
 class FakeKube implements KubeApi {
@@ -119,6 +122,8 @@ class FakeKube implements KubeApi {
   checkpointFails = false;
   /** Untars whose exec connection drops before the exit status. */
   untarDrops = 0;
+  /** Untars the API server cannot pass to the pod's kubelet. */
+  untarUnreachable = 0;
   /** Nodes by name; a missing one is gone. */
   nodes = new Map<string, KNode>([["node-a", { metadata: { name: "node-a" }, status: { conditions: [{ type: "Ready", status: "True" }] } }]]);
   async getNode(name: string) { return this.nodes.get(name) ?? null; }
@@ -138,6 +143,10 @@ class FakeKube implements KubeApi {
     this.execs.push(argv);
     this.execPods.push(pod);
     const ok = (stdout: Buffer | string): ExecResult => ({ exitCode: 0, stdout: Buffer.from(stdout), stderr: Buffer.alloc(0), truncated: false });
+    if (argv[0] === WS_POD_PATH && argv[1] === "untar" && this.untarUnreachable > 0) {
+      this.untarUnreachable--;
+      throw new KubeError(500, `exec in ${pod}: HTTP 500 error dialing backend: proxy error from 127.0.0.1:6443 while dialing 10.0.0.7:10250, code 502: 502 Bad Gateway`);
+    }
     if (argv[0] === WS_POD_PATH && argv[1] === "untar" && this.untarDrops > 0) {
       this.untarDrops--;
       return { exitCode: null, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), truncated: false, error: "EOF", transport: true };
@@ -155,6 +164,7 @@ class FakeKube implements KubeApi {
       return ok(`WS ok ${POD_COMMIT}\n`);
     }
     if (argv[0] === WS_POD_PATH && argv[1] === "run" && argv.includes("cat-file")) return ok(`WS exited ${this.kept ? 0 : 128} 15 0\n`);
+    if (argv[0] === WS_POD_PATH && argv[1] === "run" && argv.includes("checkpoint")) return ok(`WS exited 0 15 0\n${DIFF.length} ${PACKED.length} ${createHash("sha256").update(PACKED).digest("hex")}\n`);
     if (argv[0] === WS_POD_PATH && argv[1] === "run") return ok("WS exited 0 15 0\n");
     if (argv[0] === WS_POD_PATH && argv[1] === "put") {
       this.put = Buffer.isBuffer(opts.stdin) ? opts.stdin : null;
@@ -162,7 +172,7 @@ class FakeKube implements KubeApi {
     }
     // The Cargo.lock diff a fetch returns.
     if (argv[0] === "git" && argv.includes("diff")) return ok("");
-    if (argv[0] === "head") return this.checkpointFails ? { exitCode: 1, stdout: Buffer.alloc(0), stderr: Buffer.from("no"), truncated: false } : ok(DIFF);
+    if (argv[0] === "head") return this.checkpointFails ? { exitCode: 1, stdout: Buffer.alloc(0), stderr: Buffer.from("no"), truncated: false } : ok(PACKED);
     return { exitCode: 2, stdout: Buffer.from("WS error usage unknown\n"), stderr: Buffer.alloc(0), truncated: false };
   }
   /** The scheduler cannot place the pod. */
@@ -577,6 +587,7 @@ test("a kept volume is dropped only when its node is gone, and never while it ho
   assert.equal(w.pvc, volume);
   assert.ok(kube.pvcs.has(volume), "never dropped while it holds work no checkpoint has");
 
+  kube.put = null;
   // With a good checkpoint, a node that is gone loses its volume and the workspace rebuilds on a new one.
   await db.run(db.k.updateTable("workspaces").set({ checkpoint: DIFF, checkpoint_at: iso(clock), checkpoint_error: null }).where("id", "=", id));
   kube.nodes.delete("node-a");
@@ -592,6 +603,7 @@ test("a kept volume is dropped only when its node is gone, and never while it ho
   w = (await getWorkspace(db, id))!;
   assert.equal(w.state, "ready");
   assert.equal(w.restored?.split(" ")[0], "checkpoint", "rebuilt from the checkpoint");
+  assert.deepEqual(kube.put, DIFF, "a checkpoint stored uncompressed goes in as it is");
 });
 
 test("the opt-level config names only the workspace's members, and only names a cargo config can hold", () => {
@@ -775,6 +787,67 @@ test("a lost node holds back no pool: a workspace whose volume it holds moves to
     await updateEnv(db, "pods", { settings: { capacity: "cluster" } }, "op");
     await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "lossy"));
   }
+});
+
+test("a seed the API server cannot pass to its node's kubelet starts again off that node without using a try", async () => {
+  assert.ok(!kubeletUnreachable(new KubeError(500, "exec in ws-1: HTTP 500 Internal Server Error")), "another API server failure is not the kubelet's");
+  await createEnv(db, { id: "cut", label: "Cut", kind: "kubernetes", slots: 2, settings: { image: "autocraft:test", toolchainImages: { "rust-stable": "rust-stable:test" } } }, "op");
+  deps.capacity = kube as unknown as CapacityApi;
+  kube.nodes.set("node-b", { metadata: { name: "node-b" }, status: { conditions: [{ type: "Ready", status: "True" }] } });
+  try {
+    const id = await createWorkspace(db, { repo: "open-app", baseSha: SHA, envId: "cut", owner: "cli" }, clock);
+    await pass();
+    const before = (await getWorkspace(db, id))!;
+    assert.equal(before.state, "starting");
+    assert.ok(!JSON.stringify(kube.pods.get(before.pod!)!.spec.affinity).includes("NotIn"), "no node is avoided before");
+    kube.untarUnreachable = 1;
+    kube.run(before.pod!);
+    await pass();
+    const after = (await getWorkspace(db, id))!;
+    assert.equal(after.state, "starting");
+    assert.notEqual(after.pod, before.pod);
+    assert.notEqual(after.pvc, before.pvc);
+    assert.equal(after.create_tries, 0, "no try used");
+    assert.ok(!kube.pods.has(before.pod!) && !kube.pvcs.has(before.pvc!), "the pod and volume on that node are deleted");
+    clock += 60_000;
+    await pass();
+    const terms = JSON.stringify(kube.pods.get(after.pod!)!.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution);
+    assert.ok(terms.includes("NotIn") && terms.includes("node-a"), "the new pod keeps off the node");
+    assert.equal(after.kubelet_moves, 1);
+
+    // The node is reachable again while the pod kept off it finds no other node: it is made again without that, using no try.
+    await db.run(db.k.deleteFrom("kubelet_unreachable"));
+    kube.unschedulable(after.pod!, "0/2 nodes are available: 1 node(s) didn't match Pod's node affinity/selector, 1 Insufficient cpu.");
+    clock += 3 * 60_000;
+    await pass();
+    await pass();
+    const again = (await getWorkspace(db, id))!;
+    assert.notEqual(again.pod, after.pod);
+    assert.equal(again.create_tries, 1, "only the new create counts");
+    assert.ok(!kube.pods.has(after.pod!) && !JSON.stringify(kube.pods.get(again.pod!)!.spec.affinity).includes("NotIn"), "the new pod may go anywhere");
+  } finally {
+    await db.run(db.k.deleteFrom("kubelet_unreachable"));
+    kube.nodes.delete("node-b");
+    delete deps.capacity;
+    await db.run(db.k.updateTable("build_envs").set({ enabled: 0 }).where("id", "=", "cut"));
+  }
+});
+
+test("an unchanged checkpoint moves its time without being read or stored again", async () => {
+  const id = await readyWorkspace();
+  const pod = (await getWorkspace(db, id))!.pod;
+  const reads = () => kube.execs.filter((a, i) => a[0] === "head" && kube.execPods[i] === pod).length;
+  const before = reads();
+  clock += CHECKPOINT_EVERY_MS + 60_000;
+  await pass();
+  const first = (await getWorkspace(db, id))!.checkpoint_at;
+  clock += CHECKPOINT_EVERY_MS + 60_000;
+  await pass();
+  assert.ok((await getWorkspace(db, id))!.checkpoint_at! > first!);
+  assert.equal(reads(), before + 1);
+  assert.deepEqual(Buffer.from((await getCheckpoint(db, id))!), DIFF);
+  await endWorkspace(db, id, clock);
+  await pass();
 });
 
 test("a failing checkpoint keeps its schedule across another environment's pass", async () => {

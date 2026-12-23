@@ -8,7 +8,7 @@ import { Transient, type Querier } from "../mirror.ts";
 import { runnable, triageDue } from "../triage/select.ts";
 import { ALL_LABELS, PRIORITY_LABELS, type LabelDef } from "./set.ts";
 import { jobItem } from "../runner/job-items.ts";
-import { ownerOf } from "../owners.ts";
+import { ghRepo } from "../owners.ts";
 import { applyLocal, type LocalPatch } from "../data/mirror/index.ts";
 import { countAudit } from "../data/control/index.ts";
 import { LABEL_AUTO_PER_HOUR } from "../stages/registry.ts";
@@ -41,7 +41,7 @@ export const repoLabelsQuery = (): string => `query($owner: String!, $name: Stri
     ${ALL_LABELS.map((l, i) => `l${i}: label(name: ${JSON.stringify(l.name)}) { id name }`).join("\n")} } }`;
 
 export async function repoLabels(client: Querier, repo: string, wait: Wait = sleepMs as Wait): Promise<Repo> {
-  const d = await retrying(() => client.query(repoLabelsQuery(), { owner: ownerOf(repo), name: repo }), wait);
+  const d = await retrying(() => client.query(repoLabelsQuery(), { ...ghRepo(repo) }), wait);
   if (!d.repository) throw new LabelsError(`repo ${repo} not found`);
   const labels = new Map<string, string>();
   ALL_LABELS.forEach((l, i) => {
@@ -224,7 +224,7 @@ async function nodeIds(client: Querier, repo: string, numbers: number[], wait: W
   const out = new Map<number, Live>();
   for (let i = 0; i < numbers.length; i += NODE_LOOKUP) {
     const part = numbers.slice(i, i + NODE_LOOKUP);
-    const d = await retrying(() => client.query(nodeIdsQuery(part), { owner: ownerOf(repo), name: repo }), wait);
+    const d = await retrying(() => client.query(nodeIdsQuery(part), { ...ghRepo(repo) }), wait);
     for (const n of part) {
       const node = d.repository?.[`n${n}`];
       out.set(n, { id: node?.id ?? null, state: node?.state ?? null, updatedAt: typeof node?.updatedAt === "string" ? node.updatedAt : null, labels: (node?.labels?.nodes ?? []).flatMap((l: { name: string } | null) => l?.name ? [l.name] : []) });

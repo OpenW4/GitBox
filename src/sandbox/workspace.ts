@@ -9,13 +9,15 @@ import { outsideJob } from "../runner/job-scope.ts";
 import { rename, rm, stat } from "node:fs/promises";
 import { loadTrackedRepos, readConfig, saveSettings } from "../data/control/index.ts";
 import { loadRepos } from "../data/mirror/index.ts";
-import { SHARED_NAME } from "./command.ts";
+import { sharedName } from "./command.ts";
 import { checkoutHeld, exists, touchCheckout } from "./checkout.ts";
 import { checkoutForCommit } from "./index.ts";
 import { envVar } from "../env.ts";
 import { limiter } from "../async-seq.ts";
 import type { Db } from "../db/index.ts";
 import { openDb } from "../db/open.ts";
+import { shownRepo } from "../owners.ts";
+import { repoArg } from "../cli-repo.ts";
 
 export const EXCLUDE_KEY = "workspace_exclude";
 export const EXCLUDE_MAX = 100;
@@ -25,11 +27,11 @@ const clean = (names: unknown[]): string[] => [...new Set(names.map((n) => Strin
 /** Repositories left out of the workspace (sorted); none until the setting is saved. */
 export async function workspaceExcluded(db: Db): Promise<string[]> {
   const v = (await readConfig(db, [EXCLUDE_KEY])).workspaceExclude;
-  return v.every((x) => SHARED_NAME.test(x)) ? clean(v) : [];
+  return v.every((x) => sharedName(x)) ? clean(v) : [];
 }
 
 export async function setWorkspaceExcluded(db: Db, names: unknown, by: string): Promise<string[]> {
-  if (!Array.isArray(names) || names.length > EXCLUDE_MAX || !names.every((x) => typeof x === "string" && SHARED_NAME.test(x.trim()))) {
+  if (!Array.isArray(names) || names.length > EXCLUDE_MAX || !names.every((x) => typeof x === "string" && sharedName(x.trim()))) {
     throw new Error(`the excluded repositories must be a list of at most ${EXCLUDE_MAX} repository names (letters, digits, . _ -)`);
   }
   const list = clean(names);
@@ -137,7 +139,7 @@ export async function workspaceCheckouts(db: Db, log: (line: string) => void = c
   // Opus replies reach everyone who may view the dashboard, so only public repositories are mounted.
   const tracked = [...(await loadTrackedRepos(db)).keys()];
   const repos = await loadRepos(db, { names: tracked, all: true });
-  const names = tracked.filter((n) => repos.get(n)?.visibility === "public" && !skip.has(n) && SHARED_NAME.test(n));
+  const names = tracked.filter((n) => repos.get(n)?.visibility === "public" && !skip.has(n) && sharedName(n));
   const dirs = await Promise.all(names.map(async (n) => c.dirOf(n, repos.get(n)?.default_branch ?? "main", deps, log).catch(() => null)));
   const out: { name: string; dir: string }[] = [];
   names.forEach((name, i) => { if (dirs[i]) out.push({ name, dir: dirs[i]! }); else log(`  workspace ${name}: no checkout yet; left out`); });
@@ -152,11 +154,11 @@ export async function defaultWorkspace(db: Db): Promise<{ name: string; dir: str
 
 export const commands = {
   "workspace-exclude": {
-    summary: "workspace-exclude [NAME...|none]: show or set the tracked repositories left out of the read-only workspace of Opus calls (default none)",
+    summary: "workspace-exclude [[OWNER/]NAME...|none]: show or set the tracked repositories left out of the read-only workspace of Opus calls (default none)",
     async run(args: string[]): Promise<void> {
       const db = await openDb();
-      if (args.length) await setWorkspaceExcluded(db, args[0] === "none" && args.length === 1 ? [] : args, "cli");
-      console.log(`left out of the workspace: ${(await workspaceExcluded(db)).join(" ") || "none"}`);
+      if (args.length) await setWorkspaceExcluded(db, args[0] === "none" && args.length === 1 ? [] : args.map(repoArg), "cli");
+      console.log(`left out of the workspace: ${(await workspaceExcluded(db)).map(shownRepo).join(" ") || "none"}`);
     },
   },
 };

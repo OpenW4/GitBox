@@ -3,7 +3,7 @@ import { mayRunMock } from "./adminMock";
 import type { Api } from "../client";
 import type { Job, JobDetail, PipelineOverview, PipelineState, PipelineStep, StageLimit, User } from "../types";
 import { NOW, REPOS } from "./fixtures";
-import { pausedBreakers } from "./maintainMock";
+import { trainOnMock } from "./repoSwitchMock";
 import { mayFlipMock } from "./repoSwitchMock";
 import { heldAuthors, outside, releaseAuthor } from "./outsideMock";
 
@@ -211,7 +211,7 @@ export function createPipelineMock(me: User, changed: () => void): Pick<Api, "pi
       async resumeTrip(stage) {
         if (stage.startsWith("merge:")) {
           if (!mayFlipMock(me, stage.slice("merge:".length))) throw new Error("only an operator, or a maintainer of its repo for a merge breaker, resumes the breaker");
-          pausedBreakers.delete(stage);
+          trainOnMock(stage.slice("merge:".length), me.login);
           changed();
           return wait(state(), 30);
         }

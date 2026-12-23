@@ -21,6 +21,30 @@ const PRUNE_BATCH = 200;
 const NUMERIC = ["workspace_id", "n", "run_id"] as const;
 const STUCK = { text: "failed: the process running this call ended before it finished, so its outcome is unknown; check the workspace and call it again", isError: true, infra: true };
 
+/**
+ * Call text (JSON from JSON.stringify, or a plain line) as `workspace_calls` stores it: U+FFFD for each NUL and lone surrogate,
+ * escaped or not, which Postgres cannot read out of a JSON document. The writers below apply it to all they store, except the
+ * texts a restart runs a command from, which keep the characters as they were sent (kx.jsonReadable reads them; markCalls and
+ * writeToolCall `exact`): the arguments of a queued call and the claim's copy of them (a call a restart takes over and finds not
+ * started in the pod runs from the row's arguments), a build's progress (its resume runs the command lines it holds) and a result
+ * that holds a command waiting for its build pod (`later`, which a restart makes the pod of again).
+ */
+export function storedCallText(s: string): string {
+  const json = /\\u(?:0000|d[89a-f])/.test(s) ? s.replace(/\\(?:u(?:0000|d[89a-f][0-9a-f]{2})|[^])/g, (m) => (m.length > 2 ? "\\ufffd" : m)) : s;
+  return json.replaceAll("\0", "\ufffd").toWellFormed();
+}
+
+const TEXTS = ["args", "result", "progress"] as const;
+/** The texts of a row that a writer may keep as given (`exact`). */
+export type CallText = (typeof TEXTS)[number];
+
+/** `set` with its texts as storedCallText stores them; those named in `exact` as given. */
+function stored<T extends { args?: string; result?: string | null; progress?: string | null }>(set: T, exact: readonly CallText[] = []): T {
+  const out = { ...set };
+  for (const c of TEXTS) if (typeof out[c] === "string" && !exact.includes(c)) out[c] = storedCallText(out[c]);
+  return out;
+}
+
 /** `created_at` (ISO text) in epoch ms, within float error; compared with a 0.5 ms margin so an equal ms counts as not before. */
 const createdMs = (eb: any) => eb(eb.parens(eb.fn("julianday", [eb.ref("created_at")]), "-", eb.lit(2440587.5)), "*", eb.lit(86400000));
 
@@ -57,7 +81,7 @@ export async function loadLastCallOf(db: Db, workspaceId: number, callId: number
 export async function addWorkspaceCalls(db: Db, rows: NewWorkspaceCall[]): Promise<number[]> {
   if (!rows.length) return [];
   const q = queryDb(db);
-  const parts = kx.batches(rows);
+  const parts = kx.batches(rows.map((r) => (r.state === "queued" ? { ...stored(r), args: r.args } : stored(r))));
   const streams = [...new Set(rows.map((r) => streamDomain("workspace_calls", r.workspace_id)))];
   if (db.dialect === "postgres") {
     const k = q.k as any;
@@ -81,7 +105,8 @@ export type StartedCall = Pick<WorkspaceCallRow, "tool" | "args" | "created_at" 
  * round trip: the call stream's lock and one statement that moves the workspace's counter and inserts the row.
  */
 export async function startWorkspaceCall(db: Db, workspaceId: number, row: StartedCall, o: { numbered: boolean; touch: string | null }): Promise<{ id: number; n: number | null } | null> {
-  const full: NewWorkspaceCall = { workspace_id: workspaceId, n: null, ...row, state: "running", result: null, finished_at: null, run_id: null };
+  const args = storedCallText(row.args);
+  const full: NewWorkspaceCall = { workspace_id: workspaceId, n: null, ...row, args, state: "running", result: null, finished_at: null, run_id: null };
   const q = queryDb(db);
   if (!o.numbered && o.touch === null) return { id: (await addWorkspaceCalls(db, [full]))[0]!, n: null };
   const bump = (k: any) => k.updateTable("main.workspaces").set((eb: any) => ({ next_call: eb("next_call", "+", o.numbered ? 1 : 0), ...(o.touch !== null && { last_call_at: o.touch, updated_at: o.touch }) }))
@@ -91,7 +116,7 @@ export async function startWorkspaceCall(db: Db, workspaceId: number, row: Start
     const lock = domainLocks([streamDomain("workspace_calls", workspaceId)])[0]!;
     const insert = k.with("w", bump).insertInto("main.workspace_calls").columns(["workspace_id", "n", "tool", "args", "state", "result", "created_at", "started_at", "deadline_at", "finished_at", "run_id"])
       .expression((eb: any) => eb.selectFrom("w").select([
-        eb.val(workspaceId).as("workspace_id"), o.numbered ? eb("w.next_call", "-", 1).as("n") : eb.val(null).as("n"), eb.val(row.tool).as("tool"), eb.val(row.args).as("args"),
+        eb.val(workspaceId).as("workspace_id"), o.numbered ? eb("w.next_call", "-", 1).as("n") : eb.val(null).as("n"), eb.val(row.tool).as("tool"), eb.val(args).as("args"),
         kx.literal("running").as("state"), eb.val(null).as("result"), eb.val(row.created_at).as("created_at"), eb.val(row.started_at).as("started_at"), eb.val(row.deadline_at).as("deadline_at"),
         eb.val(null).as("finished_at"), eb.val(null).as("run_id"),
       ])).returning(["id", "n"]);
@@ -112,7 +137,7 @@ export async function startWorkspaceCall(db: Db, workspaceId: number, row: Start
 export async function endWorkspaceCall(db: Db, id: number, set: Pick<WorkspaceCallRow, "state" | "result" | "finished_at">, touch: { workspaceId: number; at: string } | null): Promise<void> {
   const q = queryDb(db);
   await retryRows(db, () => q.batch([
-    q.k.updateTable("main.workspace_calls").set(set).where("id", "=", id),
+    q.k.updateTable("main.workspace_calls").set(stored(set)).where("id", "=", id),
     ...(touch ? [q.k.updateTable("main.workspaces").set({ last_call_at: touch.at, updated_at: touch.at }).where("id", "=", touch.workspaceId)] : []),
   ], { rows: true }));
 }
@@ -174,10 +199,10 @@ export async function loadCallPoll(db: Db, id: number, o: { lease?: { secret: st
   const r = await q.get(q.k.selectFrom("main.workspace_calls as c").select((eb) => [
     "c.state", "c.result", "c.deadline_at", "c.workspace_id", "c.run_id",
     (o.lease ? eb.case().when(ended(eb)).then(eb.lit(null)).when(leaseHeldExpr(db, eb, o.lease.secret, o.lease.callId, o.now)).then(1).else(0).end() as any : eb.lit(null)).as("live"),
-    eb.case().when(eb.and([ended(eb), eb(kx.jsonType(db, "c.result", "$.images[0].data"), "=", "text")])).then(
+    eb.case().when(eb.and([ended(eb), eb(kx.jsonType(db, kx.jsonReadable(db, "c.result"), "$.images[0].data"), "=", "text")])).then(
       eb.selectFrom("main.workspace_calls as p").select((x) => x.fn.countAll().as("n")).whereRef("p.workspace_id", "=", "c.workspace_id").whereRef("p.id", "<", "c.id")
         .where(kx.inList(db, "p.tool", IMAGE_TOOLS)).where((x) => x.or([x.and([x("c.run_id", "is", null), x("p.run_id", "is", null)]), x("p.run_id", "=", x.ref("c.run_id"))]))
-        .where(kx.jsonType(db, "p.result", "$.images[0].data"), "=", "text")).end().as("kept"),
+        .where(kx.jsonType(db, kx.jsonReadable(db, "p.result"), "$.images[0].data"), "=", "text")).end().as("kept"),
   ] as any).where("c.id", "=", id)) as Record<string, unknown> | undefined;
   if (!r) return null;
   const n = (v: unknown): number | null => (v === null || v === undefined ? null : Number(v));
@@ -192,7 +217,7 @@ export async function settleToolCall(db: Db, id: number, where: string[], set: P
   const q = queryDb(db);
   if (db.dialect === "postgres" && !db.inTransaction()) {
     const [out] = await retryRows(db, () => q.batch([
-      q.k.updateTable("main.workspace_calls").set(set).where("id", "=", id).where("state", "in", where).returning("id"),
+      q.k.updateTable("main.workspace_calls").set(stored(set)).where("id", "=", id).where("state", "in", where).returning("id"),
       q.k.selectNoFrom(kx.pgNotifies(channel, [String(id)])),
     ], { rows: true }));
     return out!.rows.length > 0;
@@ -204,10 +229,14 @@ export async function settleToolCall(db: Db, id: number, where: string[], set: P
 
 /**
  * Batched settle, start or refuse by id, with compare-and-set on `where` (the states the row must be in) and on `heldBy` (the
- * holder the row must still name); returns the ids changed. Values are set as given.
+ * holder the row must still name); returns the ids changed. Texts are set as storedCallText stores them; with `exact`, those
+ * texts of that row are set as given (the arguments, progress or result that a restart may run a command from again).
  */
-export async function markCalls(db: Db, rows: { id: number; where?: string[]; heldBy?: string | null; set: Partial<Omit<WorkspaceCallRow, "id">> }[]): Promise<Set<number>> {
-  return await patchRows(db, "workspace_calls", rows.map((r) => ({ id: r.id, from: r.where, set: r.set, ...(r.heldBy !== undefined && { where: { held_by: r.heldBy } }) })), NUMERIC);
+export async function markCalls(db: Db, rows: { id: number; where?: string[]; heldBy?: string | null; exact?: readonly CallText[]; set: Partial<Omit<WorkspaceCallRow, "id">> }[]): Promise<Set<number>> {
+  return await patchRows(db, "workspace_calls", rows.map((r) => ({
+    id: r.id, from: r.where, set: stored(r.set, r.exact),
+    ...(r.heldBy !== undefined && { where: { held_by: r.heldBy } }),
+  })), NUMERIC);
 }
 
 /** True while no workspace tool host holds the workspace's serve lease (src/build/workspace-host.ts): its holder serves every call. */
@@ -251,12 +280,12 @@ export async function claimToolCalls(db: Db, workspaceId: number, callId: number
  * or only when the row moved) and, with `wake`, wakes the dashboard's wait on the row with that channel (payload: the id) whether or
  * not it moved. On Postgres one statement. Returns whether the row moved.
  */
-export async function writeToolCall(db: Db, workspaceId: number, id: number, where: string[], set: Partial<Omit<WorkspaceCallRow, "id">>, o: { touch: string; touchWhen: "always" | "moved"; wake?: string }): Promise<boolean> {
+export async function writeToolCall(db: Db, workspaceId: number, id: number, where: string[], set: Partial<Omit<WorkspaceCallRow, "id">>, o: { touch: string; touchWhen: "always" | "moved"; wake?: string; exact?: readonly CallText[] }): Promise<boolean> {
   const q = queryDb(db);
   const touch = { last_call_at: o.touch, updated_at: o.touch };
   if (db.dialect === "postgres" && !db.inTransaction()) {
     const k = q.k as any;
-    const stmt = k.with("c", (c: any) => c.updateTable("main.workspace_calls").set(set).where("id", "=", id).where("state", "in", where).returning("id"))
+    const stmt = k.with("c", (c: any) => c.updateTable("main.workspace_calls").set(stored(set, o.exact)).where("id", "=", id).where("state", "in", where).returning("id"))
       .with("t", (c: any) => c.updateTable("main.workspaces").set(touch).where("id", "=", workspaceId)
         .$if(o.touchWhen === "moved", (b: any) => b.where((eb: any) => eb.exists(eb.selectFrom("c").select("c.id")))).returning("id"))
       .selectNoFrom((eb: any) => [eb.selectFrom("c").select("c.id").as("id"), ...(o.wake ? kx.pgNotifies(o.wake, [String(id)]) : [])]);
@@ -264,7 +293,7 @@ export async function writeToolCall(db: Db, workspaceId: number, id: number, whe
     return (out!.rows[0] as { id?: unknown } | undefined)?.id != null;
   }
   const moved = await retryRows(db, () => atomically(db, 2, async () => {
-    const m = (await markCalls(db, [{ id, where, set }])).has(id);
+    const m = (await markCalls(db, [{ id, where, set, ...(o.exact && { exact: o.exact }) }])).has(id);
     if (m || o.touchWhen === "always") await patchRows(db, "workspaces", [{ id: workspaceId, set: touch }], []);
     return m;
   }));
@@ -327,15 +356,23 @@ export async function loadRunningCalls(db: Db, workspaceId: number, callId: numb
  * reach this sweep, which marks them `infra`. The rows of a running agent build (`agent-build`, src/build/agent-workspaces.ts) are
  * left: the runner that restarts decides each one (a line's start row may still run in the pod, and the resumed build hands it
  * back to the session). Returns the ids failed, in order. A row write: a compare-and-set on each call's running state, as a settle
- * of the call is (markCalls).
+ * of the call is (markCalls). `cutArgs`: for a row it fails, the arguments to store in its place (null: leave them), written in the
+ * same transaction, for a call whose claim left its arguments whole.
  */
-export async function failStuckCalls(db: Db, nowIso: string, marginMs: number): Promise<number[]> {
+export async function failStuckCalls(db: Db, nowIso: string, marginMs: number, cutArgs?: (tool: string, args: string) => string | null): Promise<number[]> {
   const q = queryDb(db);
   const before = new Date(Date.parse(nowIso) - marginMs).toISOString();
-  const rows = await retryRows(db, () => atomically(db, 1, async () => await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
-    .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", before)
-    .where((eb) => eb.or([eb("parent_id", "is", null), eb("parent_id", "not in", eb.selectFrom("main.workspace_calls as b").select("b.id").where("b.tool", "=", "agent-build").where("b.state", "=", "running"))]))
-    .returning("id"))));
+  const rows = await retryRows(db, () => atomically(db, cutArgs ? 2 : 1, async () => {
+    const failed = await q.all(q.k.updateTable("main.workspace_calls").set({ state: "failed", result: JSON.stringify(STUCK), finished_at: nowIso })
+      .where("state", "=", "running").where("deadline_at", "is not", null).where("deadline_at", "<", before)
+      .where((eb) => eb.or([eb("parent_id", "is", null), eb("parent_id", "not in", eb.selectFrom("main.workspace_calls as b").select("b.id").where("b.tool", "=", "agent-build").where("b.state", "=", "running"))]))
+      .returning(["id", "tool", "args"]));
+    if (cutArgs) {
+      const cuts = failed.flatMap((r) => { const args = cutArgs(r.tool, r.args); return args === null ? [] : [{ id: Number(r.id), set: { args } }]; });
+      if (cuts.length) await markCalls(db, cuts);
+    }
+    return failed;
+  }));
   return rows.map((r) => Number(r.id)).sort((a, b) => a - b);
 }
 
@@ -361,11 +398,11 @@ const START_DEADLINE_PAGE = 500;
  */
 export async function countStartDeadlines(db: Db, nowMs: number, windowMs: number): Promise<{ exec: number; relay: number; since: string | null }> {
   const q = queryDb(db);
-  const start = (eb: any) => kx.jsonText(db, eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end(), "$.start");
+  const start = () => kx.jsonText(db, kx.jsonReadable(db, "result"), "$.start");
   const counts = await q.all(q.k.selectFrom("main.workspace_calls")
-    .select((eb) => [start(eb).as("start"), eb.fn.countAll<number>().as("n")] as const)
+    .select((eb) => [start().as("start"), eb.fn.countAll<number>().as("n")] as const)
     .where("state", "=", "failed").where("finished_at", ">=", new Date(nowMs - windowMs).toISOString())
-    .where((eb) => eb(start(eb), "in", ["exec", "relay"])).groupBy("start"));
+    .where((eb) => eb(start(), "in", ["exec", "relay"])).groupBy("start"));
   const out = { exec: 0, relay: 0, since: null as string | null };
   for (const c of counts) if (c.start === "exec" || c.start === "relay") out[c.start] = Number(c.n);
   if (!out.exec && !out.relay) return out;
@@ -376,7 +413,7 @@ export async function countStartDeadlines(db: Db, nowMs: number, windowMs: numbe
     const page = await q.all(q.k.selectFrom("main.workspace_calls").select("finished_at")
       .where("state", "=", "failed").where("finished_at", ">=", new Date(lo).toISOString())
       .$if(below !== null, (b) => b.where("finished_at", "<", new Date(below!).toISOString()))
-      .where((eb) => eb(start(eb), "in", ["exec", "relay"])).orderBy("finished_at", "desc").limit(START_DEADLINE_PAGE));
+      .where((eb) => eb(start(), "in", ["exec", "relay"])).orderBy("finished_at", "desc").limit(START_DEADLINE_PAGE));
     for (const r of page) {
       if (r.finished_at === null) continue;
       const ms = Date.parse(r.finished_at);
@@ -409,8 +446,8 @@ export async function loadCallAccounting(db: Db, workspaceId: number, skipTools:
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.workspace_calls")
     .select((eb) => {
-      const res = eb.case().when(kx.jsonValid(db, "result")).then(eb.ref("result")).end();
-      const arg = eb.case().when(kx.jsonValid(db, "args")).then(eb.ref("args")).end();
+      const res = kx.jsonReadable(db, "result");
+      const arg = kx.jsonReadable(db, "args");
       const num = (path: string) => kx.jsonNum(db, res, `$.acct.${path}`);
       return ["id", "n", "run_id", "tool", "state", "started_at", num("ms").as("ms"), num("bytes").as("bytes"), num("bg").as("bg"), num("limit").as("lim"), num("ref").as("ref"),
         num("ended").as("ended"), num("images").as("images"), num("later").as("later"), kx.jsonBool(db, arg, "$.background").as("background"), kx.jsonNum(db, arg, "$.timeout_sec").as("timeout")] as const;
@@ -429,7 +466,7 @@ export async function countKeptImages(db: Db, workspaceId: number, runId: number
   const r = await q.get(q.k.selectFrom("main.workspace_calls").select((eb) => eb.fn.countAll<number>().as("n"))
     .where("workspace_id", "=", workspaceId).where("id", "<", beforeId).where(kx.inList(db, "tool", IMAGE_TOOLS))
     .where((eb) => runId === null ? eb("run_id", "is", null) : eb("run_id", "=", runId))
-    .where(kx.jsonType(db, "result", "$.images[0].data"), "=", "text"));
+    .where(kx.jsonType(db, kx.jsonReadable(db, "result"), "$.images[0].data"), "=", "text"));
   return Number(r?.n ?? 0);
 }
 
@@ -471,7 +508,7 @@ export async function pruneWorkspaceImageBatch(db: Db, nowMs: number, after: num
   const q = queryDb(db);
   const rows = await q.all(q.k.selectFrom("main.workspace_calls as c").innerJoin("main.workspaces as w", "w.id", "c.workspace_id").select(["c.id", "c.result"])
     .where("w.ended_at", "is not", null).where("w.ended_at", "<", before).where(kx.inList(db, "c.tool", IMAGE_TOOLS))
-    .where("c.id", ">", after).where(kx.jsonType(db, "c.result", "$.images[0].data"), "=", "text").orderBy("c.id").limit(PRUNE_BATCH));
+    .where("c.id", ">", after).where(kx.jsonType(db, kx.jsonReadable(db, "c.result"), "$.images[0].data"), "=", "text").orderBy("c.id").limit(PRUNE_BATCH));
   if (!rows.length) return { rows: 0, last: after };
   const note = `${IMAGE_KEEP_MS / 86_400_000} days after the workspace ended`;
   const stubs = rows.flatMap((r) => {

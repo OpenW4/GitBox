@@ -11,14 +11,14 @@ import { TimeAgo } from "../../ui/atoms/TimeAgo";
 import { ItemRef } from "../../ui/molecules/ItemRef";
 import { Block, ErrorLine, Page, useUrlState } from "../admin/parts";
 import { FailingChecks } from "./parts";
-import { ownerOfRepo } from "../../lib/links";
+import { githubRepoUrl, repoLabel, repoPath } from "../../lib/links";
 import { safeHref } from "../../ui/safeHref";
 
 const STATES: MainCiState[] = ["red", "optional", "running", "superseded", "none", "green"];
 const rank = (s: MainCiState) => STATES.indexOf(s);
 const sha7 = (s: string) => s.slice(0, 7);
 /** A page of the repo on GitHub, or null when its owner is not known. */
-const gh = (repo: string, tail: string): string | null => { const o = ownerOfRepo(repo); return o === null ? null : `https://github.com/${o}/${encodeURIComponent(repo)}/${tail}`; };
+const gh = (repo: string, tail: string): string | null => { const base = githubRepoUrl(repo); return base === null ? null : `${base}/${tail}`; };
 
 const Out = ({ url, label }: { url: string | null; label: string }) => url === null ? <span className="size-5 shrink-0" /> : (
   <a href={safeHref(url)} target="_blank" rel="noopener noreferrer" title={label} aria-label={label} className="relative z-10 inline-flex size-5 shrink-0 items-center justify-center text-ink/55 hover:text-accent-ink">
@@ -65,12 +65,11 @@ function StateCell({ r }: { r: MainCiRepo }) {
   );
 }
 
-const repoPath = (repo: string) => `/repos/${encodeURIComponent(repo)}`;
 
 function RepoCell({ r }: { r: MainCiRepo }) {
   return (
     <Link to={repoPath(r.repo)} className="code font-medium hover:underline after:absolute after:inset-0">
-      {r.repo}
+      {repoLabel(r.repo)}
     </Link>
   );
 }

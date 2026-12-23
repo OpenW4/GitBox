@@ -10,7 +10,7 @@
 // review-replay-facts.mjs it also runs from stdin (`node --input-type=module - <args> < review-cost.mjs`), with module paths
 // resolved against the working directory, the AutoCraft root.
 //
-// Tasks name a repository by its short name ("designcraft"), so an owner given with <repo> or --repo ("storytold/designcraft") is
+// Tasks name a repository by its short name ("designcraft"), so an owner given with <repo> or --repo ("<owner>/designcraft") is
 // dropped. With <repo> and numbers, each named pull request that has no ended full review gets its tasks listed under the table
 // (id, kind, scope, state, outcome, created, ended), which shows why it did not match; --json gives them as `unmatched`.
 //

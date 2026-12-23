@@ -12,7 +12,7 @@ import { SCRATCH } from "./scratch.ts";
 
 mkdirSync(SCRATCH, { recursive: true });
 const db = await connectDb(join(mkdtempSync(join(SCRATCH, "mcp-merge-queue-")), "t.db"));
-await trackRepo(db, "op", "storytold/photocraft");
+await trackRepo(db, "op", "home-org/photocraft");
 await putRepos(db, [{ name: "photocraft", visibility: "public" }]);
 const T = "2026-11-05T00:00:00Z";
 /** A PR next() queued for merge at its head, approved by mira. */

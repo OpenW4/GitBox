@@ -14,6 +14,7 @@ import {
 import { scaled } from "../remote/time-scale.ts";
 import { assertFence, isFenced } from "../db/fence.ts";
 import { guardedApi, inClusterApi } from "./kube-api.ts";
+import { kubeletMarker } from "./lost-nodes.ts";
 import type { WorkspaceCallRow } from "../data/build/types.ts";
 import { OWN_CALLS, WAIT_LIMIT, WorkspaceSession, type ClaimedRow, type ToolImage, type WorkspaceToolResult } from "./workspace-tools.ts";
 import { CALL_GRACE_MS, capJson, cleanOutput, isWorkspaceInfra } from "./workspaces.ts";
@@ -313,7 +314,7 @@ export function jobSession(db: Db, workspaceId: number): ToolSession {
   if (!m) sessions.set(db, m = new Map());
   let s = m.get(workspaceId);
   if (!s) {
-    const api = inClusterApi();
+    const api = inClusterApi({ onKubeletUnreachable: kubeletMarker(db) });
     // A job inherits its runner's fence (AUTOCRAFT_FENCE): once another copy leads, its commands no longer reach the pod.
     s = api ? new WorkspaceSession(db, guardedApi(api, () => assertFence(db)), workspaceId) : { call: async () => refusal("this runner is not in the cluster, so it cannot reach the workspace") };
     m.set(workspaceId, s);
@@ -392,10 +393,11 @@ export class WorkspaceRows {
     // Pipelined, the claim goes out with the transaction's BEGIN.
     const parsed = await retryRows(db, () => db.write(async () => {
       const rows = (await claim(deadlineAt)).filter((r) => !this.#running.has(r.id));
-      // The session gets the whole arguments; the row keeps them cut to its record size.
+      // The session gets the arguments whole and as sent; the row keeps them cut to its record size, with a NUL or lone surrogate
+      // as sent too: a takeover that finds the command not started in the pod runs it from the row's arguments (takeOver).
       const parsed = rows.map((r) => ({ ...r, parsed: parseArgs(r.args), stored: JSON.stringify(capJson(parseArgs(r.args) ?? {})) }));
       const cut = parsed.filter((r) => r.stored !== r.args);
-      if (cut.length) await markCalls(db, cut.map((r) => ({ id: r.id, set: { args: r.stored } })));
+      if (cut.length) await markCalls(db, cut.map((r) => ({ id: r.id, exact: ["args"], set: { args: r.stored } })));
       return parsed;
     }, { rows: true, pipeline: true }));
     // The kills exec in the pod, so they run after the claim's transaction.
@@ -562,7 +564,8 @@ export class WorkspaceServer {
 
   /**
    * Claims and starts the queued calls. One serve runs at a time: one asked for meanwhile runs once more after it (a call queued
-   * after its claim), and every caller waits for that.
+   * after its claim), and every caller waits for that. A pass that fails does not end the serve while another was asked for: the
+   * last pass's outcome is every caller's, so a caller is never answered with the failure of a claim that began before it asked.
    */
   async serve(): Promise<void> {
     if (this.#serving) {
@@ -571,10 +574,18 @@ export class WorkspaceServer {
     }
     this.#serving = (async () => {
       try {
+        let failure: { e: unknown } | null;
         do {
           this.#again = false;
-          await this.#serveOnce();
+          failure = null;
+          try {
+            await this.#serveOnce();
+          } catch (e) {
+            if (isFenced(e)) throw e;
+            failure = { e };
+          }
         } while (this.#again);
+        if (failure) throw failure.e;
       } finally {
         this.#serving = null;
       }

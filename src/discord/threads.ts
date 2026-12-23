@@ -19,6 +19,8 @@ import { forgetReplyAuthor } from "../data/item/index.ts";
 import type { ItemRef } from "../commands/parsed.ts";
 import type { DiscordKeys } from "./keys.ts";
 import type { DiscordRest, MessageBody } from "./rest.ts";
+import { keyOrWritten, shownRef } from "../owners.ts";
+import { fitText } from "./repo-ids.ts";
 
 /** The REST calls an answer that may start a thread makes. */
 export type ThreadRest = Pick<DiscordRest, "createMessage"> & { startThread(channelId: string, messageId: string, name: string): Promise<{ id: string }> };
@@ -61,7 +63,7 @@ export async function followOf(db: Db, keys: DiscordKeys, targetHash: string): P
 
 /** The targets that follow each item, by `repo#number` (short repo name); an item nobody follows is absent. */
 export async function followersOf(db: Db, keys: DiscordKeys, items: readonly ItemRef[]): Promise<Map<string, Follow[]>> {
-  const byItem = await dc.loadFollowsOfItems(db, items.map((i) => `${i.repo.split("/").pop()!}#${i.number}`));
+  const byItem = await dc.loadFollowsOfItems(db, items.map((i) => `${keyOrWritten(i.repo)}#${i.number}`));
   const targets = await dc.loadFollows(db, [...byItem.values()].flatMap((rows) => rows.map((r) => r.targetHash)));
   const all = new Map(followsOf(keys, [...targets.values()].flat()).map((f) => [f.targetHash, f]));
   return new Map([...byItem].map(([key, rows]) => [key, rows.flatMap((r) => all.get(r.targetHash) ?? [])]));
@@ -75,7 +77,7 @@ export async function follow(db: Db, keys: DiscordKeys, o: {
   const sealed = keys.seal({ guildId: o.target.guildId, channelId: o.target.channelId, messageId: o.target.messageId, at: o.at, author: o.author }, o.targetHash);
   const before = new Date(Date.parse(o.at) - FOLLOW_KEEP_DAYS * 86_400_000).toISOString();
   await dc.saveFollows(db, o.items.map((i) => ({
-    targetHash: o.targetHash, repo: i.repo.split("/").pop()!, number: i.number, kind: o.target.kind, channelHash: o.channelHash, sealed, command: o.command, login: o.login, at: o.at,
+    targetHash: o.targetHash, repo: keyOrWritten(i.repo), number: i.number, kind: o.target.kind, channelHash: o.channelHash, sealed, command: o.command, login: o.login, at: o.at,
   })), before);
 }
 
@@ -100,7 +102,7 @@ export async function forgetFollowsOf(db: Db, keys: DiscordKeys, userId: string)
 
 /** "review · photocraft#123 (+2)", within Discord's 100 characters. */
 export const threadName = (command: string, items: readonly ItemRef[]): string =>
-  `${command.slice(0, 60)} · ${items[0]!.repo.split("/").pop()!}#${items[0]!.number}${items.length > 1 ? ` (+${items.length - 1})` : ""}`.slice(0, 100);
+  fitText(`${command.slice(0, 60)} · ${shownRef(keyOrWritten(items[0]!.repo), items[0]!.number)}${items.length > 1 ? ` (+${items.length - 1})` : ""}`, 100);
 
 /**
  * Posts the answer to a person's command message and makes its target follow the items that ran (`ran`). A message sent in a

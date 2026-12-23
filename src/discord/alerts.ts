@@ -2,7 +2,7 @@
 // inbox names it (the starter, the approver and the item's chat participants, src/item/questions.ts) in a repo where it may answer,
 // with the link and the command that answers it. A question of an item only the automatic merge rule started has an empty inbox and
 // sends none. Stored per message: the question's id and when it was asked, nothing else about the content.
-import { loadAccess, loadPermissionsOfLogins, permKey, readsUseApp, isWrite, savePermissions, type PermEntry } from "../data/access/index.ts";
+import { loadLiveAccess, loadPermissionsOfLogins, permKey, readsUseApp, isWrite, savePermissions, type PermEntry } from "../data/access/index.ts";
 import { loadTrackedRepos } from "../data/control/index.ts";
 import { addSentAlerts, loadAlertOptIns, loadAlertState, pruneSentAlerts, removeAlertOptIns, saveAlertOptIn } from "../data/discord/index.ts";
 import { openQuestionsForMany } from "../data/item/index.ts";
@@ -13,6 +13,7 @@ import type { Question } from "../item/contract.ts";
 import { commandsText } from "../item/line.ts";
 import type { DiscordKeys } from "./keys.ts";
 import { loginOf } from "./links.ts";
+import { itemPath } from "../../web/src/lib/links.ts";
 import type { Call, Interactions } from "./interactions.ts";
 import { RestError, type DiscordRest } from "./rest.ts";
 import { ghPermission, type PermissionReader } from "../github/author-permission.ts";
@@ -73,7 +74,7 @@ export function mayReceive(facts: ReceiveFacts, login: string, role: Role, repos
 
 /** Whether the login may receive alerts on any tracked repo. Turning alerts on takes a write permission of any age: the alert pass reads a stale one again before it sends. */
 export async function mayAlert(db: Db, login: string): Promise<boolean> {
-  const [access, tracked, perms, app] = await db.together(() => Promise.all([loadAccess(db, [login]), loadTrackedRepos(db), loadPermissionsOfLogins(db, [login]), readsUseApp(db)]));
+  const [access, tracked, perms, app] = await db.together(() => Promise.all([loadLiveAccess(db, [login]), loadTrackedRepos(db), loadPermissionsOfLogins(db, [login]), readsUseApp(db)]));
   const role = roleOf(access.get(login.toLowerCase())?.role);
   if (role === "operator") return true;
   if (role !== "maintainer") return false;
@@ -102,7 +103,7 @@ export function buildQuestionMessage(q: Question, title: string, baseUrl: string
   } else {
     lines.push(t("Answer with /autocraft do and what to do, for example: hold {ref}", { ref: item }));
   }
-  if (baseUrl) lines.push(`${baseUrl.replace(/\/+$/, "")}/items/${encodeURIComponent(q.item.repo)}/${q.item.number}`);
+  if (baseUrl) lines.push(`${baseUrl.replace(/\/+$/, "")}${itemPath(q.item.repo, q.item.number)}`);
   return lines.join("\n").slice(0, 1990);
 }
 
@@ -211,7 +212,7 @@ export class Alerts {
     for (const [login, open] of await openQuestionsForMany(db, logins)) asked.set(login, open.filter((q) => q.askedAt > since && tracked.has(q.item.repo)));
     const rows = [...new Map([...asked.values()].flat().map((q) => [q.id, q])).values()];
     const [access, permRows, shown] = await db.together(() => Promise.all([
-      loadAccess(db, logins), loadPermissionsOfLogins(db, logins), loadShown(db, rows.map((q) => q.item)),
+      loadLiveAccess(db, logins), loadPermissionsOfLogins(db, logins), loadShown(db, rows.map((q) => q.item)),
     ]));
     const people: Alerter[] = [];
     for (const a of state.alerters) {

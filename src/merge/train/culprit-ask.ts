@@ -3,6 +3,7 @@
 // flake verdict come out. The logs, titles and diffs are the PRs' own text: untrusted data. No Node imports (the prompt registry
 // imports this file).
 import { wholeReplyJson } from "../../core/reply-json.ts";
+import { shownRepo } from "../../owners.ts";
 
 /** Characters of all the PRs' diffs together, and of one PR's at most; a PR's diff past its share is cut and its file list kept. */
 export const CULPRIT_DIFFS_CAP = 120_000;
@@ -43,7 +44,7 @@ export function cutAsk(a: CulpritAsk): CulpritAsk {
 /** The data block of the prompt: the cut ask as JSON indented by one space, with `<` escaped so no text can close the block. */
 export const culpritState = (a: CulpritAsk): string => {
   const c = cutAsk(a);
-  return JSON.stringify({ repo: c.repo, failed_checks: c.checks, pull_requests: c.prs }, null, 1).replace(/</g, "\\u003c");
+  return JSON.stringify({ repo: shownRepo(c.repo), failed_checks: c.checks, pull_requests: c.prs }, null, 1).replace(/</g, "\\u003c");
 };
 
 const confidenceOf = (v: unknown): number | undefined => (typeof v === "number" && v >= 0 && v <= 1 ? v : undefined);

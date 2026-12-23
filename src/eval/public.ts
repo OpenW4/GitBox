@@ -114,6 +114,7 @@ export async function loadScrubber(db: Db): Promise<Scrub> {
   return publicScrubber({
     ...names,
     hosts: [...names.hosts, ...hostsOfEnv(), hostname()].filter((h) => h && !GITHUB_HOSTS.has(h.toLowerCase()) && !/^(?:localhost|127\.0\.0\.1)$/i.test(h)),
-    repos: [...repos].map(([name, r]) => ({ name, owner: r.owner ?? null, public: r.visibility === "public" })),
+    // A renamed repo is known by its key and by its name on GitHub; text may hold either.
+    repos: [...repos].flatMap(([name, r]) => [...new Set([name, r.gh_name ?? name])].map((n) => ({ name: n, owner: r.owner ?? null, public: r.visibility === "public" }))),
   });
 }

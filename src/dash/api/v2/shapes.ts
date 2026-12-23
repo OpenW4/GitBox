@@ -114,6 +114,8 @@ export type ItemResponse = ItemFacts & StateFields & {
   breaks: { consumer: string; uses: number }[];
   /** The reader may answer and command in this repo. */
   canAct: boolean;
+  /** The open decision's reassignment (ReassignShape); null when it has no open decision or the reader cannot see it. */
+  reassign: ReassignShape | null;
   /** For a reader who may act: whether a model can read what they write here now (own, opted-in, busy, none), and whether a change can run. */
   talk: Talk | null;
   /** The items the duplicate check found to be duplicates of this one, the one kept as the main item first; empty when veiled. */
@@ -337,6 +339,16 @@ export type RequestReply = { result: RequestResult; /** The item's view after th
  * whose work waits for a Task Runner. `line` says what was cancelled; a refusal (work already running) is a 409 with its reason.
  */
 export type WithdrawReply = { line: string; item: ItemResponse | null };
+
+/** `POST /api/v2/items/:repo/:n/reassign`: the refusal or confirmation line, and the item's page after the move. */
+export type ReassignReply = { line: string; item: ItemResponse | null };
+
+/**
+ * An open decision's reassignment as the page shows it: `with` are the logins it is shown to now (its assignee), `candidates` the
+ * logins it may move to (write access, role above viewer), `mayReassign` whether the reader may move it (src/item/reassign.ts).
+ * Null when the item has no open decision or the reader cannot see it.
+ */
+export type ReassignShape = { with: string[]; candidates: string[]; mayReassign: boolean };
 
 /** `GET /api/v2/enabled`: whether the new core is on (setting core_v2); the web shows the v2 pages only then. */
 export type V2Enabled = { on: boolean };

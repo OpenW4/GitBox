@@ -763,7 +763,7 @@ test("on an item that asks, a person's pushing task routes and AutoCraft's own w
   const person = { task: task(1, "conflict", { requestedBy: by("mira"), trigger: { update: "github:mira:1" } as Task["trigger"] }), row: row(1, asking), sched: { rank: null, kept: false } };
   const own = { task: task(2, "conflict"), row: row(2, asking), sched: { rank: null, kept: false } };
   const rule = { task: task(3, "conflict", { requestedBy: by(AUTO_RULE) }), row: row(3, asking), sched: { rank: null, kept: false } };
-  const cands = queuedCandsOf([person, own, rule], T, new Map([["app", { on: true }]]), true, new Set());
+  const cands = queuedCandsOf([person, own, rule], T, new Map([["app", { on: true, fix: true, merge: true }]]), true, new Set());
   assert.deepEqual(cands.map((c) => c.task.id), [1]);
   const a = aheadOf(view([runner("mira")]), [person, own, rule]);
   assert.deepEqual(a.order.map((e) => e.item), ["app#1"]);

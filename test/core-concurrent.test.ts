@@ -37,6 +37,7 @@ import type { Effect } from "../src/effects/contract.ts";
 import { rowViolations } from "./sim/property.ts";
 import { rng } from "./sim/generate.ts";
 import { needsPg, testDatabase } from "./test-db.ts";
+import { putRepos, TEST_OWNER } from "./helpers/repos.ts";
 import { queryDb } from "../src/db/query-db.ts";
 import { savePick } from "../src/data/runners/picks.ts";
 import { submitLease } from "../src/data/runners/calls-submit.ts";
@@ -946,7 +947,7 @@ test("merge domain: an item step that releases an ejection runs again under the 
 // ---- the item domain: the mirror's sync writes ---------------------------------------------------------------------------
 
 const issueNode = (repo: string, number: number, title: string) => ({
-  __typename: "Issue", repository: { name: repo }, number, title, body: "", url: `u${number}`, author: { login: "x" },
+  __typename: "Issue", repository: { name: repo, owner: { login: TEST_OWNER } }, number, title, body: "", url: `u${number}`, author: { login: "x" },
   authorAssociation: "NONE", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-12-01T10:00:00Z", closedAt: null, state: "OPEN",
   labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 0 }, stateReason: null, comments: { nodes: [] },
 });
@@ -957,6 +958,7 @@ test("item domain: a sync write of an item runs beside another item's held write
   try {
     const [a, b] = [await t.open({ app: true }), await t.open({ app: true })];
     await setDomains(a, "item");
+    await putRepos(a, { name: "app" });
     const held = holdOpenWrite(a, [itemDomain({ repo: "app", number: 1 })]);
     holds.push(held);
     await sleep(100);
@@ -979,6 +981,7 @@ test("item domain: a sync write binds a new author id in a write of its own unde
   try {
     const [a, b] = [await t.open({ app: true }), await t.open({ app: true })];
     await setDomains(a, "item");
+    await putRepos(a, { name: "app" });
     const held = holdOpenWrite(a, [itemDomain({ repo: "app", number: 99 })]);
     holds.push(held);
     await sleep(100);

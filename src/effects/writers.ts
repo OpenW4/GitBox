@@ -6,19 +6,27 @@
 // it (mayHaveSent), and returns what it finds instead of writing again.
 import type { Db } from "../db/index.ts";
 import type { Effect, EffectRow, RestartResult } from "./contract.ts";
+import type { PrReview } from "../task/contract.ts";
 import { effectMarker, FOLLOW_UP_CAPPED, mayHaveSent, type EffectWriters, type OutboxBatch } from "./outbox.ts";
-import { clearEffectError } from "../data/effects/index.ts";
+import { clearEffectError, sentEffects, waitingEffects } from "../data/effects/index.ts";
+import { aboutParts, postedReviews, readThreads, threadFix, threadsOf, type ResolveResult } from "./resolve-threads.ts";
 import { comparedDigest, comparedIssuesOf, FollowUpCapError, followUpCapHold } from "./followups.ts";
 import { t } from "../i18n/index.ts";
 import { InfraError } from "./infra.ts";
-import { itemId, type ItemKey } from "../item/contract.ts";
+import { isRateLimited, rateLimited } from "../github/unsent.ts";
+import { emit } from "../item/events.ts";
+import { readCovers, readOutside } from "../task/outside.ts";
+import { loadOutsideReads } from "../data/task/index.ts";
+import { leftOut, uncounted } from "../task/review/outside-access.ts";
+import { itemId, type ItemKey, type Part } from "../item/contract.ts";
 import { redMainWriters } from "../item/red-main-pr.ts";
 import { carryWriters } from "../item/carry.ts";
 import type { NoticeSender } from "./notice.ts";
-import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreRuns, guardReads, liveOf, type GuardReads, type Live } from "../github/guard.ts";
-import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghRerunFailed, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
+import { guardCoreDismiss, guardCoreEffect, guardCoreFiling, guardCoreResolve, guardCoreRuns, guardReads, liveOf, type GuardReads, type Live } from "../github/guard.ts";
+import { closeItem, createIssue, duplicateClose, ensureLabel, ghApproveRun, ghComment, ghDeleteOwnBranch, ghDismissReview, ghEditComment, ghEditOwnPr, ghOwnReview, ghPrReview, ghRerunFailed, ghResolveThread, ghRestartRuns, httpStatus, NOT_WAITING, type CloseHow } from "../github/write.ts";
 import { authFailure, defaultLaneDeps, laneOf } from "../github/user-lane.ts";
 import { readGate } from "../merge/changes-requested.ts";
+import { TAKEOVER_READING } from "../task/takeover-text.ts";
 import { queueBuildCheck } from "../task/build-check.ts";
 import type { Note } from "../github/note.ts";
 import { writeStatusComment } from "../prstatus/write.ts";
@@ -33,7 +41,7 @@ import { NO_PERMISSION } from "../merge/ci-approval.ts";
 import type { WaitingRun } from "../data/merge/types.ts";
 import { exec as realExec, type Exec, type ExecResult } from "../github/git.ts";
 import { Client, type Querier } from "../mirror.ts";
-import { slugOf } from "../owners.ts";
+import { ghNameOf, slugOf } from "../owners.ts";
 import { envVar } from "../env.ts";
 import { readKeyFile, readTokenFile, type DiscordKeys } from "../discord/keys.ts";
 import type { ThreadRest } from "../discord/threads.ts";
@@ -212,6 +220,42 @@ async function comment(db: Db, d: WriterDeps, e: Effect, body: string, note: Not
   return first ?? { url: null };
 }
 
+/**
+ * A review of a pull request (Effect `comment` with `review`): one pull request review with inline comments (src/github/write.ts
+ * ghPrReview), else the review as comments (`comment`). The comments go out when the PR is closed or at another head than the review
+ * read, when GitHub refuses the review for good (a 4xx but a rate limit, the secondary one's 403 too: an inline anchor outside the diff, a permission the identity
+ * lacks), and when an earlier send already posted them. Its body carries the row's marker, so a resend finds it first.
+ */
+async function prReview(db: Db, d: WriterDeps, e: Of<"comment">, review: PrReview, row: EffectRow, reads: GuardReads): Promise<unknown> {
+  const asComment = (why: string): Promise<unknown> => comment(db, d, e, e.body, noteOf(e), "core-comment", row, reads, e.more).then((r) => ({ ...r, asComment: why }));
+  if (mayHaveSent(row)) {
+    const found = (await marked(d, e.item, `pulls/${e.item.number}/reviews`, "", row))[0];
+    if (found !== undefined) return { url: found.split(" ").pop() ?? null, review: true };
+    if (await postedComment(d, e.item, row)) return await asComment("an earlier send posted it as a comment");
+  }
+  const g = await grants(db, e, reads);
+  const live = (d.live ?? ((x: Db) => liveOf(x, d.querier())))(db);
+  const r = await ghPrReview({ db, login: ACTOR }, g.item, d.exec, live, "core-pr-review", { repo: e.item.repo, number: e.item.number, head: review.head, body: `${review.body}\n\n${effectMarker(row)}`, comments: review.comments }, noteOf(e), { effect: row.id });
+  if ("refused" in r) return await asComment(r.refused);
+  if (r.code !== 0) {
+    const status = httpStatus(r);
+    // GitHub's secondary rate limit answers 403: the review waits for the limit (src/effects/paced.ts), as comments would hit it too.
+    if (status !== null && status >= 400 && status < 500 && status !== 429 && !rateLimited(r.stderr || r.stdout)) return await asComment(`GitHub refused the review: ${oneLine(r.stderr || r.stdout)}`);
+    throw failed(`${itemId(e.item)}: the review was not posted`, r);
+  }
+  return { url: reviewUrl(r.stdout), review: true, inline: review.comments.length };
+}
+
+/** The page of a posted review: the API answer's `html_url`, or the URL a replayed write recorded. */
+function reviewUrl(out: string): string | null {
+  try {
+    const u = (JSON.parse(out) as { html_url?: unknown } | null)?.html_url;
+    if (typeof u === "string") return u;
+  } catch { /* a replay's URL line */ }
+  const line = out.trim().split("\n").pop() ?? "";
+  return line.startsWith("https://") ? line : null;
+}
+
 const noteOf = (e: Of<"comment">): Note => (e.note ? { by: "model", kind: e.note.kind, model: e.note.model } : { by: "fixed" });
 
 /** The waiting runs of a fork's PR at `head`: the checks sync's record, else read from GitHub. */
@@ -333,7 +377,7 @@ export type FiledFollowUp = { number: number; url: string; repo: string; comment
  * issue gets the follow-up label, made once per repo and job; when the label cannot be made the repo's issues of the job are
  * filed without it.
  */
-async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow, batch?: OutboxBatch): Promise<FiledFollowUp> {
+async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: EffectRow, batch?: OutboxBatch): Promise<FiledFollowUp | { skipped: string }> {
   const g = await guardCoreFiling(db, e.item, e.as, e.repo ?? e.item.repo, batch?.reads);
   if ("refused" in g) throw new Error(g.refused);
   const repo = g.repo;
@@ -351,6 +395,9 @@ async function openIssue(db: Db, d: WriterDeps, e: Of<"open-issue">, row: Effect
       if (said && on) return { number: Number(on), url: said, repo: r, commented: true };
     }
   }
+  // A part whose author does not count (src/task/review/outside-access.ts) files nothing, also when its filing was queued already.
+  const part = e.part === undefined ? undefined : (await loadItemRow(db, e.item))?.parts.find((p) => p.n === e.part);
+  if (part && (uncounted(part) || leftOut(part))) return { skipped: `part ${part.n} is a finding by ${part.outside!.login}, whose write access is not confirmed` };
   const w = { db, login: ACTOR };
   const note: Note = { by: "model", kind: "follow-up", model: null };
   const compared = comparedIssuesOf(row.result);
@@ -450,8 +497,25 @@ async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: Effec
   const w = { db, login: ACTOR };
   const { repo, number } = e.item;
   if (e.assign) return { assigned: await claimForWork(w, g.item, q, repo, number, it.kind, me, { effect: row.id }, (line) => console.log(line), true) };
-  const info = await (it.kind === "pr" ? pullRequestInfo(q, ownerOf(repo), repo, number) : issueInfo(q, ownerOf(repo), repo, number));
+  const info = await (it.kind === "pr" ? pullRequestInfo(q, ownerOf(repo), ghNameOf(repo), number) : issueInfo(q, ownerOf(repo), ghNameOf(repo), number));
   return { unassigned: await releaseItem(w, g.item, q, repo, number, info, me, { effect: row.id }) };
+}
+
+/**
+ * Reads the PR's open outside findings live and stores the reading under the head the effect was sent for (readOutside), worked or
+ * failed; when GitHub gives another head it stores nothing (that head has its own effect). Then it tells the item: fresh findings
+ * start a fix-up. Nothing waits on it. A read GitHub's rate limit held back is thrown, so the outbox sends it again and no failure
+ * is counted. One sent for review activity (`after`) that a reading taken since holds reads nothing.
+ */
+async function outsideRead(db: Db, d: WriterDeps, e: Of<"outside-read">): Promise<unknown> {
+  if (e.after !== undefined) {
+    const read = (await loadOutsideReads(db, [e.item])).get(itemId(e.item));
+    if (read?.open && read.head === e.head && readCovers(read.at, e.after)) return { head: e.head, covered: read.at };
+  }
+  const at = new Date().toISOString();
+  const r = await readOutside(db, d.querier(), e.item, e.head, at, isRateLimited);
+  await emit(db, { item: e.item, at, kind: "outside-read", head: e.head, readAt: at });
+  return r.ok ? { head: e.head, open: r.open.length } : r.moved ? { moved: r.error } : { failures: r.failures, error: r.error };
 }
 
 /**
@@ -462,6 +526,7 @@ async function assignment(db: Db, d: WriterDeps, e: Of<"assignment">, row: Effec
  */
 async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row: EffectRow, batch?: OutboxBatch): Promise<unknown> {
   const { repo, number } = e.item;
+  if (e.reading !== TAKEOVER_READING) return { skipped: "the requested changes were read by an earlier version: the takeover starts again" };
   const q = d.querier();
   const read = await readGate(db, q, repo, number, (line) => console.log(line), new Date().toISOString());
   if ("failures" in read) throw new InfraError("github", `${itemId(e.item)}: its reviews could not be read before the dismissal`);
@@ -475,6 +540,61 @@ async function dismissReview(db: Db, d: WriterDeps, e: Of<"dismiss-review">, row
   const out = await ghDismissReview({ db, login: ACTOR }, g, q, live, { repo, number, reviewId: e.reviewId, head: e.head, message: e.body }, { by: "model", kind: "review dismissal", model: null }, { effect: row.id });
   if ("refused" in out) return { skipped: out.refused };
   return { dismissed: e.reviewId, reviewer: e.reviewer, state: out.state };
+}
+
+/**
+ * Resolves the review threads AutoCraft posted for parts whose fix a fix-check confirmed (src/item/reduce.ts threadsFixed), under the
+ * core's grant at the checked head. A part that is no longer fixed by that fix is left out, and so is a thread an earlier send for the
+ * same fix found or made resolved: a person who reopened it has the last word. A thread GitHub no longer has, one a person replied
+ * in, and a PR at another head are no failures. Every thread is tried before a failure is thrown, so the outbox sends the rest again.
+ * A part a same-head review plans again while the threads are read is asked about once more right before each mutation, and its
+ * thread is left open. A review post of AutoCraft's that is still waiting holds back only the parts it is about, which are tried once it settles: the other
+ * parts go first, and the failure for the held ones is thrown after them.
+ */
+async function resolveThreads(db: Db, d: WriterDeps, e: Of<"resolve-threads">, row: EffectRow, batch?: OutboxBatch): Promise<ResolveResult | { skipped: string }> {
+  const { repo, number } = e.item;
+  // Read now, not from the round's cache: a same-head review since the round began may have planned a part again.
+  const now = (await loadItemRow(db, e.item))?.parts ?? [];
+  const madeAt = (now: readonly Part[], p: { n: number; fixedAt: string }): boolean => now.some((x) => x.n === p.n && x.state === "fixed" && x.fixedAt === p.fixedAt);
+  const fixed = e.parts.filter((p) => madeAt(now, p));
+  // A review post still waiting (for a retry, say) may have reached GitHub: the threads of its parts are known once it settles, so
+  // those are tried again then. The other parts go on.
+  const waiting = fixed.length ? await waitingEffects(db, e.item, ["comment"]) : [];
+  const held = fixed.filter((p) => waiting.some((r) => aboutParts(r, new Set([p.n]))));
+  const parts = fixed.filter((p) => !held.includes(p));
+  const late = (): Error => new Error(`${itemId(e.item)}: a review post about part${held.length > 1 ? "s" : ""} ${held.map((p) => p.n).join(", ")} has not settled yet`);
+  const sent = await sentEffects(db, e.item, ["comment", "resolve-threads"]);
+  const reviews = postedReviews(sent, new Set(parts.map((p) => p.n)));
+  if (!reviews.length) {
+    if (held.length) throw late();
+    return { skipped: "no inline comment of AutoCraft's is about these parts" };
+  }
+  const before = new Set(sent.flatMap((r) => (r.effect.kind === "resolve-threads" ? (r.result as Partial<ResolveResult> | null)?.settled ?? [] : [])));
+  const g = await guardCoreResolve(db, e.item, e.head, e.as, batch?.reads);
+  if ("refused" in g) throw new Error(g.refused);
+  const q = d.querier();
+  const threads = await readThreads(q, e.item);
+  const settled: string[] = [], left: NonNullable<ResolveResult["left"]> = [];
+  let failure: { error: unknown } | undefined;
+  for (const p of parts) {
+    for (const t of threadsOf(p.n, reviews, threads)) {
+      const fix = threadFix(t.id, p.fixedAt);
+      if (before.has(fix)) continue;
+      // Asked again right before the mutation, after the live reads: a same-head review may have planned the part again meanwhile.
+      const still = async (): Promise<boolean> => madeAt((await loadItemRow(db, e.item))?.parts ?? [], p);
+      try {
+        const r = await ghResolveThread({ db, login: ACTOR }, g, q, { repo, number, threadId: t.id, head: e.head, fix, still }, { effect: row.id, part: p.n });
+        if (typeof r === "string") settled.push(fix);
+        else if ("moved" in r) return { settled, moved: r.moved };
+        else left.push({ part: p.n, why: r.refused });
+      } catch (error) {
+        failure ??= { error };
+      }
+    }
+  }
+  if (failure) throw failure.error;
+  if (held.length) throw late();
+  return { settled, ...(left.length && { left }) };
 }
 
 /**
@@ -534,7 +654,9 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     }),
   };
   return {
-    comment: (db, e, row, batch) => (e.own ? ownReview(db, d, e, row, batch) : comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch), e.more)),
+    comment: (db, e, row, batch) => (e.own ? ownReview(db, d, e, row, batch)
+      : e.review ? prReview(db, d, e, e.review, row, readsOf(db, batch))
+      : comment(db, d, e, e.body, noteOf(e), "core-comment", row, readsOf(db, batch), e.more)),
     "comment-edit": (db, e, row, batch) => editComment(db, d, e, row, batch),
     "status-comment": (db, e, row) => writeStatusComment(db, e, row, { exec: d.exec }),
     "merge-check": (db, e, row, batch) => writeMergeCheck(db, e, row, { exec: d.exec, ...(batch && { batch }) }),
@@ -550,7 +672,9 @@ export function coreWriters(deps?: Partial<WriterDeps>): EffectWriters {
     notify: (db, e) => notify(db, d, e),
     assignment: (db, e, row, batch) => assignment(db, d, e, row, batch),
     "dismiss-review": (db, e, row, batch) => dismissReview(db, d, e, row, batch),
+    "resolve-threads": (db, e, row, batch) => resolveThreads(db, d, e, row, batch),
     "pr-description": (db, e, row, batch) => prDescription(db, d, e, row, batch),
+    "outside-read": (db, e) => outsideRead(db, d, e),
     ...redMainWriters(),
     ...carryWriters(),
   };

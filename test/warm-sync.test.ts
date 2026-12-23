@@ -30,6 +30,12 @@ function fakeDav() {
       files.delete(path);
       return res.writeHead(201).end();
     }
+    if (req.method === "PROPFIND") {
+      const found = files.has(path) ? [path] : [...files.keys()].filter((p) => p.startsWith(`${path}/`));
+      if (!found.length) return res.writeHead(404).end();
+      const rows = found.map((p) => `<D:response><D:href>/${p}</D:href><D:propstat><D:prop><D:resourcetype/><D:getcontentlength>${files.get(p)!.length}</D:getcontentlength><D:getlastmodified>${new Date().toUTCString()}</D:getlastmodified></D:prop></D:propstat></D:response>`);
+      return res.writeHead(207).end(`<D:multistatus xmlns:D="DAV:">${rows.join("")}</D:multistatus>`);
+    }
     const f = files.get(path);
     if (!f) return res.writeHead(404).end();
     if (req.method === "GET") gets.push(path);

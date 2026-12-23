@@ -165,8 +165,6 @@ export async function openDb(): Promise<Db> {
       const stored = await q.get(q.k.selectFrom("github_app").select("id").where("id", "=", 1).where("keys_enc", "is not", null)).catch(() => undefined);
       if (stored) console.error(`GitHub App keys not read: ${e.message}`);
     });
-    // Landing records an older release kept in task results, including those its pods still write during a rollout.
-    await (await import("./landing-records.ts")).copyLandingRecords(db).catch((e: Error) => console.error(`landing records not copied: ${e.message}`));
     return { db, close };
   });
   return (await proc).db;

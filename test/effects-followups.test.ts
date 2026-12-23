@@ -156,7 +156,7 @@ test("a post-merge review's classed blocking findings, security and data loss to
   await enqueue(db, effects, AT);
   // The repo is tracked and the mirror has the issues as they are filed, so the reducer applies each automatic fix's command.
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: ITEM.repo, added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: ITEM.repo, added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   for (let i = 41; i <= 45; i++) await q.run(q.k.insertInto("main.items").values({ repo: ITEM.repo, number: i, kind: "issue", state: "OPEN", author: "lee", title: `Issue ${i}`, body: "" }));
   let n = 40;
   const numbers = new Map<string, number>();
@@ -212,7 +212,7 @@ test("a comment effect sent again after its lease ran out finds the comment its 
   const db = await tdb.open({ app: true });
   await writeSetting(db, "core_v2", "1");
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
   await reloadRepoOwners(db);
   const item = { repo: "app", number: 1 };
@@ -446,7 +446,7 @@ test("a follow-up that is the same defect as an open follow-up of its file becom
   const db = await tdb.open({ app: true });
   await writeSetting(db, "core_v2", "1");
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
   await reloadRepoOwners(db);
   await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 30, kind: "issue", state: "OPEN", author: "lee", title: "The drain loops", body: "Follow-up to #2.\n\nLoops.\n\nLocation: `src/a.ts:12`", labels: JSON.stringify(["autocraft-followup"]), created_at: AT }));
@@ -499,7 +499,7 @@ async function setupCapFixture(o: { max: string; match: (title: string, issue: n
   await writeSetting(db, "core_v2", "1");
   await writeSetting(db, "followup_daily_max", o.max);
   const q = queryDb(db);
-  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1 }));
+  await q.run(q.k.insertInto("main.tracked_repos").values({ name: "app", added_by: "op", added_at: AT, pipeline: 1, fix_on: 1, merge_on: 1 }));
   await q.run(q.k.insertInto("main.repos").values({ name: "app", owner: TEST_OWNER, default_branch: "main" }).onConflict((oc) => oc.column("name").doUpdateSet({ owner: TEST_OWNER, default_branch: "main" })));
   await reloadRepoOwners(db);
   await q.run(q.k.insertInto("main.items").values({ repo: "app", number: 30, kind: "issue", state: "OPEN", author: "lee", title: "The drain loops", body: "Follow-up to #2.\n\nLoops.\n\nLocation: `src/a.ts:12`", labels: JSON.stringify(["autocraft-followup"]), created_at: AT }));
@@ -716,4 +716,34 @@ test("a comment GitHub's limit holds back keeps the issues a capped follow-up al
   } finally {
     await f.close();
   }
+});
+
+test("a listed finding whose author's write access is not confirmed is filed as no issue, also when its filing was queued already", async () => {
+  const tdb = await testDatabase();
+  const db = await tdb.open({ app: true });
+  await writeSetting(db, "core_v2", "1");
+  await addTrackedRepo(db, { name: ITEM.repo, by: "op" });
+  const part = (access?: "write", login = "eve"): ItemRow["parts"][number] => ({
+    n: 1, title: "Guard the width", source: "outside", blocking: false, severity: "medium", state: "listed", outside: { id: "T1", login, url: null, at: AT, text: "Claim", ...(access && { access }) },
+  });
+  await mergedWith(db, [part("write")]);
+  const [queued] = await followUpEffects(db, ITEM, AT);
+  assert.equal(queued?.kind, "open-issue", "a writer's follow-up is filed");
+  const row = (await loadItemRow(db, ITEM))!;
+  assert.ok(await writeItemRow(db, { ...row, parts: [part()] }, row.version));
+  assert.deepEqual(await followUpEffects(db, ITEM, AT), []);
+  const again = (await loadItemRow(db, ITEM))!;
+  assert.ok(await writeItemRow(db, { ...again, parts: [part(undefined, "coderabbitai")] }, again.version));
+  assert.equal((await followUpEffects(db, ITEM, AT)).length, 1, "the stored app's follow-up, in the fix-up's words, is still filed");
+  const last = (await loadItemRow(db, ITEM))!;
+  assert.ok(await writeItemRow(db, { ...last, parts: [part()] }, last.version));
+  await enqueue(db, [queued!], AT);
+  const sent: string[][] = [];
+  installEffectWriters(coreWriters({ exec: async (_cmd, args) => { sent.push(args); return { code: 1, stdout: "", stderr: "nothing may be sent" }; } }));
+  await runOutbox(db, AT, { send: sendEffect });
+  const [done] = await effectsOf(db, ITEM);
+  assert.equal(done!.state, "done", String(done!.error));
+  assert.match(String((done!.result as { skipped?: string }).skipped), /write access is not confirmed/);
+  assert.deepEqual(sent, []);
+  await tdb.close();
 });

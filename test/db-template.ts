@@ -6,12 +6,19 @@ import { join } from "node:path";
 import { setNewDbSeed } from "../src/db/role.ts";
 import { prebuilt, seedFrom } from "./db-seed.ts";
 import { SCRATCH } from "./scratch.ts";
+import { TEST_OWNER } from "./helpers/test-owner.ts";
 
-/** Builds the template database at `file`: migrated, empty, and folded out of its WAL, so the file is the whole database. */
+/**
+ * Builds the template database at `file`: migrated, empty but for its home owner (TEST_OWNER, as an instance has one), and
+ * folded out of its WAL, so the file is the whole database.
+ */
 export function buildTemplate(file: string): void {
   // Loaded here, not imported: only a process that opens a database needs the schema modules.
-  const { connect } = createRequire(import.meta.url)("../src/db.ts") as typeof import("../src/db.ts");
+  const require = createRequire(import.meta.url);
+  const { connect } = require("../src/db.ts") as typeof import("../src/db.ts");
+  const { HOME_OWNER_KEY } = require("../src/owners.ts") as typeof import("../src/owners.ts");
   const db = connect(file);
+  db.prepare("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(HOME_OWNER_KEY, TEST_OWNER);
   db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   db.close();
 }

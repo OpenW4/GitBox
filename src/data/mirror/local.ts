@@ -294,7 +294,7 @@ export async function saveItems(db: Db, entries: ItemEntry[], o: SaveItemsOption
         const read = reads.get(ref(e))!, was = held.get(ref(e)) ?? null;
         const next = gateReplaces(was, read);
         if (next) replace.push(read);
-        out.gates.set(ref(e), { before: was, after: next ? { ...read, failures: 0, failed_at: null } : was });
+        out.gates.set(ref(e), { before: was, after: next ? { ...read, failures: 0, failed_at: null, approver_failures: was?.approver_failures ?? 0, approver_failed_at: was?.approver_failed_at ?? null } : was });
       }
       if (replace.length) await upsertGates(db, replace);
       if (current.length) {

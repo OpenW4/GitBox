@@ -268,8 +268,12 @@ export class WorkspaceSession {
    * `sibling`: the row is a read-only sibling call's (a review's specialist pass), which does not wait for the seed's fetch.
    * `claimed`: the row was just claimed for this call (its run, its start, the workspace's state then), so it is not read again.
    * `wake`: the channel the settle wakes the row's waiter on.
+   * `ownLimits`: the waits for the workspace to be ready and for the seed's fetch end at their own limits (READY_LIMIT_MS, the
+   * fetch's deadline), not at the call's; the call's wait limit (WAIT_LIMIT, `waitUntil` unused) starts after them, for the waits
+   * that are left. For a call no model waits on, such as an agent workspace's patch setup.
+   * `rowArgs`: the arguments stored on the row (JSON text) in the write that settles it, in place of what the claim left.
    */
-  async call(name: string, args: unknown, row: number, o: { waitUntil?: number; sibling?: boolean; claimed?: ClaimedRow; wake?: string } = {}): Promise<WorkspaceToolResult> {
+  async call(name: string, args: unknown, row: number, o: { waitUntil?: number; sibling?: boolean; claimed?: ClaimedRow; wake?: string; ownLimits?: boolean; rowArgs?: string } = {}): Promise<WorkspaceToolResult> {
     await (this.loaded ??= this.load().catch((e: unknown) => {
       this.loaded = null;
       throw e;
@@ -293,18 +297,23 @@ export class WorkspaceSession {
       out = { text: `refused: the session's ${calls} workspace tool calls are used up; submit your work`, isError: true };
     } else {
       counted.add(row);
-      // The waits before the exec end at the call's wait limit; the exec itself has its own limits.
+      // The waits before the exec end at the call's wait limit; the exec itself has its own limits. With `ownLimits`, the
+      // ready and fetch waits end at their own limits and the call's wait limit starts after them.
       const waits = new AbortController();
-      const timer = setTimeout(() => waits.abort(), Math.max(0, (o.waitUntil ?? Date.now() + WAIT_LIMIT.ms) - Date.now()));
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const arm = (until: number): void => { timer = setTimeout(() => waits.abort(), Math.max(0, until - Date.now())); };
+      if (!o.ownLimits) arm(o.waitUntil ?? Date.now() + WAIT_LIMIT.ms);
+      const signal = o.ownLimits ? undefined : waits.signal;
       try {
         if (!isToolName(name)) throw new Refused(`there is no workspace tool ${JSON.stringify(name.slice(0, 64))}`);
         const checked = checkArgs(name, args);
         // The shared wait goes on for the calls after this one. A workspace the claim found ready needs none.
         if (o.claimed?.workspaceState === "ready") this.readyState = "ready";
-        else await unlessAborted(this.whenReady(), waits.signal, () => `the workspace is coming back${this.readyState ? ` (${this.readyState})` : ""}`);
+        else await unlessAborted(this.whenReady(), signal, () => `the workspace is coming back${this.readyState ? ` (${this.readyState})` : ""}`);
         // A tool that needs the dependencies waits for the seed's fetch, which runs beside the model call; a sibling's is told
         // at once that the fetch still runs, so a review's passes never sit on it.
-        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId, { noWait: o.sibling === true, signal: waits.signal }) : null;
+        const held = NEEDS_DEPENDENCIES.has(name) ? await seedFetchWait(this.db, this.workspaceId, { noWait: o.sibling === true, ...(signal && { signal }) }) : null;
+        if (o.ownLimits) arm(Date.now() + WAIT_LIMIT.ms);
         // The wait ran out: settled like the other waits (a failed row, the wait named, the wait time said).
         if (held === STILL_FETCHING) throw new NotRun("the workspace's dependencies are still being fetched");
         out = held !== null ? { text: held, isError: true } : await this.run(name, checked, row, waits.signal);
@@ -331,8 +340,9 @@ export class WorkspaceSession {
     // Only a row still open: one the relay already answered (its deadline passed) keeps what the session was told.
     this.claimed.delete(row);
     await writeToolCall(this.db, this.workspaceId, row, ["queued", "running"],
-      { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }), ...(start && { start }), ...(later && { later }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at },
-      { touch: at, touchWhen: "always", ...(o.wake && { wake: o.wake }) });
+      { state, result: JSON.stringify({ ...result, ...(acct ? { acct } : {}), ...(infra && { infra, ...(layer && { layer }) }), ...(start && { start }), ...(later && { later }) }), started_at: this.startedAt.get(row) ?? at, finished_at: at, ...(o.rowArgs !== undefined && { args: o.rowArgs }) },
+      // A result with a Later keeps its command as sent (exact): a restart makes the build pod of that command again.
+      { touch: at, touchWhen: "always", ...(o.wake && { wake: o.wake }), ...(later && { exact: ["result"] as const }) });
     this.startedAt.delete(row);
     return result;
   }
@@ -936,7 +946,7 @@ export class WorkspaceSession {
       // The row keeps the reason, so an unmarked call (a failed exec) still reads as not run, here and after a restart.
       await markKilled(this.io(), n).catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the call was not marked killed: ${(e as Error)?.message ?? e}`));
       if (row) {
-        await markCalls(this.db, [{ id, set: { result: JSON.stringify({ ...JSON.parse(row.result ?? "{}"), later: { ...later, notRun: changed } }) } }])
+        await markCalls(this.db, [{ id, exact: ["result"], set: { result: JSON.stringify({ ...JSON.parse(row.result ?? "{}"), later: { ...later, notRun: changed } }) } }])
           .catch((e: unknown) => console.error(`workspace ${this.workspaceId} command ${n}: the not-run reason was not stored: ${(e as Error)?.message ?? e}`));
       }
       this.notRun(id, n, c, changed);

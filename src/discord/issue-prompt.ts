@@ -19,8 +19,9 @@ export const ISSUE_ANSWER_CHARS = 500;
 export const fallbackQuestions = (kind: "bug" | "feature" | undefined): FollowUpId[] => (kind === "feature" ? ["use"] : ["steps", "expected", "env"]);
 
 /** `ref` is not an item: the call is about a form someone filled in. `kind`: what the person said they are reporting (the panel's Report a bug or Request a feature), absent when they did not say. */
-export type IssueQuestionsInput = { ref: string; repo: string; title: string; description: string; kind?: "bug" | "feature" };
-export type IssueDraftInput = { ref: string; repo: string; title: string; description: string; kind?: "bug" | "feature"; answers: { question: string; answer: string }[] };
+/** `repo`: the repo's name in the bot (it routes the call); `shown`: the name the prompt shows (default: repo). */
+export type IssueQuestionsInput = { ref: string; repo: string; shown?: string; title: string; description: string; kind?: "bug" | "feature" };
+export type IssueDraftInput = { ref: string; repo: string; shown?: string; title: string; description: string; kind?: "bug" | "feature"; answers: { question: string; answer: string }[] };
 
 export const SAMPLE_ISSUE_QUESTIONS: IssueQuestionsInput[] = [{
   ref: "discord", repo: "photocraft", title: "WebP export ignores quality", description: "When I export to WebP the quality slider has no effect on the file size.",

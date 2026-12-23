@@ -241,20 +241,20 @@ test("AutoCraft's own label write is not read again by its delivery or the poll,
   assert.equal(res.capped?.waiting, 2, "the rest wait for the next hour");
 
   // GitHub's delivery of our own label change: the mirror holds it, so nothing is queued; someone else's change is.
-  const delivery = (login: string) => ({ action: "labeled", repository: { full_name: "storytold/app", name: "app" }, pull_request: { number: 1, updated_at: after }, sender: { login } });
+  const delivery = (login: string) => ({ action: "labeled", repository: { full_name: "home-org/app", name: "app" }, pull_request: { number: 1, updated_at: after }, sender: { login } });
   assert.equal(await queueDelivery(w.db, "pull_request", delivery("autocraft-test[bot]"), new Date(), "autocraft-test"), 0);
   assert.equal(await queueDelivery(w.db, "pull_request", delivery("alice"), new Date(), "autocraft-test"), 1);
   await w.db.prepare("DELETE FROM sync_requests").run();
   // An edited comment of ours moves no update time of the item: its delivery is read like any other.
-  const edit = { action: "edited", repository: { full_name: "storytold/app", name: "app" }, issue: { number: 1, updated_at: after }, comment: { id: 5 }, sender: { login: "autocraft-test[bot]" } };
+  const edit = { action: "edited", repository: { full_name: "home-org/app", name: "app" }, issue: { number: 1, updated_at: after }, comment: { id: 5 }, sender: { login: "autocraft-test[bot]" } };
   assert.equal(await queueDelivery(w.db, "issue_comment", edit, new Date(), "autocraft-test"), 1);
   await w.db.prepare("DELETE FROM sync_requests").run();
 
   // The poll finds #1 at the update time of our write: the row is not written again (a rewrite would take the title), its read time moves.
-  await w.db.prepare("INSERT INTO settings (key, value) VALUES (?, 'storytold') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(HOME_OWNER_KEY);
+  await w.db.prepare("INSERT INTO settings (key, value) VALUES (?, 'home-org') ON CONFLICT (key) DO UPDATE SET value = excluded.value").run(HOME_OWNER_KEY);
   await reloadRepoOwners(w.db);
   const row = (await w.db.prepare("SELECT title, ci_state, mergeable, review_decision FROM items WHERE repo = 'app' AND number = 1").get()) as Record<string, string | null>;
-  const node = { __typename: "PullRequest", repository: { name: "app", owner: { login: "storytold" } }, number: 1, title: "retitled", updatedAt: after, state: "OPEN",
+  const node = { __typename: "PullRequest", repository: { name: "app", owner: { login: "home-org" } }, number: 1, title: "retitled", updatedAt: after, state: "OPEN",
     mergeable: row.mergeable, reviewDecision: row.review_decision, commits: { nodes: [{ commit: { statusCheckRollup: row.ci_state ? { state: row.ci_state } : null } }] } };
   const search: Querier = validating({ spent: 0, remaining: 5000, async query() { return { search: { issueCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [node] } }; } });
   await syncBySearch(w.db, search, ["app"], before, new Date().toISOString().replace(/\.\d+Z$/, "Z"), []);

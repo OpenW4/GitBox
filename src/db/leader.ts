@@ -168,10 +168,12 @@ async function leaseClient(pg: typeof Pg.default, db: QueryDb, url: string, role
 }
 
 /**
- * Takes the lease of `role` for `holder` when it has expired (or there is none) and returns the new epoch, else
- * undefined. A global write (WriteOptions.global): it holds the writer lock, the write gate and the role's fence lock
- * exclusive, so every fenced write of the earlier holder has ended before the epoch moves, and a serializable write that
- * waited for it reads the new epoch (src/db/write-mode.ts).
+ * Takes the lease of `role` for `holder` when it has expired (or there is none) and returns the new epoch with `sentAt`, the
+ * nowMs() when the statement that sets the lease's end was sent, else undefined. A global write (WriteOptions.global): it holds
+ * the writer lock, the write gate and the role's fence lock exclusive, so every fenced write of the earlier holder has ended
+ * before the epoch moves, and a serializable write that waited for it reads the new epoch (src/db/write-mode.ts). Those waits
+ * can last as long as the longest write in flight; the lease's end is set on the server's clock after them, so `sentAt`, not
+ * the start of the call, is where the lease runs from.
  */
 export async function takeLease(handle: Db, role: LeaderRole, holder: string, leaseMs: number) {
   const db = queryDb(handle);
@@ -179,10 +181,12 @@ export async function takeLease(handle: Db, role: LeaderRole, holder: string, le
   const leases = "leader_leases" as const;
   return await handle.write(async () => {
     await db.get(k.selectNoFrom(sql.raw(takeoverLockSql(role)).as("locked")));
-    return await db.get(k.insertInto(leases).values({ role, holder, epoch: serverMs(), expires_ms: serverMs(leaseMs) })
+    const sentAt = nowMs();
+    const won = await db.get(k.insertInto(leases).values({ role, holder, epoch: serverMs(), expires_ms: serverMs(leaseMs) })
       .onConflict((oc) => oc.column("role").doUpdateSet((eb) => ({ holder, epoch: sql<number>`GREATEST(${eb.ref(`${leases}.epoch`)} + 1, ${serverMs()})`, expires_ms: serverMs(leaseMs) }))
         .where(`${leases}.expires_ms`, "<", serverMs()))
       .returning("epoch"));
+    return won && { epoch: won.epoch, sentAt };
   }, { global: true });
 }
 
@@ -220,7 +224,7 @@ export async function elect(handle: Db, role: LeaderRole, o: ElectOptions = {}):
     void c.end().catch(() => undefined);
   };
   let epoch = 0;
-  /** nowMs() when the winning statement was sent: the lease runs LEASE_MS from no earlier than that. */
+  /** nowMs() when the winning statement was sent, after the takeover's lock waits: the lease runs LEASE_MS from no earlier than that. */
   let wonAt = 0;
   for (;;) {
     if (o.signal?.aborted) {
@@ -235,11 +239,10 @@ export async function elect(handle: Db, role: LeaderRole, o: ElectOptions = {}):
         // The epoch moves in a write transaction, so every write of an earlier holder committed before it or is fenced. It
         // is at least the server's clock in ms, so it stays above every earlier epoch even when the row was lost or
         // replaced (a database copy) or an earlier version counted epochs elsewhere.
-        const sent = nowMs();
         const won = await takeLease(handle, role, holder, leaseMs);
         if (won) {
           epoch = Number(won.epoch);
-          wonAt = sent;
+          wonAt = won.sentAt;
           break;
         }
       }

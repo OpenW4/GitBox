@@ -8,6 +8,7 @@ import type { Db } from "../db/index.ts";
 import { flakeConfig } from "./flakes.ts";
 import { loadMetrics } from "./train/metrics.ts";
 import type { EjectSource, TrainMetrics } from "./train/types.ts";
+import { shownRepo } from "../owners.ts";
 
 /** Nearest-rank percentiles, in minutes rounded to 0.1; null with no samples. */
 export type Pct = { n: number; p50: number | null; p90: number | null };
@@ -186,7 +187,7 @@ export function reportText(r: MergeReport): string {
   const rows = [head, ...r.days.map(line), line(r.total)];
   const widths = head.map((_, i) => Math.max(...rows.map((x) => x[i]!.length)));
   const out = [
-    `merge queue report ${r.repo}, ${r.since} to ${r.until} (UTC days)`,
+    `merge queue report ${shownRepo(r.repo)}, ${r.since} to ${r.until} (UTC days)`,
     ...(r.train ? [trainText(r.train)] : []),
     "latency in minutes as p50/p90 from the merge approval; red-eps: episodes (started by AutoCraft merges); ci-min: CI minutes of car runs; runner-q: runner queue minutes p50/p90; ejected: PRs ejected (held/wrong)",
     ...rows.map((x) => x.map((c, i) => c.padEnd(widths[i]!)).join("  ").trimEnd()),
@@ -203,7 +204,7 @@ export function reportText(r: MergeReport): string {
 function trainText(m: TrainMetrics): string {
   const min = (x: number) => Math.round(x / 6_000) / 10;
   const from = m.ciFrom === "cars" ? "car runs" : m.ciFrom === "main" ? "the default branch's CI" : "the fallback";
-  return `the landing queue's measures now: C ${min(m.ciMs)} min (from ${from}); ${Math.round(m.approvalsPerMin * 600) / 10} approvals per hour over ${min(m.windowMs)} min; `
+  return `the merge train's measures now: C ${min(m.ciMs)} min (from ${from}); ${Math.round(m.approvalsPerMin * 600) / 10} approvals per hour over ${min(m.windowMs)} min; `
     + `ejection share ${m.ejectionShare === null ? "-" : `${Math.round(m.ejectionShare * 100)}%`}; runner queue ${m.queueMs === null ? "-" : `${min(m.queueMs)} min`}; ${Math.round(m.ciMinutes)} CI minutes in that window`;
 }
 

@@ -19,11 +19,12 @@
 ARG NODE_DEV_IMAGE=dhi.io/node:26-debian-dev@sha256:5101bfdf585a219118dbd5c3ed6554d778e95ff1b9d83aad6da1ebb87f26e3fc
 ARG NODE_RUNTIME_IMAGE=dhi.io/node:26@sha256:de8059011a5c409edeb514882b1f7093b8f0610bb3ca582c5470cec9106f6056
 # The last published image of this one, whose dashboard assets the new image
-# keeps serving: the published `main` tag (CI logs in to ghcr before building).
-# A build without access to it, or the first build of a new registry, passes
-# --build-arg PREVIOUS_IMAGE=no-previous-image, an empty stand-in that carries
-# nothing.
-ARG PREVIOUS_IMAGE=ghcr.io/storytold/autocraft:main
+# keeps serving. Every build passes it (CI: the published `main` tag after
+# logging in to ghcr). A build without access to it, or the first build of a new
+# registry, passes --build-arg PREVIOUS_IMAGE=no-previous-image, an empty
+# stand-in that carries nothing. The default is not an image, so a build that
+# forgets the argument fails at the pull.
+ARG PREVIOUS_IMAGE=pass-build-arg-PREVIOUS_IMAGE
 
 # Layer order: every dependency install is keyed on lockfiles only, and the
 # source trees (src, web, worker, docs, scripts) are copied after them, so a

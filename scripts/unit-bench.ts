@@ -194,7 +194,7 @@ try {
 
   // ---- sync ----
   let rev = 0;
-  const node = (i: number) => ({ __typename: "PullRequest", repository: { name: repoOf(i), owner: { login: "storytold" } }, number: 1000 + i, title: `PR ${i}`, body: `Body ${rev} `.repeat(40), url: `https://github.com/storytold/${repoOf(i)}/pull/${1000 + i}`, author: { login: `dev${i % 17}`, __typename: "User", databaseId: 500 + (i % 17) }, authorAssociation: "MEMBER",
+  const node = (i: number) => ({ __typename: "PullRequest", repository: { name: repoOf(i), owner: { login: "acme" } }, number: 1000 + i, title: `PR ${i}`, body: `Body ${rev} `.repeat(40), url: `https://github.com/acme/${repoOf(i)}/pull/${1000 + i}`, author: { login: `dev${i % 17}`, __typename: "User", databaseId: 500 + (i % 17) }, authorAssociation: "MEMBER",
     createdAt: iso(600 + i), updatedAt: iso(5), closedAt: null, state: "OPEN", labels: { nodes: [] }, assignees: { nodes: [] }, commentCount: { totalCount: 4 }, reactionCount: { totalCount: 0 }, isDraft: false, mergedAt: null, additions: 1, deletions: 1, changedFiles: 1, headRefName: "b", headRefOid: `h${i}`, baseRefName: "main", closingIssuesReferences: { nodes: [] }, maintainerCanModify: true, mergeable: "MERGEABLE", reviewDecision: null, commits: { nodes: [] },
     comments: { nodes: Array.from({ length: 4 }, (_, c) => ({ id: `c${i}-${c}`, author: { login: "someone", __typename: "User" }, authorAssociation: "NONE", createdAt: iso(60 - c), body: "A comment", url: "u" })) }, reviews: { nodes: [] } });
   const oneRepo = repos[0]!;
@@ -202,7 +202,7 @@ try {
     if (text.includes("search(")) return { search: { issueCount: nodes.length, pageInfo: { hasNextPage: false, endCursor: null }, nodes } };
     const all = v as { states?: string[] };
     const page = { pageInfo: { hasNextPage: false, endCursor: null }, nodes: text.includes("pullRequests(") && all.states?.[0] === "OPEN" ? nodes : [] };
-    if (text.includes("repositoryOwner")) return { repositoryOwner: { repositories: { ...page, nodes: repos.map((r) => ({ name: r, owner: { login: "storytold" }, visibility: "PUBLIC", isArchived: false, isFork: false, isPrivate: false, defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 4 }, issues: { totalCount: 80 } })) } } };
+    if (text.includes("repositoryOwner")) return { repositoryOwner: { repositories: { ...page, nodes: repos.map((r) => ({ name: r, owner: { login: "acme" }, visibility: "PUBLIC", isArchived: false, isFork: false, isPrivate: false, defaultBranchRef: { name: "main" }, pullRequests: { totalCount: 4 }, issues: { totalCount: 80 } })) } } };
     return { repository: { issues: page, pullRequests: page } };
   } } as unknown as Querier);
   const quiet = async <T>(fn: () => Promise<T>): Promise<T> => { const log = console.log; console.log = () => {}; try { return await fn(); } finally { console.log = log; } };
@@ -242,7 +242,7 @@ try {
     const { writeStatusComment } = await import("../src/prstatus/write.ts");
     const { writeMergeCheck } = await import("../src/merge/check.ts");
     let made = 0;
-    const exec = async (_cmd: string, args: string[]) => ({ code: 0, stderr: "", stdout: args.some((a) => a.includes("check-runs")) ? JSON.stringify({ id: ++made }) : `https://github.com/storytold/${effectRepo}/pull/1#issuecomment-${++made}\n` });
+    const exec = async (_cmd: string, args: string[]) => ({ code: 0, stderr: "", stdout: args.some((a) => a.includes("check-runs")) ? JSON.stringify({ id: ++made }) : `https://github.com/acme/${effectRepo}/pull/1#issuecomment-${++made}\n` });
     const mint = async () => "bench-token";
     installEffectWriters({
       "status-comment": (d, e, row) => writeStatusComment(d, e, row, { exec: exec as never, mint }),

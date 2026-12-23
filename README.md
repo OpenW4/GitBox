@@ -4,7 +4,7 @@ AutoCraft is a model harness for maintaining GitHub repositories with a large ba
 
 Each item has one state (not started, working, waiting, needs answer, on hold, merged, closed). Every wait names what ends it, and every question carries one recommendation that a maintainer answers in words. The models' only way to change a repository is a push through one gate; all GitHub writes go through one write module with `safe-merge`-style checks. Actions run automatically where the rules say they are safe, and otherwise a person starts or approves them. The system is built around maintainers' judgement, which is the limited resource, not around token cost.
 
-Originally written for the [storytold](https://github.com/storytold) craft apps, AutoCraft can also track repositories owned by other GitHub organizations or users via `autocraft-server repos track owner/name` without requiring source edits. See [Track repos and sync](#track-repos-and-sync) for naming and GitHub App sync limitations.
+Originally written for the craft apps, AutoCraft can also track repositories owned by other GitHub organizations or users via `autocraft-server repos track owner/name` without requiring source edits. See [Track repos and sync](#track-repos-and-sync) for naming and GitHub App sync limitations.
 
 ## How it works
 
@@ -17,9 +17,9 @@ Every item is sorted by the cheap stages below. The item work then carries each 
 | Classify | Gives each open item one type label and two flags (security, needs decision). Jev goes first and Haiku gives a second opinion where Jev is unsure. The classification feeds the automatic merge rule. | Jev, Haiku, Sonnet, Opus | no |
 | Priority | Gives each open item a level from P0 to P4, then orders the merge queue and the waiting tasks by a work rank. | Jev, Haiku | no |
 | Duplicates | Finds items that describe the same bug or request as another open item, or one closed in the last year, and compares each group. A duplicate is a signal on the items; it closes nothing and never holds a started item. | Jev, Haiku, Opus, Sonnet | no |
-| Label | Writes each settled type label and flag, and the priority label of pull requests, to GitHub in repos whose switch is on. A label a person set is never changed. | none | yes: automatic work on, or a person's start |
+| Label | Writes each settled type label and flag, and the priority label of pull requests, to GitHub in repos whose Review switch is on. A label a person set is never changed. | none | yes: review switch on, or a person's start |
 | Item work | Carries every item a maintainer started or approved, and every item the automatic merge rule takes, through to merge: one state per item, tasks (review, fix, CI fix, conflict, update, implement, free-form requests) in a workspace session on the item's own branch, one gate for every push, and the merge queue. It stops only for a hard blocker, with one question to the repo's maintainers. | Opus, Sonnet, Haiku, Jev | yes: hard blockers only: scope, author work nobody approved, a step failing twice |
-| Status comments | Keeps one status comment per pull request and issue up to date with its state line, in repos that are on and on every item a person started or approved. The item work's status step queues it and its effects step writes it. | none | no |
+| Status comments | Keeps one status comment per pull request and issue up to date with its state line, in repos whose Review switch is on and on every item a person started or approved. The item work's status step queues it and its effects step writes it. | none | no |
 | Nightly checks and self-evaluation | Runs the hourly self-evaluation of AutoCraft's own records while the setting eval_repo names a repo. The nightly checks are off with the new core and are rebuilt on it later. | Opus | no |
 <!-- stages:end stage-table -->
 
@@ -47,10 +47,16 @@ flowchart TD
 - Untrusted code runs only in a separate build environment (a worker as another OS user, with rootless Podman), never where GitHub or Claude credentials are.
 - Model calls that use tools run inside a bubblewrap sandbox. They get `Read`, `Grep` and `Glob` on read-only checkouts of the public tracked repos, a Haiku explorer subagent, and read-only item tools (search, item, similar items, PR diff) over a snapshot of the public items. Other calls run without tools.
 - Only `src/github/write.ts` writes to GitHub. Every write is recorded in an audit table, and a test fails if another file writes.
-- A person's command is its own approval of the merge, pushes or close it asks for, for that item alone, in any tracked repo. Automatic work, on items nobody started, needs the repo's switch to be On. An operator, or a maintainer with write access to the repo, flips it on the repo page, with `GET/POST /api/repos/:repo/switch`, `autocraft-server repos switch <name> [on|off]` or the MCP tool `set_repo_switch`.
-- The dashboard needs GitHub sign-in. A `maintainer` starts, answers, approves and holds any item, and flips the switch, of the repos they have GitHub write access to. An `operator` does so everywhere and keeps the instance's settings: access, the global switch and limits, prompts, build environments and the GitHub identity. A `viewer` reads.
+- A person's command is its own approval of the merge, pushes or close it asks for, for that item alone, in any tracked repo. Automatic work, on items nobody started, needs the repo's switch of its kind to be On. An operator, or a maintainer with write access to the repo, flips the switches on the repo page, with `GET/POST /api/repos/:repo/switch`, `autocraft-server repos switch <name> [enabled|train|review|fix|merge|mainfix] [on|off]` or the MCP tool `set_repo_switch`; the CLI switches Fix red main only off, since its PRs merge as approved by the person who switched it on. Two switches stop all of a repo's work, whoever asked for it: AutoCraft Enabled (`enabled`) off, AutoCraft starts and writes nothing there; Merge train (`train`) off, nothing lands there and merge commands are refused.
+- The dashboard needs GitHub sign-in. A `maintainer` starts, answers, approves and holds any item, and flips the switches, of the repos they have GitHub write access to. An `operator` does so everywhere and keeps the instance's settings: access, the global switch and limits, prompts, build environments and the GitHub identity. A `viewer` reads.
 - Contributors' own agents reach AutoCraft through an MCP server on the dashboard (`POST /mcp`) with a personal token. They act as their user, with that user's role and repo access, and send the same commands the user can send on GitHub or the dashboard.
-- Each repo has one switch for automatic work. Off, AutoCraft runs only what people start, approve or command there, with all its GitHub writes; items nobody started get no triage beyond the sync, no reviews, fixes or merges. On, it also works the items nobody started, under the automatic merge rule; each maintainer's Task Runner settings decide what runs on their runner. "Fix red main" is a separate per-repo approval that works whether or not the switch is on. The global pipeline switch and the daily limits still apply.
+- Each repo has four switches for automatic work, all Off when it is first tracked. With all four Off, AutoCraft runs only what people start, approve or command there, with all its GitHub writes.
+  - **Review**: triages the items nobody started, and reviews a pull request nobody started once, when it becomes ready for review, if its author is a writer on the repo, a trusted user or a listed contributor. Later pushes are reviewed when someone sends `review`. Off, those items get no triage beyond the sync, and Fix and Merge go Off too.
+  - **Fix**: pushes fix-ups, CI fixes and conflict updates on the work AutoCraft does on its own. Off, its findings are posted as suggestions only. Needs Review On.
+  - **Merge**: the automatic merge rule takes eligible pull requests nobody started to the merge queue. Needs Review On.
+  - **Fix red main**: reruns flaky jobs on a red default branch and opens a fix pull request or an issue, whatever the other three say.
+
+  Turning a switch Off also stops the automatic work of its kind already under way. Each maintainer's Task Runner settings decide what runs on their runner. The global pipeline switch and the daily limits still apply.
 
 See [Trust boundary](docs/pipeline.md#trust-boundary).
 
@@ -143,7 +149,7 @@ autocraft-server repos list
 autocraft-server sync                   # first sync of the tracked repos
 ```
 
-Repo names are unique across owners and case-sensitive. With the GitHub App identity, the app must also be installed on the home owner. See [Tracked repos](docs/operations.md#tracked-repos).
+Two owners may each have a tracked repo of one name. Names are case-sensitive. With the GitHub App identity, the app must also be installed on the home owner. See [Tracked repos](docs/operations.md#tracked-repos).
 
 Newly tracked repositories start with automatic work off. Sync, Embed, and Rank run, and what maintainers start or command runs in full. For recurring sync, install and enable the supplied systemd unit (`deploy/systemd/autocraft-periodic.service`, one long-lived process that also reads webhook items again) or use the periodic service in the Docker Compose deployment. Running the initial sync does not schedule future runs. `autocraft-server embed` populates vectors. With the default model and an empty cache, the first embedding operation downloads the approximately 34 MB model plus supporting files.
 
@@ -156,7 +162,7 @@ autocraft-server dash serve
 
 Sign in at the base URL. Further users are added on the Access page or with `autocraft-server access add <login> [--maintainer]`. Then, on the dashboard:
 
-1. Repos page: approve each repo for the writes you want (labels, comments, fixing, pushing, merging) and switch its pipeline on.
+1. Repos page: approve each repo for the writes you want (labels, comments, fixing, pushing, merging) and switch on its Review, Fix, Merge and Fix red main switches as wanted.
 2. Run the runner: `autocraft-server runner serve`. It runs the pipeline steps, unless the setting `job_host` is `workers`: then it dispatches them to the job workers, which run them ([Job workers](docs/operations.md#job-workers)).
 3. Pipeline page: turn the pipeline on, or `autocraft-server pipeline on`. Set daily limits with `autocraft-server pipeline limit <step> --per-day N`.
 
@@ -197,7 +203,7 @@ Details, including the worker and build environments: [docs/operations.md](docs/
 
 ## Model calls on maintainers' machines
 
-Claude calls are queued, and maintainers' and operators' own Claude Code or Codex subscriptions run them through a small Task Runner (`autocraft`) on their machines, in a sandbox. A Task Runner logs in with `autocraft login`, approved on the Connect page; its credential is separate from an MCP Connector token. Held claims make pickup immediate. Maintainers and operators can also reserve a queued call for their own Task Runners (**Run on my Task Runner** in the model call queue) or switch their Task Runners to Manual only.
+Claude calls are queued, and maintainers' and operators' own Claude Code or Codex subscriptions run them through a small Task Runner (`autocraft`) on their machines, in a sandbox. A Task Runner logs in with `autocraft login`, approved on the Connect page, or, on a server behind Cloudflare Access, with the credential that **Add Task Runner** on the Connect page (or `/autocraft runner connect` in Discord) shows once; its credential is separate from an MCP Connector token. Held claims make pickup immediate. Maintainers and operators can also reserve a queued call for their own Task Runners (**Run on my Task Runner** in the model call queue) or switch their Task Runners to Manual only.
 
 The item core, gates, Jev calls, embeddings, GitHub writes and builds always stay on the server. A Task Runner only receives a call's prompt, read-only checkouts and per-call tools, and sends back a reply. See [User-local inference](docs/operations.md#user-local-inference) for setup, eligibility and limits.
 

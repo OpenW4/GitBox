@@ -17,6 +17,12 @@ import type { Db } from "./db/index.ts";
  * instead of after the lease expires. Interrupted work is simply run again by the next leader.
  */
 const STOP_GRACE_MS = 20_000;
+/**
+ * How long, once the lease is released, the database gets to close before the process exits. Until this process's connections
+ * close, a write it still has open (a round or the item core's background work past the grace) holds the write gate, and the
+ * standby's takeover waits for it with every other write of the install. Exiting ends those transactions; their work runs again.
+ */
+const CLOSE_WAIT_MS = 3_000;
 
 const killGroup = (pid: number, signal: NodeJS.Signals): void => {
   try { process.kill(-pid, signal); } catch { /* already gone */ }
@@ -39,7 +45,8 @@ async function periodic(args: string[]): Promise<void> {
   if (lease.epoch) setFence({ role: "periodic", epoch: lease.epoch });
   const code = command.length ? await runCommand(command, lease.lost, ac.signal) : await runInProcess(db, lease.lost, ac.signal, backup);
   await lease.release();
-  await closeDb();
+  const closed = await Promise.race([closeDb().then(() => true), new Promise<false>((r) => setTimeout(() => r(false), CLOSE_WAIT_MS).unref())]);
+  if (!closed) console.log(`periodic: writes still open ${CLOSE_WAIT_MS / 1000} s after the lease was released; exiting without them`);
   process.exit(ac.signal.aborted ? 0 : code);
 }
 

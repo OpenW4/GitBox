@@ -1,4 +1,4 @@
-// The ArtCraft mark, from storytold/artcraft frontend/apps/artcraft/app/public/artcraft-icon.svg.
+// The ArtCraft mark, from the artcraft repository, frontend/apps/artcraft/app/public/artcraft-icon.svg.
 export function ArtcraftMark({ size, className }: { size: number; className?: string }) {
   return (
     <svg viewBox="0 0 116.34 97.5" width={size} height={(size * 97.5) / 116.34} className={className} aria-hidden>

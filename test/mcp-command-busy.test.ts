@@ -6,8 +6,11 @@ import { commandBusyLine } from "../src/commands/request.ts";
 import { handleMcp, type McpEnv } from "../src/dash/mcp/index.ts";
 import type { Db } from "../src/db/index.ts";
 import { SerializationGaveUp } from "../src/db/write-mode.ts";
+import { ownersOnly, TEST_OWNER } from "./helpers/repos.ts";
 
 test("send_command answers a write that gave up on conflicts with the busy line, not a server error", async () => {
+  // The bare `app` is the home owner's repo.
+  ownersOnly({ app: TEST_OWNER });
   // Every use of the database gives up as a contended serializable write does.
   const db = new Proxy({}, { get: () => { throw new SerializationGaveUp(8, new Error("could not serialize access due to read/write dependencies among transactions")); } }) as Db;
   const env: McpEnv = {

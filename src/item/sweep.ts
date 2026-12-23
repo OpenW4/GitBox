@@ -417,7 +417,7 @@ export async function sweep(db: Db, now: string, deps?: Partial<SweepDeps>, o: S
   return report;
 }
 
-/** The key of the read a facts load leaves for a stored review without its id (FactsDeps.readLater), then the item's id. */
+/** The key of the reads a facts load leaves for after the step (a stored review without its id, an approver's unread access: FactsDeps.readLater), then the item's id. */
 const REVIEW_IDS = "review-ids:";
 
 /** Rows the I1 check creates per read, and reads per sweep: the rest are created by the next sweep. */

@@ -6,6 +6,8 @@ import { formButtonId } from "./issue-draft.ts";
 import { trackedRepos } from "./store.ts";
 import type { Db } from "../db/index.ts";
 import { loadChannelDefaults } from "../data/discord/index.ts";
+import { shownRef } from "../owners.ts";
+import { fitText } from "./repo-ids.ts";
 
 const TITLE_CHARS = 80;
 /** Discord refuses message content over 2,000 characters; matches that don't fit are left out with their buttons. */
@@ -15,14 +17,13 @@ const oneLine = (s: string, n: number): string => (s.length > n ? `${s.slice(0, 
 /** Titles and reasons are plain text in the line: markdown characters are replaced so a title cannot format or link. */
 export const plain = (s: string): string => s.replace(/[[\]()<>*_`~|\\#:@]/g, " ").replace(/\s+/g, " ").trim();
 
-/** The repo whose new-issue page the button opens: the channel's setting (a thread uses its parent's), else the top result's, else the only public tracked repo. Never a private repo. */
-export async function fileRepoUrl(db: Db, channelId: string | undefined, matches: Match[]): Promise<string | null> {
+/** The tracked repo a new issue goes to: the channel's setting (a thread uses its parent's), else the top result's, else the only public tracked repo. Never a private repo. */
+export async function fileRepo(db: Db, channelId: string | undefined, matches: Match[]): Promise<string | null> {
   const set = channelId === undefined ? undefined : (await loadChannelDefaults(db, [channelId])).get(channelId)?.defaultRepo;
   const names = new Set(await publicRepoNames(db));
   const tracked = (await trackedRepos(db)).filter((t) => names.has(t.name));
   const name = (set && names.has(set) ? set : null) ?? (matches[0] && names.has(matches[0].repo) ? matches[0].repo : null) ?? (tracked.length === 1 ? tracked[0]!.name : null);
-  const t = tracked.find((x) => x.name === name);
-  return t ? `https://github.com/${t.owner}/${t.name}` : null;
+  return tracked.find((x) => x.name === name)?.name ?? null;
 }
 
 /** Components V2 replaces `content`: a message with this flag is built from components only. */
@@ -49,7 +50,7 @@ export async function deliver(r: Rendered, send: (body: Body) => Promise<unknown
   }
 }
 
-const sectionText = (m: Match): string => `${m.repo}#${m.number} ${oneLine(plain(m.title), TITLE_CHARS)}${m.pr ? " (PR)" : ""}${m.merged ? " (merged)" : m.closed ? " (closed)" : ""}`;
+const sectionText = (m: Match): string => `${shownRef(m.repo, m.number)} ${oneLine(plain(m.title), TITLE_CHARS)}${m.pr ? " (PR)" : ""}${m.merged ? " (merged)" : m.closed ? " (closed)" : ""}`;
 
 /** Each result is a section: its text with its link button beside it, so a button is never far from the issue it opens. "File a new issue" and the other actions sit in a row at the end. */
 export async function renderMatches(db: Db, matches: Match[], question: string, channelId: string | undefined, noneId?: string): Promise<Rendered> {
@@ -63,18 +64,18 @@ export async function renderMatches(db: Db, matches: Match[], question: string, 
     sections.push({
       type: 9,
       components: [{ type: 10, content: text }],
-      accessory: { type: 2, style: 5, label: `${m.repo}#${m.number}`.slice(0, 80), url: m.url },
+      accessory: { type: 2, style: 5, label: fitText(shownRef(m.repo, m.number), 80), url: m.url },
     });
     shown.push(m);
   }
   if (!sections.length) sections.push({ type: 10, content: "No matching issue found." });
   const buttons: unknown[] = [];
-  const repo = await fileRepoUrl(db, channelId, shown);
+  const repo = await fileRepo(db, channelId, shown);
   // `noneId` is the button of the search form's reply: it continues that session instead of opening the form again.
   if (noneId) buttons.push({ type: 2, style: 2, label: "None of these, file a new one", custom_id: noneId });
-  else if (repo) buttons.push({ type: 2, style: 2, label: "File a new issue", custom_id: formButtonId(repo.split("/").pop()!, question) });
+  else if (repo) buttons.push({ type: 2, style: 2, label: "File a new issue", custom_id: formButtonId(repo, question) });
   const lines = shown.map((m, i) => `${i + 1}. ${sectionText(m)}`);
-  const numbered: unknown[] = shown.map((m, i) => ({ type: 2, style: 5, label: `${i + 1} · ${m.repo}#${m.number}`.slice(0, 80), url: m.url }));
+  const numbered: unknown[] = shown.map((m, i) => ({ type: 2, style: 5, label: fitText(`${i + 1} · ${shownRef(m.repo, m.number)}`, 80), url: m.url }));
   const all = [...numbered, ...buttons];
   const rows: unknown[] = [];
   for (let i = 0; i < all.length; i += ROW_BUTTONS) rows.push({ type: 1, components: all.slice(i, i + ROW_BUTTONS) });

@@ -188,3 +188,12 @@ test("a classed blocker is checked, not fixed, when the approval comes from a ru
   const f = facts(row([part(1, { stop: "regression" })], { approved: rule, started: rule }));
   assert.ok(next(f).type === "ask", "the rule asks a person before any fix");
 });
+
+test("a finding that names the part a fresh check decides is that part's, also when another part has its title, file and line", () => {
+  const same = { title: REGRESSION.title, file: REGRESSION.file, line: REGRESSION.line };
+  const r = row([part(1, { blocking: false, ...same }), part(2, { class: "regression", ...same, verify: { want: "drop", head: HEAD, by: MIRA.login, at: NOW } })]);
+  const after = checked(r, task({ trigger: { verify: [2] } }), [{ ...REGRESSION, part: 2 }]);
+  assert.deepEqual(after.parts.map((p) => p.n), [1, 2], "no part is added");
+  assert.equal(partOf(after, 2).verify?.verdict, "confirmed");
+  assert.deepEqual(partOf(after, 1), partOf(r, 1), "the other part takes nothing from the check's finding");
+});

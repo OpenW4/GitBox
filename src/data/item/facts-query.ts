@@ -12,7 +12,7 @@ import type { EffectRow } from "../../effects/contract.ts";
 import type { Task } from "../../task/contract.ts";
 import { registerKeySource, namedKeys, type KeySource } from "../keys.ts";
 import { effectsFrom, effectsQuery, itemRowsFrom, itemRowsQuery, openQuestionsFrom, openQuestionsQuery } from "./index.ts";
-import { carryCandidatesQuery, liveTasksQuery, ownChainQuery, tasksFrom, tasksWindowQuery, triesQueries, type TriesRows } from "../task/index.ts";
+import { carryCandidatesQuery, liveTasksQuery, outsideReadsFrom, outsideReadsQuery, ownChainQuery, tasksFrom, tasksWindowQuery, triesQueries, type OutsideRead, type TriesRows } from "../task/index.ts";
 import { linksFrom, linksQuery, liveRepinsQuery, prDepsFrom, prDepsQuery, repoDepsFrom, repoDepsQuery, type ItemLink, type PrDeps, type RepoDep } from "../deps/index.ts";
 import { itemsFrom, itemsQuery, prMirrorFrom, prMirrorQuery } from "../mirror/items.ts";
 import { checksFrom, checksQuery, gatesFrom, gatesQuery, repoCiSignalsFrom, repoCiSignalsQuery } from "../mirror/checks.ts";
@@ -86,6 +86,8 @@ export type FactsRows = {
   /** The keys' repos' CI signals (loadRepoCiSignals) and pins on other repos (loadRepoDeps). */
   ciSignals: Map<string, RepoCiSignals>;
   repoDeps: RepoDep[];
+  /** The keys' outside readings (outside_reads), by item id. */
+  outsideReads: Map<string, OutsideRead>;
 };
 
 /** A JSON row set's rows as a plain read gives them: Postgres JSON booleans as 1/0, and a value SQLite embedded as JSON (a nested row set) as its text. */
@@ -129,7 +131,7 @@ export function factsColumns(db: Db, keys: readonly ItemKey[], o: { taskWindow: 
     batches: batchViews(db).where("b.id", "in", batchMembershipQuery(db, refs).clearSelect().clearOrderBy().select("b.id")),
     triesTasks: t.tasks, triesRuns: t.runs, own: ownChainQuery(db, pairs), carry: carryCandidatesQuery(db, want.as("k"), pairs),
     refusals: landing.refusals, resolutions: landing.resolutions, ejections: ejectionsQuery(db).where(kx.refIn(db, "merge_ejections", pairs)),
-    repoDeps: repoDepsQuery(db, { repos }), ...Object.fromEntries(repos.map((repo, i) => [`ciSignals${i}`, repoCiSignalsQuery(db, repo)])),
+    repoDeps: repoDepsQuery(db, { repos }), outsideReads: outsideReadsQuery(db, pairs), ...Object.fromEntries(repos.map((repo, i) => [`ciSignals${i}`, repoCiSignalsQuery(db, repo)])),
   };
 }
 
@@ -143,7 +145,7 @@ export function emptyFactsRows(): FactsRows {
     rows: new Map(), live: new Map(), links: { from: new Map(), to: new Map() }, latestMain: new Map(), prs: new Map(), cards: new Map(), impls: new Map(), checks: new Map(),
     commits: new Map(), files: new Map(), made: new Map(), approvals: new Map(), membership: new Map(), reads: new Map(), gates: new Map(), quiet: new Set(), prDeps: new Map(),
     released: new Map(), perms: new Map(), questions: new Map(), tasks: new Map(), effects: new Map(), settled: new Map(), comments: new Map(), batches: new Map(),
-    tries: { tasks: [], runs: [], own: [], carry: [] }, landing: { refusals: [], resolutions: [] }, ejections: new Map(), ciSignals: new Map(), repoDeps: [],
+    tries: { tasks: [], runs: [], own: [], carry: [] }, landing: { refusals: [], resolutions: [] }, ejections: new Map(), ciSignals: new Map(), repoDeps: [], outsideReads: new Map(),
   };
 }
 
@@ -197,6 +199,7 @@ export function addFactsRows(out: FactsRows, part: readonly ItemKey[], col: (nam
     for (const row of r(name)) (into as unknown[]).push(row);
   }
   add(out.ejections, ejectionsFrom(r("ejections")));
+  outsideReadsFrom(r("outsideReads"), out.outsideReads);
   const repos = [...new Set(part.map((k) => k.repo))];
   repoCiSignalsFrom(repos.flatMap((_, i) => r(`ciSignals${i}`)), repos, out.ciSignals);
   // In the statement's order (by repo, then upstream).

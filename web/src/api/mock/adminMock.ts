@@ -4,6 +4,7 @@
 import { appIdentityBlocker } from "../../lib/identity";
 import type { Api } from "../client";
 import type {
+  AccessBlock,
   AccessEntry,
   AccessOverview,
   AccessToken,
@@ -16,11 +17,12 @@ import type {
   SessionInfo,
   Tier,
   TrackedRepo,
+  TrustedUser,
   User,
   WhitelistRule,
 } from "../types";
-import { AUTHORS, MOCK_REPO_OWNERS, NOW, REPO_OPEN, REPOS, rng } from "./fixtures";
-import { repoOnMock } from "./repoSwitchMock";
+import { AUTHORS, MOCK_HOME, MOCK_REPO_OWNERS, NOW, REPO_OPEN, REPOS, rng } from "./fixtures";
+import { clearSwitchesMock, mainFixingMock, repoOnMock, switchesMock } from "./repoSwitchMock";
 
 const H = 3600_000;
 const D = 24 * H;
@@ -107,32 +109,37 @@ export const MAINTAINER_WRITES = new Set(["designcraft", "craft-libs"]);
 /** Whether the mock user may run the repo: an operator, or a maintainer with write access. */
 export const mayRunMock = (me: { role: string }, repo: string): boolean => me.role === "operator" || (me.role === "maintainer" && MAINTAINER_WRITES.has(repo));
 
+const OFF = { enabled: false, train: false, review: false, fix: false, merge: false, mainfix: false };
+
 function buildRepos(role: string): TrackedRepo[] {
   const r = rng(77);
   const tracked = REPO_OPEN.map(([name, open]) => {
     const prs = Math.round(open * (0.3 + r() * 0.2));
     const toAdd = Math.round(prs * (0.4 + r() * 0.3));
     const labels = { toAdd, skipped: Math.round(prs * 0.2), conflicts: r() < 0.3 ? Math.floor(r() * 4) : 0 };
-    return { name, owner: MOCK_REPO_OWNERS[name] ?? "storytold", tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
-      mainFixing: name === "designcraft" ? { approved: true, approvedBy: "ochre-fox", approvedAt: iso(3 * D) } : { approved: false, approvedBy: null, approvedAt: null },
+    return { name, owner: MOCK_REPO_OWNERS[name] ?? MOCK_HOME, tracked: true, openPrs: prs, openIssues: open - prs, mirrored: Math.round(open * (3.5 + r())), syncedAt: iso((2 + r() * 40) * 60_000), labels, optionalChecks: name === "designcraft" ? ["sonarcloud / SonarCloud Scan"] : [], seenChecks: ["gate / test", "gate / lint", "sonarcloud / SonarCloud Scan", "docs / link-check"], on: repoOnMock(name), switches: switchesMock(name), canSwitch: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)), canManage: role === "operator" || (role === "maintainer" && MAINTAINER_WRITES.has(name)),
+      mainFixing: mainFixingMock(name),
       buildFeatures: [{ feature: "push-tests" as const, on: name === "designcraft" }, { feature: "batch-build" as const, on: false },
         { feature: "implement" as const, on: name === "designcraft" || name === "photocraft" }] };
   });
-  const rest = UNTRACKED.map((name) => ({ name, owner: "storytold", tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, canSwitch: false, canManage: false, buildFeatures: [] }));
+  const rest = UNTRACKED.map((name) => ({ name, owner: MOCK_HOME, tracked: false, openPrs: Math.floor(r() * 30), openIssues: Math.floor(r() * 80), mirrored: name === "craft-docs-archive" ? 412 : 0, syncedAt: name === "craft-docs-archive" ? iso(12 * D) : null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: false, canManage: false, buildFeatures: [] }));
   return [...tracked, ...rest];
 }
 
 const ACCESS: Omit<AccessEntry, "sessions">[] = [
-  { login: "ochre-fox", role: "operator", addedBy: "cli", addedAt: iso(30 * D), note: null, agentWorkspaces: null, agentBuilds: null },
-  { login: "kiri-n", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: "Maintainer for the photo and vector apps.", agentWorkspaces: 2, agentBuilds: 2 },
-  { login: "mosswood", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: null, agentWorkspaces: null, agentBuilds: null },
-  { login: "glasswing", role: "viewer", addedBy: "ochre-fox", addedAt: iso(12 * D), note: "Reads progress for the monthly report.", agentWorkspaces: null, agentBuilds: null },
-  { login: "tidewater", role: "viewer", addedBy: "ochre-fox", addedAt: iso(5 * D), note: null, agentWorkspaces: null, agentBuilds: null },
-  { login: "pixel-wrangler", role: "viewer", addedBy: "kiri-n", addedAt: iso(2 * D), note: "Frequent contributor; asked to follow the queue.", agentWorkspaces: null, agentBuilds: null },
+  { login: "ochre-fox", role: "operator", addedBy: "cli", addedAt: iso(30 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: false },
+  { login: "kiri-n", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: "Maintainer for the photo and vector apps.", agentWorkspaces: 2, agentBuilds: 2, viaGithub: false },
+  { login: "mosswood", role: "maintainer", addedBy: "ochre-fox", addedAt: iso(21 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: false },
+  { login: "lumen-tide", role: "maintainer", addedBy: "github-write", addedAt: iso(3 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: true },
+  { login: "glasswing", role: "viewer", addedBy: "ochre-fox", addedAt: iso(12 * D), note: "Reads progress for the monthly report.", agentWorkspaces: null, agentBuilds: null, viaGithub: false },
+  { login: "tidewater", role: "viewer", addedBy: "ochre-fox", addedAt: iso(5 * D), note: null, agentWorkspaces: null, agentBuilds: null, viaGithub: false },
+  { login: "pixel-wrangler", role: "viewer", addedBy: "kiri-n", addedAt: iso(2 * D), note: "Frequent contributor; asked to follow the queue.", agentWorkspaces: null, agentBuilds: null, viaGithub: false },
 ];
 
 /** The instance settings agent_workspaces_per_login and agent_build_slots_per_login. */
 const AGENT_DEFAULTS = { workspaces: 8, builds: 8 };
+
+let blocks: AccessBlock[] = [{ login: "quartz-heron", by: "ochre-fox", at: iso(9 * D) }];
 
 const UA = [
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
@@ -190,13 +197,13 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
   const repos = buildRepos(me.role);
   const access = structuredClone(ACCESS);
   const setupLinks: GithubSetupLink[] = [
-    { id: "l1", org: "storytold", createdBy: me.login, createdAt: new Date(NOW - 2 * H).toISOString(), expiresAt: new Date(NOW + 7 * D - 2 * H).toISOString() },
+    { id: "l1", org: MOCK_HOME, createdBy: me.login, createdAt: new Date(NOW - 2 * H).toISOString(), expiresAt: new Date(NOW + 7 * D - 2 * H).toISOString() },
     { id: "l2", org: "glasswing", createdBy: me.login, createdAt: new Date(NOW - 3 * D).toISOString(), expiresAt: new Date(NOW + 4 * D).toISOString() },
   ];
-  /** The allowed owners: glasswing, storytold and harborlight (not installed yet); the app's installation on lumenworks is not allowed. */
+  /** The allowed owners: glasswing, the home org and harborlight (not installed yet); the app's installation on lumenworks is not allowed. */
   const appOwners: { login: string; addedBy: string; addedAt: string }[] = [
     { login: "glasswing", addedBy: me.login, addedAt: new Date(NOW - 5 * D).toISOString() },
-    { login: "storytold", addedBy: me.login, addedAt: new Date(NOW - 5 * D).toISOString() },
+    { login: MOCK_HOME, addedBy: me.login, addedAt: new Date(NOW - 5 * D).toISOString() },
     { login: "harborlight", addedBy: me.login, addedAt: new Date(NOW - 1 * D).toISOString() },
   ];
   /** The app's owner and owners of tracked repos, which stay allowed. */
@@ -206,7 +213,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
     return r ? `${r.owner} owns the tracked repo ${r.name}` : null;
   };
   const isAllowed = (login: string) => appOwners.some((o) => o.login.toLowerCase() === login.toLowerCase());
-  /** The mock app: registered unless removed (?unregistered shows the registration form), installed on storytold for two repos. */
+  /** The mock app: registered unless removed (?unregistered shows the registration form), installed on the home org for two repos. */
   const appStatus = (): GithubAppStatus => {
     const registered = !appRemoved && (typeof location === "undefined" || !location.search.includes("unregistered"));
     return {
@@ -215,7 +222,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
       links: [...setupLinks],
       installations: registered ? [
         { id: 101, owner: "glasswing", type: "Organization" as const, selection: "selected" as const, repos: ["glasswing/photocraft", "glasswing/designcraft", "glasswing/filmcraft"], createdAt: new Date(NOW - 40 * D).toISOString() },
-        { id: 102, owner: "storytold", type: "Organization" as const, selection: "selected" as const, repos: ["storytold/filmcraft", "storytold/designcraft"], createdAt: new Date(NOW - 30 * D).toISOString() },
+        { id: 102, owner: MOCK_HOME, type: "Organization" as const, selection: "selected" as const, repos: [`${MOCK_HOME}/filmcraft`, `${MOCK_HOME}/designcraft`], createdAt: new Date(NOW - 30 * D).toISOString() },
         { id: 103, owner: "lumenworks", type: "Organization" as const, selection: "all" as const, repos: ["lumenworks/inkwell", "lumenworks/lantern"], createdAt: new Date(NOW - 2 * H).toISOString() },
       ].map((i) => ({ ...i, allowed: isAllowed(i.owner), protected: keptWhy(i.owner) !== null })) : [],
       allowedOwners: appOwners.map((o) => ({ ...o, kept: keptWhy(o.login) })),
@@ -240,6 +247,15 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
   const log = (action: string, target: string | null, details: Record<string, unknown> | null = null) => {
     auditLog.unshift({ at: nowIso(), login: me.login, action, target, details });
   };
+  /** Trusted users by repo: two on designcraft, one on photocraft. */
+  const trusted = new Map<string, TrustedUser[]>([
+    ["designcraft", [
+      { login: "lindqvist-ux", githubId: 4120771, addedBy: "ochre-fox", addedAt: new Date(NOW - 9 * D).toISOString() },
+      { login: "pallas-qa", githubId: 9081234, addedBy: me.login, addedAt: new Date(NOW - 2 * H).toISOString() },
+    ]],
+    ["photocraft", [{ login: "mirelle-ko", githubId: 7712003, addedBy: "ochre-fox", addedAt: new Date(NOW - 21 * D).toISOString() }]],
+  ]);
+  const trustedOf = (name: string) => [...(trusted.get(name) ?? [])].sort((a, b) => a.login.localeCompare(b.login));
   const requireRun = (name: string) => {
     if (!mayRunMock(me, name)) throw new Error("only an operator, or a maintainer with write access to the repo, changes its settings");
   };
@@ -259,8 +275,10 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
 
   const overview = (): AccessOverview => ({
     entries: access.map((e) => ({ ...e, sessions: sessions.filter((s) => s.login === e.login).length })).sort((a, b) => a.role.localeCompare(b.role) || a.login.localeCompare(b.login)),
+    blocks,
     sessions: sessions.map((s, i) => ({ ...s, current: s.login === me.login && i === sessions.findIndex((x) => x.login === me.login) })),
     tokens: structuredClone(agentTokens),
+    bearerStillUsed: agentTokens.filter((t) => t.bearer).length,
     agentDefaults: { ...AGENT_DEFAULTS },
   });
   const entry = (login: string) => {
@@ -318,36 +336,43 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
       },
     },
     repoAdmin: {
-      list() {
+      settings(name) {
         if (me.role === "viewer") throw new Error("only operators and maintainers read the repo settings");
-        return wait([...repos].sort((a, b) => Number(b.tracked) - Number(a.tracked) || a.name.localeCompare(b.name)));
+        const r = repos.find((x) => x.name === name);
+        if (!r) throw new Error(`${name} is not a known repo`);
+        if (r.tracked) Object.assign(r, { on: repoOnMock(name), switches: switchesMock(name), mainFixing: mainFixingMock(name) });
+        // A repo's settings read its label plan, the slowest read of the page.
+        return wait(r, 800);
       },
       async track(name) {
         requireOperator("manage tracked repos");
-        const [owner, bare] = name.includes("/") ? name.split("/") as [string, string] : ["storytold", name];
+        const [owner, bare] = name.includes("/") ? name.split("/") as [string, string] : [MOCK_HOME, name];
         if (!/^[A-Za-z0-9._-]{1,100}$/.test(bare)) throw new Error("Not a repo name.");
         let r = repos.find((x) => x.name === bare);
         if (r?.tracked) throw new Error(`${name} is already tracked`);
-        if (!r) repos.push((r = { name: bare, owner, tracked: true, openPrs: null, openIssues: null, mirrored: 0, syncedAt: null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, canSwitch: operator, canManage: operator,
+        if (!r) repos.push((r = { name: bare, owner, tracked: true, openPrs: null, openIssues: null, mirrored: 0, syncedAt: null, labels: null, mainFixing: null, optionalChecks: [], seenChecks: [], on: false, switches: OFF, canSwitch: operator, canManage: operator,
           buildFeatures: (["push-tests", "batch-build", "implement"] as const).map((feature) => ({ feature, on: false })) }));
         r.tracked = true;
         r.labels ??= { toAdd: 0, skipped: 0, conflicts: 0 };
         r.mainFixing ??= { approved: false, approvedBy: null, approvedAt: null };
         log("repo-track", name);
         changed();
-        return this.list();
+        return wait([...repos].sort((a, b) => Number(b.tracked) - Number(a.tracked) || a.name.localeCompare(b.name)));
       },
-      async untrack(name) {
+      async untrack(written) {
         requireOperator("manage tracked repos");
-        const r = repos.find((x) => x.name === name);
-        if (!r?.tracked) throw new Error(`${name} is not tracked`);
+        const [owner, name] = written.includes("/") ? written.split("/") as [string, string] : [MOCK_HOME, written];
+        const r = repos.find((x) => x.name === name && (x.owner ?? owner) === owner);
+        if (!r?.tracked) throw new Error(`${written} is not tracked`);
         r.tracked = false;
         r.labels = null;
         r.mainFixing = null;
         r.on = false;
+        r.switches = OFF;
+        clearSwitchesMock(name);
         log("repo-untrack", name);
         changed();
-        return this.list();
+        return wait([...repos].sort((a, b) => Number(b.tracked) - Number(a.tracked) || a.name.localeCompare(b.name)));
       },
       async setOptionalCheck(name, check, on) {
         requireRun(name);
@@ -359,15 +384,28 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         changed();
         return wait(structuredClone(repos.find((x) => x.name === name)!), 40);
       },
-      async approveMainFixing(name, approved) {
+      trustedUsers(name) {
         requireRun(name);
-        const r = repos.find((x) => x.name === name);
-        if (!r?.tracked || !r.mainFixing) throw new Error(`${name} is not tracked`);
-        if (r.mainFixing.approved === approved) throw new Error(`${name} is ${approved ? "already" : "not"} approved for fixing a red main`);
-        r.mainFixing = approved ? { approved, approvedBy: me.login, approvedAt: new Date().toISOString() } : { approved, approvedBy: null, approvedAt: null };
-        log(approved ? "mainfix-approve" : "mainfix-revoke", name);
-        changed();
-        return wait(structuredClone(r), 40);
+        return wait(trustedOf(name));
+      },
+      async addTrustedUser(name, login) {
+        requireRun(name);
+        const l = login.trim().replace(/^@/, "");
+        if (!/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(l)) throw new Error(`not a GitHub login: "${l}"`);
+        if (/bot$/i.test(l)) throw new Error(`${l} is not a person's account`);
+        if (trustedOf(name).some((u) => u.login.toLowerCase() === l.toLowerCase())) throw new Error(`${l} is already trusted on ${name}`);
+        const githubId = [...l].reduce((a, c) => a * 31 + c.charCodeAt(0), 7) % 90_000_000 + 1_000_000;
+        trusted.set(name, [...trustedOf(name), { login: l, githubId, addedBy: me.login, addedAt: nowIso() }]);
+        log("trusted-add", name, { login: l, githubId });
+        return write(trustedOf(name));
+      },
+      async removeTrustedUser(name, githubId) {
+        requireRun(name);
+        const u = trustedOf(name).find((x) => x.githubId === githubId);
+        if (!u) throw new Error(`GitHub user ${githubId} is not trusted on ${name}`);
+        trusted.set(name, trustedOf(name).filter((x) => x !== u));
+        log("trusted-remove", name, { login: u.login, githubId: u.githubId });
+        return write(trustedOf(name));
       },
       async setBuildFeature(name, feature, on) {
         const r = repos.find((x) => x.name === name);
@@ -458,7 +496,8 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         requireOperator("manage access");
         if (!/^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(login)) throw new Error(`not a GitHub login: "${login}"`);
         if (access.some((x) => x.login.toLowerCase() === login.toLowerCase())) throw new Error(`${login} is already on the access list`);
-        access.push({ login, role, addedBy: me.login, addedAt: nowIso(), note: note?.trim() || null, agentWorkspaces: null, agentBuilds: null });
+        access.push({ login, role, addedBy: me.login, addedAt: nowIso(), note: note?.trim() || null, agentWorkspaces: null, agentBuilds: null, viaGithub: false });
+        blocks = blocks.filter((b) => b.login.toLowerCase() !== login.toLowerCase());
         log("access-add", login, { role });
         return write(overview());
       },
@@ -467,6 +506,7 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
         const e = entry(login);
         keepOperator(e);
         access.splice(access.indexOf(e), 1);
+        blocks = [...blocks.filter((b) => b.login !== e.login), { login: e.login, by: me.login, at: nowIso() }].sort((a, b) => a.login.localeCompare(b.login));
         const n = sessions.filter((s) => s.login === e.login).length;
         sessions = sessions.filter((s) => s.login !== e.login);
         log("access-remove", e.login, { role: e.role, sessions: n });
@@ -475,8 +515,9 @@ export function createAdminMock(me: User, changed: () => void): AdminApi {
       async setRole(login, role) {
         requireOperator("manage access");
         const e = entry(login);
-        if (e.role === role) throw new Error(`${login} already has that role`);
+        if (e.role === role && !e.viaGithub) throw new Error(`${login} already has that role`);
         keepOperator(e);
+        e.viaGithub = false;
         const n = sessions.filter((s) => s.login === e.login).length;
         log("access-role", e.login, { from: e.role, to: role, sessions: n });
         e.role = role;

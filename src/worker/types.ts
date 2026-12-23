@@ -58,7 +58,9 @@ export type ClaimedTask = {
   sourceMaxBytes?: number;
   /** The setting `sourceMaxBytes` comes from (`source_max_mib` or `source_max_mib:<repo>`), which a refusal over it names; absent from an older coordinator. */
   sourceSetting?: string;
-  /** Every repo owner the server knows, by repo name: a worker has no database to look up the task's repo or the repos its CI gate reads. */
+  /** Every repo's `owner/name` on GitHub the server knows, by repo key: a worker has no database to look up the task's repo or the repos its CI gate reads. */
+  slugs?: Record<string, string>;
+  /** Every repo owner the server knows, by repo key: all an older server sends (owners.ts slugIn). */
   owners?: Record<string, string>;
   /** The instance's gate workflow and extra checkouts (ext-checkouts.ts); absent: no gate. */
   gateConfig?: GateConfig;

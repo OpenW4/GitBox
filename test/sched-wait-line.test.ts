@@ -44,7 +44,7 @@ const REPOS = ["app", "lib", "web"] as const;
 
 /** A generated world of the build claim: repos on and off, switches, started PRs, environments of every kind and state, and queued tasks. */
 function claimWorld(r: (n: number) => number): { envs: EnvRecord[]; inputs: ClaimInputs; config: Config } {
-  const tracked = new Map<string, TrackedRepo>(REPOS.flatMap((name) => (r(5) === 0 ? [] : [[name, { name, on: r(2) === 0, switchedBy: null, switchedAt: null, addedBy: null, addedAt: null }] as const])));
+  const tracked = new Map<string, TrackedRepo>(REPOS.flatMap((name) => (r(5) === 0 ? [] : [[name, { name, enabled: true, on: r(2) === 0, fix: false, merge: false, switchedBy: null, switchedAt: null, addedBy: null, addedAt: null }] as const])));
   const off = new Set(REPOS.flatMap((repo) => ["pr-builds", "nightly"].flatMap((f) => (r(3) === 0 ? [`${f}:${repo}`] : []))));
   const config = { repo: (repo: string) => ({ buildFeature: (f: string) => !off.has(`${f}:${repo}`) }) } as unknown as Config;
   const startedRefs = new Set(REPOS.flatMap((repo) => [1, 2, 3, 4, 5, 6].flatMap((n) => (r(3) === 0 ? [`${repo}#${n}`] : []))));

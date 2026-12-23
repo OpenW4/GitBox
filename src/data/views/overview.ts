@@ -15,6 +15,7 @@ import type { TripRow } from "../control/types.ts";
 import { loadLaneState } from "../jobs/lanes.ts";
 import { ACTIVE_BATCH, CLOSE_REASONS } from "../merge/types.ts";
 import { STATUS_FRESH_MS } from "../runners/helpers.ts";
+import { roleLiveExpr } from "../access/fragments.ts";
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
@@ -91,7 +92,7 @@ export async function loadOverviewFacts(db: Db, repos: readonly string[], nowMs:
   const [runners, runs, calls, open, merged, finished, queued, rebuilt, carRuns, carChecks, tasks, jobs, failed, effects, trips, lanes, leader, envs, pods, pace] =
     await db.together(() => Promise.all([
       staff(() => q.all(q.k.selectFrom("main.mcp_tokens as t").innerJoin("main.remote_helpers as h", "h.token_id", "t.id").innerJoin("main.access as a", "a.login", "t.login")
-        .select(["h.harness", "h.slots", "h.busy"]).where("a.role", "in", ["maintainer", "operator"])
+        .select(["h.harness", "h.slots", "h.busy"]).where("a.role", "in", ["maintainer", "operator"]).where((eb) => roleLiveExpr(eb, "a", nowMs))
         .where("t.kind", "=", "runner").where("t.expires_at", ">", iso(nowMs)).where("h.reported_at", ">=", nowMs - STATUS_FRESH_MS)), []),
       staff(() => q.all(q.k.selectFrom("main.agent_runs").select(["harness", "started_at", "ended_at", "state"])
         .where("started_at", ">=", iso(nowMs - RUNS_FROM_MS)).where("user_login", "is not", null)), []),

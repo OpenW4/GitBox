@@ -279,7 +279,12 @@ export async function classifyNew(ctx: StepContext): Promise<string> {
   if (!run) throw new Error("There is no classification run yet; start a classification pass first.");
   const r = await pass(ctx, run, "new");
   // New verdicts can put idle PRs on the automatic merge rule (the item core; nothing while it is off).
-  if (r.jev || r.haiku || r.haikuAlone) await (await import("../item/auto-rule.ts")).emitAutoEligible(ctx.db, new Date().toISOString()).catch(() => 0);
+  // The automatic review of a PR in a repo whose Merge switch is on waits for its classification: the rule may take it.
+  if (r.jev || r.haiku || r.haikuAlone) {
+    const idle = new Map();
+    await (await import("../item/auto-rule.ts")).emitAutoEligible(ctx.db, new Date().toISOString(), { idle }).catch(() => 0);
+    await (await import("../item/auto-review.ts")).emitAutoReview(ctx.db, new Date().toISOString(), { idle }).catch(() => 0);
+  }
   failIfUnanswered(r);
   if (!r.due && !r.haikuDue) return `Nothing to classify in run ${run}.`;
   return `Run ${run}: ${limitNote(r)}${aloneNote(r)}Jev classified ${r.jev} of ${r.due} new or changed items${r.left ? ` (${r.left} left for the next job)` : ""}; Haiku gave a second opinion on ${r.haiku} of ${r.haikuDue}.`;

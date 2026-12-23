@@ -9,16 +9,16 @@ import { loadOwners } from "../src/owners.ts";
 const diff = (path: string, ...added: string[]) => `diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ -1 +1,${added.length} @@\n${added.map((l) => `+${l}`).join("\n")}\n`;
 
 test("sensitive content", () => {
-  assert.deepEqual(sensitiveReasons(diff("docs/Readme.md", "text"), "storytold"), ["changes the README"]);
-  assert.deepEqual(sensitiveReasons(diff("docs/brand/mark.svg", "<svg/>"), "storytold"), ["changes brand files"]);
-  assert.deepEqual(sensitiveReasons(diff("docs/guide.md", "![badge](https://img.shields.io/x.svg)"), "storytold"), ["adds a third-party image or link"]);
-  assert.deepEqual(sensitiveReasons(diff("docs/guide.md", "see https://github.com/storytold/app and https://storytold.github.io/x"), "storytold"), []);
+  assert.deepEqual(sensitiveReasons(diff("docs/Readme.md", "text"), "home-org"), ["changes the README"]);
+  assert.deepEqual(sensitiveReasons(diff("docs/brand/mark.svg", "<svg/>"), "home-org"), ["changes brand files"]);
+  assert.deepEqual(sensitiveReasons(diff("docs/guide.md", "![badge](https://img.shields.io/x.svg)"), "home-org"), ["adds a third-party image or link"]);
+  assert.deepEqual(sensitiveReasons(diff("docs/guide.md", "see https://github.com/home-org/app and https://home-org.github.io/x"), "home-org"), []);
   for (const l of ["see //evil.example/x", "see www.evil.example", "see &#x68;ttps&colon;&sol;&sol;evil.example", "see https:\\\\evil.example", "see https://github.com/other/repo"]) {
-    assert.deepEqual(sensitiveReasons(diff("docs/guide.md", l), "storytold"), ["adds a third-party image or link"], l);
+    assert.deepEqual(sensitiveReasons(diff("docs/guide.md", l), "home-org"), ["adds a third-party image or link"], l);
   }
   // Code, even with a URL in it, and removed lines do not count.
-  assert.deepEqual(sensitiveReasons(diff("src/a.ts", "fetch('https://example.com')"), "storytold"), []);
-  assert.deepEqual(sensitiveReasons("diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1 +0,0 @@\n-https://example.com\n", "storytold"), []);
+  assert.deepEqual(sensitiveReasons(diff("src/a.ts", "fetch('https://example.com')"), "home-org"), []);
+  assert.deepEqual(sensitiveReasons("diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -1 +0,0 @@\n-https://example.com\n", "home-org"), []);
 });
 
 test("a diff GitHub does not serve is checked from git, and a diff neither gives is a read failure that names why", async () => {
@@ -35,11 +35,11 @@ test("a diff GitHub does not serve is checked from git, and a diff neither gives
 test("an oversize change and a whole-file line-ending rewrite are off the merge rule; whitespace does not count as size", () => {
   const lines = (n: number, f: (i: number) => string) => Array.from({ length: n }, (_, i) => f(i));
   const big = diff("src/lib.rs", ...lines(450, (i) => `let a${i} = ${i};`));
-  assert.ok(sensitiveReasons(big, "storytold").some((r) => r.includes("over the automatic rule's cap")), "450 new lines are over the cap");
+  assert.ok(sensitiveReasons(big, "home-org").some((r) => r.includes("over the automatic rule's cap")), "450 new lines are over the cap");
   const old = lines(4000, (i) => `    let a${i} = ${i};`);
   const crlf = `diff --git a/src/big.rs b/src/big.rs\n--- a/src/big.rs\n+++ b/src/big.rs\n@@ -1,4000 +1,4000 @@\n${old.map((l) => `-${l}`).join("\n")}\n${old.map((l) => `+${l}\r`).join("\n")}\n`;
-  const reasons = sensitiveReasons(crlf, "storytold");
+  const reasons = sensitiveReasons(crlf, "home-org");
   assert.ok(reasons.some((r) => r.includes("rewrites the line endings or formatting") && r.includes("src/big.rs")), "a CRLF conversion is churn");
   assert.ok(!reasons.some((r) => r.includes("cap")), "a line-ending change is no size");
-  assert.deepEqual(sensitiveReasons(diff("src/lib.rs", ...lines(40, (i) => `x${i}();`)), "storytold"), [], "a small fix passes");
+  assert.deepEqual(sensitiveReasons(diff("src/lib.rs", ...lines(40, (i) => `x${i}();`)), "home-org"), [], "a small fix passes");
 });

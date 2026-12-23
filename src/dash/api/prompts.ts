@@ -1,7 +1,7 @@
 // The prompt registry (src/prompts) and its stored revisions (src/data/prompts) over JSON: everyone signed in reads the
 // prompts, their history and diffs; operators and maintainers with write access on a tracked repo with the pipeline on
-// change the instance-wide prompts; a repo's guidance is read by everyone who may see the repo and changed by its
-// maintainers with write access (and operators). Every write is one revision with its audit row (src/data/prompts/ops.ts).
+// change the instance-wide prompts; a repo's guidance and review instructions are read by everyone who may see the repo and changed
+// by its maintainers with write access (and operators). Every write is one revision with its audit row (src/data/prompts/ops.ts).
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -9,9 +9,9 @@ import type { PromptCheckReply, PromptDiffReply, PromptGuidanceList, PromptHisto
 import type { Db } from "../../db/index.ts";
 import {
   PromptViewError, checkSave, editStates, ensurePrompts, isClaudePrompt, isJevPrompt, listRevisions, promptDiff, repoGuidance, revisionInfo,
-  rollback, saveEdit, saveReply, useRelease, type SaveResult,
+  repoReviewInstructionsView, rollback, saveEdit, saveReply, useRelease, type SaveResult,
 } from "../../data/prompts/index.ts";
-import { BASE_SCOPE, GUIDANCE_PROMPTS, GUIDANCE_PROMPT_ID, promptInfo, promptsReport, sameTemplateOf } from "../../prompts/index.ts";
+import { BASE_SCOPE, GUIDANCE_PROMPTS, GUIDANCE_PROMPT_ID, REVIEW_INSTRUCTIONS_ID, promptInfo, promptsReport, sameTemplateOf } from "../../prompts/index.ts";
 import { mayEditBasePrompts, mayRunRepo } from "../repo-access.ts";
 import { HttpError } from "../server/util.ts";
 import type { Req } from "../types.ts";
@@ -53,14 +53,14 @@ function basePromptId(req: Req): string {
 
 /**
  * The prompt and scope a read names: a model prompt in the instance-wide scope (an interactive prompt that runs another's
- * text reads that one's revisions, as its edit state does), or repo.guidance with `?repo=` (the repo must be visible to the caller).
+ * text reads that one's revisions, as its edit state does), or repo.guidance or repo.review with `?repo=` (the repo must be visible to the caller).
  */
 async function scopeOf(db: Db, req: Req): Promise<{ id: string; scope: string }> {
   const repo = req.query.get("repo");
-  if (req.params.id === GUIDANCE_PROMPT_ID) {
-    if (!repo) throw new HttpError(400, `${GUIDANCE_PROMPT_ID} belongs to one repository: add ?repo=`);
+  if (req.params.id === GUIDANCE_PROMPT_ID || req.params.id === REVIEW_INSTRUCTIONS_ID) {
+    if (!repo) throw new HttpError(400, `${req.params.id} belongs to one repository: add ?repo=`);
     await needVisible(db, req, repo);
-    return { id: GUIDANCE_PROMPT_ID, scope: repo };
+    return { id: req.params.id, scope: repo };
   }
   if (repo) throw new HttpError(400, `a repository has one guidance text, ${GUIDANCE_PROMPT_ID}; ${req.params.id} is instance-wide`);
   const id = basePromptId(req);
@@ -195,4 +195,29 @@ export async function rollbackGuidance(db: Db, req: Req): Promise<PromptSaveRepl
   const repo = await guidanceRepo(db, req, true);
   const b = body(req);
   return replyOf(await rollback(db, { id: GUIDANCE_PROMPT_ID, scope: repo, rev: revOf(b.rev, "rev"), note: text(b.note ?? "", "note"), by: req.user.login }));
+}
+
+/** GET /api/repos/:repo/review-instructions */
+export async function reviewInstructions(db: Db, req: Req): Promise<RepoGuidance> {
+  const repo = await guidanceRepo(db, req, false);
+  return await repoReviewInstructionsView(db, repo, await mayRunRepo(req.user, repo));
+}
+
+/** POST /api/repos/:repo/review-instructions/check */
+export async function checkReviewInstructions(db: Db, req: Req): Promise<PromptCheckReply> {
+  const repo = await guidanceRepo(db, req, true);
+  return await checkSave(db, { id: REVIEW_INSTRUCTIONS_ID, scope: repo, ...saveBody(req) });
+}
+
+/** POST /api/repos/:repo/review-instructions {body, note, baseRev}; an empty body removes them (a revision too). */
+export async function saveReviewInstructions(db: Db, req: Req): Promise<PromptSaveReply> {
+  const repo = await guidanceRepo(db, req, true);
+  return replyOf(await saveEdit(db, { id: REVIEW_INSTRUCTIONS_ID, scope: repo, ...saveBody(req), by: req.user.login }));
+}
+
+/** POST /api/repos/:repo/review-instructions/rollback {rev, note} */
+export async function rollbackReviewInstructions(db: Db, req: Req): Promise<PromptSaveReply> {
+  const repo = await guidanceRepo(db, req, true);
+  const b = body(req);
+  return replyOf(await rollback(db, { id: REVIEW_INSTRUCTIONS_ID, scope: repo, rev: revOf(b.rev, "rev"), note: text(b.note ?? "", "note"), by: req.user.login }));
 }

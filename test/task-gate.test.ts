@@ -24,7 +24,7 @@ import type { Exec } from "../src/github/git.ts";
 import { FORK_WORKFLOWS_REASON } from "../src/github/push-error.ts";
 import { reloadRepoOwners } from "../src/repos.ts";
 import type { TreeReader } from "../src/task/protected.ts";
-import type { GateInput, Task, TaskKind } from "../src/task/contract.ts";
+import { deniedPush, type GateInput, type Task, type TaskKind } from "../src/task/contract.ts";
 import type { By, Facts, ItemRow, Question } from "../src/item/contract.ts";
 import type { SessionReport } from "../src/task/contract.ts";
 import { applyCommands, withAnswers } from "../src/commands/apply.ts";
@@ -285,6 +285,36 @@ test("the push goes to the PR's branch with the lease on the task's head, and a 
   const ended = await pushPrHead(db, input(task, clean), at(BASE));
   assert.ok(!ended.ok && /cancelled/.test(ended.detail), JSON.stringify(ended));
   assert.equal(pushes.length, 1);
+});
+
+test("in the read-only mode the gate's push is refused with the mode's reason, not as a lasting denial or infra to retry, and git pushes nothing", async () => {
+  const clean = [{ path: "src/lib.rs", status: "modified" as const, patch: "@@ -1 +1 @@\n-old\n+new" }];
+  const { db, task } = await world(BASE, "fix");
+  const raw = db as unknown as RawDb;
+  await raw.prepare("UPDATE items SET head_repo = 'someone/app', head_ref = 'feature' WHERE repo = 'app' AND number = 7").run();
+  await raw.prepare("INSERT INTO repos (name, owner, default_branch) VALUES ('app', 'acme', 'main')").run();
+  await reloadRepoOwners(db);
+  await writeSetting(db, "core_v2", "1");
+  const pushes: string[][] = [];
+  const exec: Exec = async (_cmd, args) => {
+    if (args.includes("push")) pushes.push(args);
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const root = mkdtempSync(join(SCRATCH, "gate-push-"));
+  const live = async () => ({ state: "OPEN" as const, head: BASE, draft: false, mergeable: "MERGEABLE" });
+  const calls: string[] = [];
+  process.env.AUTOCRAFT_GITHUB_READ_ONLY = "1";
+  let r: Awaited<ReturnType<typeof gate>>;
+  try {
+    r = await gate(db, input(task, clean), { ...deps(calls), push: async (i, d) => await pushPrHead(d, i, { exec, root, live }) });
+  } finally {
+    delete process.env.AUTOCRAFT_GITHUB_READ_ONLY;
+  }
+  assert.ok(!r.pass && r.step === "push" && !r.infra, JSON.stringify(r));
+  assert.deepEqual(codes(r.problems), ["push-refused"]);
+  assert.equal(deniedPush(r), null);
+  assert.match(r.problems[0]!.detail, /read-only evaluation/);
+  assert.equal(pushes.length, 0);
 });
 
 test("a rate-limited live read before a task's push is a refusal, not an error that ends the run", async () => {

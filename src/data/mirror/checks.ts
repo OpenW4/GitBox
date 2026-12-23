@@ -218,7 +218,7 @@ export function gatesFrom(rows: readonly unknown[], out = new Map<RefKey, Gate>(
   for (const r of rows as Gate[]) out.set(refKey(r.repo, Number(r.number)), r);
   return out;
 }
-const GATE_COLUMNS = ["repo", "number", "blocked", "by_login", "reviews", "read_at", "failures", "failed_at"] as const;
+const GATE_COLUMNS = ["repo", "number", "blocked", "by_login", "reviews", "read_at", "failures", "failed_at", "approver_failures", "approver_failed_at"] as const;
 
 /**
  * Stores readings of PRs' writer reviews. A reading older than the stored one leaves it as it is; a newer one replaces it and
@@ -249,6 +249,31 @@ export async function upsertGates(db: Db, rows: readonly GateRead[]): Promise<vo
     // Nothing reads its result: in a pipelined write it goes with the next message.
     if (q.defers()) await q.defer(w); else await q.run(w);
   }
+}
+
+/**
+ * Counts a landing at `at` that could not read the write access of the PR's approver; returns how many count in a row since `since`,
+ * the later of the approval and the newest check of that access, either of which starts the count afresh. A failure less than
+ * `windowMs` after the last counted one is the same outage and adds none.
+ */
+export async function markApproverFailure(db: Db, repo: string, number: number, at: string, since: string, windowMs: number): Promise<number> {
+  const q = queryDb(db);
+  return await db.write(async () => {
+    const r = await q.get(q.k.selectFrom("review_gates").select(["approver_failures", "approver_failed_at"]).where("repo", "=", repo).where("number", "=", number));
+    const last = r?.approver_failed_at ? Date.parse(r.approver_failed_at) : NaN;
+    const counts = last >= Date.parse(since) ? Number(r!.approver_failures) : 0;
+    if (counts > 0 && Date.parse(at) - last < windowMs) return counts;
+    const approver_failures = counts + 1;
+    await q.run(q.k.insertInto("review_gates").values({ repo, number, approver_failures, approver_failed_at: at })
+      .onConflict((oc) => oc.columns(["repo", "number"]).doUpdateSet({ approver_failures, approver_failed_at: at })));
+    return approver_failures;
+  });
+}
+
+/** Ends the row of failed reads of the approver's write access (markApproverFailure) once a landing read it. */
+export async function clearApproverFailures(db: Db, repo: string, number: number): Promise<void> {
+  const q = queryDb(db);
+  await db.write(async () => { await q.run(q.k.updateTable("review_gates").set({ approver_failures: 0, approver_failed_at: null }).where("repo", "=", repo).where("number", "=", number).where("approver_failures", ">", 0)); });
 }
 
 /** Counts a failed live read of the PR's reviews at `at`; returns the failed reads in a row. */

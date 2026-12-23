@@ -50,6 +50,8 @@ import { MISSING_ACCESS, RestError, THREAD_ARCHIVED, UNKNOWN_CHANNEL, UNKNOWN_ME
 import { parseResult, type ResultAsk, type ResultLine, type ResultPart } from "./result-ask.ts";
 import { followsOf, resultAad as sealAad, sendToFollow, statusAad, type Follow } from "./threads.ts";
 import { discordDetail, type DiscordDetail } from "./visibility.ts";
+import { keyOrWritten } from "../owners.ts";
+import { fitText } from "./repo-ids.ts";
 
 /** Discord allows 2000 characters per message; a result is kept under this. */
 export const RESULT_MAX = 1900;
@@ -101,7 +103,7 @@ export const modelSummary = async (db: Db, a: ResultAsk): Promise<ResultLine[] |
   return r.ok ? r.value : null;
 };
 
-const shortKey = (i: ItemRef): string => `${i.repo.split("/").pop()!}#${i.number}`;
+const shortKey = (i: ItemRef): string => `${keyOrWritten(i.repo)}#${i.number}`;
 const hash = (s: string): string => createHash("sha256").update(s).digest("base64url").slice(0, 22);
 /** Text from GitHub or a model in a message: no mention or link syntax, one line. */
 const plain = (s: string): string => s.replace(/[<>]/g, " ").replace(/\s+/g, " ").trim();
@@ -121,7 +123,7 @@ export function statusOf(v: Pick<View, "state" | "label" | "public">): string {
 export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<string, Glance>> {
   const out = new Map<string, Glance>();
   if (!refs.length) return out;
-  const keys = refs.map((r) => ({ repo: r.repo.split("/").pop()!, number: r.number }));
+  const keys = refs.map((r) => ({ repo: keyOrWritten(r.repo), number: r.number }));
   const [shown, detail, commentIds, login] = await db.together(() => Promise.all([loadViews(db, keys), discordDetail(db, refs), loadStatusCommentIds(db, keys.map(itemId)), pipelineLogin(db)]));
   for (const k of keys) {
     const key = itemId(k);
@@ -138,7 +140,7 @@ export async function glances(db: Db, refs: readonly ItemRef[]): Promise<Map<str
 export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<string, Glance>): Promise<Map<string, ItemView>> {
   const out = new Map<string, ItemView>();
   if (!refs.length) return out;
-  const keys = refs.map((r) => ({ repo: r.repo.split("/").pop()!, number: r.number }));
+  const keys = refs.map((r) => ({ repo: keyOrWritten(r.repo), number: r.number }));
   const [g, statuses, mirror, login] = await Promise.all([seen ?? glances(db, refs), commentStatuses(db, refs), loadItems(db, keys, "pr"), pipelineLogin(db)]);
   for (const ref of refs) {
     const key = shortKey(ref);
@@ -159,7 +161,7 @@ export async function itemViews(db: Db, refs: readonly ItemRef[], seen?: Map<str
   return out;
 }
 
-const button = (label: string, url: string): unknown => ({ type: 2, style: 5, label: label.slice(0, 80), url });
+const button = (label: string, url: string): unknown => ({ type: 2, style: 5, label: fitText(label, 80), url });
 const rows = (buttons: unknown[]): unknown[] => {
   const out: unknown[] = [];
   for (let i = 0; i < buttons.length && out.length < 5; i += ROW_BUTTONS) out.push({ type: 1, components: buttons.slice(i, i + ROW_BUTTONS) });

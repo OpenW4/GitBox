@@ -5,6 +5,7 @@
 // viewers get neither logs, patches nor artifact downloads; the page shows it as text and artifacts download with `attachment` (PNG inline),
 // `nosniff` and `Content-Security-Policy: sandbox`.
 import { filterSeq } from "../../async-seq.ts";
+import { shownRepo } from "../../owners.ts";
 import { mayRunRepo } from "../repo-access.ts";
 import { readFileSync } from "node:fs";
 import type { BuildEnv, BuildFeatureState, BuildFeatures, BuildTask, BuildTaskDetail, TaskFilter, TaskPage, TaskState } from "../../../web/src/api/types.ts";
@@ -55,7 +56,7 @@ export const tasks = async (db: Db, req: Req): Promise<TaskPage> => wrap(async (
   const q = (k: string) => req.query.get(k) || undefined;
   const repo = q("repo");
   const hidden = await hiddenRepos(db, req);
-  if (repo && isHiddenRepo(hidden, repo)) throw new HttpError(404, `${repo} is not a tracked repo`);
+  if (repo && isHiddenRepo(hidden, repo)) throw new HttpError(404, `${shownRepo(repo)} is not a tracked repo`);
   const f: TaskFilter = { state: q("state") as TaskState | "active" | undefined, env: q("env"), repo, cursor: q("cursor"), limit: intParam(req, "limit") };
   return await listTasks(db, f, hidden, canSeeInternals(req));
 });

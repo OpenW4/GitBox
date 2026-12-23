@@ -59,7 +59,7 @@ class FakeRest implements DiscordRest {
 const rest = new FakeRest();
 const ix = new Interactions(rest, (l) => assert.fail(l));
 const calls: { id: string; input: unknown }[] = [];
-let draftReply: string | null = JSON.stringify({ title: "WebP export ignores quality", body: "Quality has no effect. See https://evil.example/x and https://github.com/storytold/photocraft/issues/1 ping @everyone <@123>" });
+let draftReply: string | null = JSON.stringify({ title: "WebP export ignores quality", body: "Quality has no effect. See https://evil.example/x and https://github.com/home-org/photocraft/issues/1 ping @everyone <@123>" });
 let questionsReply: string | null = JSON.stringify({ ask: ["steps", "env", "bogus"] });
 const ask = (async (_db: unknown, id: string, input: unknown) => { calls.push({ id, input }); return id === "discord.issue-questions" ? questionsReply : draftReply; }) as IssueAsk;
 const search = new Search({ db, embedder, index: new VectorIndex(embedder), log: () => {} });
@@ -110,11 +110,11 @@ const draftUrl = (b: EditBody): URL => new URL(rows(b).find((x) => x.label === "
 
 before(async () => {
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "vectorcraft" }, { name: "secret" }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }, { name: "vectorcraft", owner: "storytold", visibility: "public" }, { name: "secret", owner: "storytold", visibility: "private" }]);
+  await putRepos(db, [{ name: "photocraft", owner: "home-org", visibility: "public" }, { name: "vectorcraft", owner: "home-org", visibility: "public" }, { name: "secret", owner: "home-org", visibility: "private" }]);
   await db.run(db.k.insertInto("release_apps").values({ repo: "vectorcraft", name: "Vector Studio", stars: 0, updated_at: "2026-01-01" }));
   await db.run(db.k.insertInto("discord_channels").values({ channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev", watched: 1, default_repo: "photocraft" }));
   const recent = new Date().toISOString();
-  await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 1, kind: "issue", state: "OPEN", title: "Export to WebP ignores the quality setting", body: "", url: "https://github.com/storytold/photocraft/issues/1" }));
+  await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 1, kind: "issue", state: "OPEN", title: "Export to WebP ignores the quality setting", body: "", url: "https://github.com/home-org/photocraft/issues/1" }));
   await db.run(db.k.insertInto("item_embeddings").values({ repo: "photocraft", number: 1, model: "fake", hash: "h", vec: toBlob((await embedder.embed(["Export to WebP ignores the quality setting"], "item"))[0]!), at: recent }));
 });
 
@@ -190,7 +190,7 @@ describe("search and filing flow", () => {
 
   test("None: questions from the fixed list, then a checked draft with a type select; File it shows each result; Edit and the link work", async () => {
     calls.length = 0;
-    draftReply = JSON.stringify({ title: "WebP export ignores quality", kind: "feature", body: "Quality has no effect. See https://evil.example/x and https://github.com/storytold/photocraft/issues/1 ping @everyone <@123>" });
+    draftReply = JSON.stringify({ title: "WebP export ignores quality", kind: "feature", body: "Quality has no effect. See https://evil.example/x and https://github.com/home-org/photocraft/issues/1 ping @everyone <@123>" });
     await searchCmd("u4");
     await submitForm("u4", "photocraft", "webp export quality slider does nothing");
     const noneId = rows(rest.edits[0]!).find((x) => x.label === NONE)!.custom_id!;
@@ -205,7 +205,7 @@ describe("search and filing flow", () => {
     const select = rows(out).find((x) => x.options)!;
     assert.deepEqual(select.options!.map((o) => [o.value, !!o.default]), [["bug", false], ["feature", true]]);
     const u = draftUrl(out);
-    assert.equal(`${u.origin}${u.pathname}`, "https://github.com/storytold/photocraft/issues/new");
+    assert.equal(`${u.origin}${u.pathname}`, "https://github.com/home-org/photocraft/issues/new");
     assert.equal(u.searchParams.get("title"), "WebP export ignores quality");
     const body = u.searchParams.get("body")!;
     assert.match(body, /issues\/1/);
@@ -232,10 +232,10 @@ describe("search and filing flow", () => {
     await press("u4", fileId);
     assert.match(rest.edits[0]!.content!, /filed 3 issues today/);
     assert.equal(rows(rest.edits[0]!)[0]!.label, "Open on GitHub instead");
-    fileResult = { status: "filed", number: 7, url: "https://github.com/storytold/photocraft/issues/7", login: "mira" };
+    fileResult = { status: "filed", number: 7, url: "https://github.com/home-org/photocraft/issues/7", login: "mira" };
     await press("u4", fileId);
     assert.equal(rest.edits[0]!.content, "Filed as photocraft#7");
-    assert.equal(rows(rest.edits[0]!)[0]!.url, "https://github.com/storytold/photocraft/issues/7");
+    assert.equal(rows(rest.edits[0]!)[0]!.url, "https://github.com/home-org/photocraft/issues/7");
     assert.deepEqual(filed.map((f) => [f.repo, f.kind, f.title]), [["photocraft", "bug", "WebP export ignores quality"], ["photocraft", "bug", "WebP export ignores quality"], ["photocraft", "bug", "WebP export ignores quality"]]);
     assert.equal(filed[0]!.reporter, keys.hash("author", "u4"));
     await press("u4", fileId);
@@ -322,7 +322,7 @@ describe("search and filing flow", () => {
     const bodies: string[] = [];
     installIssueNew(ix2, { db, keys, search, log: (l) => assert.fail(l), ask, junk: async () => "ok", botRefusal: async () => null,
       store: { endpoint: "https://store.example.test", bucket: "shots", accessKeyId: "id", secretAccessKey: "secret", publicUrl: "https://files.example.test" }, fetch: fakeFetch,
-      fileBot: async (_d, req: BotRequest) => { bodies.push(`${req.body}\n\n${await req.attach?.() ?? ""}`); return { status: "filed", number: 9, url: "https://github.com/storytold/photocraft/issues/9" }; } });
+      fileBot: async (_d, req: BotRequest) => { bodies.push(`${req.body}\n\n${await req.attach?.() ?? ""}`); return { status: "filed", number: 9, url: "https://github.com/home-org/photocraft/issues/9" }; } });
     draftReply = JSON.stringify({ title: "Export crashes", kind: "bug", body: "It crashes on export." });
     await send(2, "u40", { name: "autocraft", type: 1, options: [{ name: "report", type: 1 }] }, "c1", ix2);
     const upload = (rest.callbacks[0]!.data!.components as { component: { type: number; custom_id: string } }[]).find((c) => c.component.type === 19)!;
@@ -386,7 +386,7 @@ describe("search and filing flow", () => {
     assert.doesNotMatch(covered.content!, /cannot file/);
     await send(3, "u52", { custom_id: rows(covered).find((x) => x.label === "Submit for me")!.custom_id! }, "c1", ix3);
     assert.equal(pressed.length, 1, "once covered, the press files");
-    await removeFilingRepo(db, "op", "sketchpad");
+    await removeFilingRepo(db, "op", "example-studio/sketchpad");
   });
 });
 
@@ -398,8 +398,8 @@ test("Signature Version 4 matches AWS's published S3 GET example", () => {
 });
 
 test("the sanitizer removes foreign link targets and hidden comments", () => {
-  const repos = [{ owner: "storytold", name: "photocraft" }];
-  const out = sanitize("[a](//evil.example/x) ![b](/rel.png) [c](https://github.com/storytold/photocraft/issues/2) <!-- hidden", repos);
+  const repos = [{ owner: "home-org", name: "photocraft" }];
+  const out = sanitize("[a](//evil.example/x) ![b](/rel.png) [c](https://github.com/home-org/photocraft/issues/2) <!-- hidden", repos);
   assert.doesNotMatch(out, /evil|rel\.png|hidden/);
   assert.match(out, /issues\/2/);
   assert.equal(sanitize("x <!-- c --> y", repos), "x  y");

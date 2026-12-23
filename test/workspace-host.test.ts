@@ -42,7 +42,7 @@ describe("workspace tool host", async () => {
     allocation.pollMs = 10;
     await addLogin(db, "cli", "bob", "maintainer", null);
     const now = new Date().toISOString();
-    await putRepos(db, { name: "photocraft", owner: "storytold", visibility: "public" });
+    await putRepos(db, { name: "photocraft", owner: "home-org", visibility: "public" });
     await db.run(db.k.insertInto("items").values({ repo: "photocraft", number: 7, kind: "issue", state: "OPEN", title: "t", body: "b", author: "alice", created_at: now, updated_at: now }));
     caller = { tokenId: (await createToken(db, "bob", "helper", { kind: "runner" })).row.id, login: "bob", role: "maintainer" };
     await saveSettings(db, [{ key: "workspace_tool_host", value: "pool" }], "test");

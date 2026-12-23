@@ -34,6 +34,7 @@ import type { DiscordKeys } from "./keys.ts";
 import type { TextMessage } from "./refs.ts";
 import { messageItems } from "./store.ts";
 import { resultAad, threadTarget, type Follow } from "./threads.ts";
+import { keyOrWritten } from "../owners.ts";
 
 /** How far back the channel's messages count for a bare number. */
 export const BARE_WINDOW_MS = 24 * 3_600_000;
@@ -46,7 +47,7 @@ const NUMBER_RE = /(^|[\s,;:(])(#?)(\d{1,9})(?=$|[\s,;:)!?]|\.(?:\s|$))/g;
 const LEFT_TO_PARSER = [PART_BEFORE, /\bweight\s*$/i, /auto[-\s]?repin\s*$/i, /\bduplicate\s+of\s*$/i];
 
 type Token = { start: number; end: number; n: number };
-const short = (repo: string): string => repo.split("/").pop()!;
+const short = keyOrWritten;
 const keyOf = (i: ItemRef): string => `${short(i.repo)}#${i.number}`;
 const orText = (refs: readonly string[]): string =>
   refs.length < 2 ? refs[0] ?? "" : t("{list} or {last}", { list: refs.slice(0, -1).join(", "), last: refs.at(-1)! });

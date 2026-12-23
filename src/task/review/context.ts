@@ -22,6 +22,7 @@ import { loadTrackedRepos } from "../../data/control/index.ts";
 import { repoGuidance } from "../../prompts/index.ts";
 import { ensurePrompts } from "../../data/prompts/index.ts";
 import { loadRepos } from "../../data/mirror/index.ts";
+import { shownRef } from "../../owners.ts";
 
 export type { KindContext } from "../contract.ts";
 
@@ -52,7 +53,7 @@ export async function bugInvestigation(db: Db, task: Task): Promise<string | nul
   const issue = await issueOfPr(db, task.item);
   if (!issue) return null;
   const found = latestInvestigation(await tasksOf(db, issue, { limit: 500 }));
-  return found ? [`From the investigation of ${issue.repo}#${issue.number} (task ${found.taskId}):`, ...investigationLines(found.investigation)].join("\n") : null;
+  return found ? [`From the investigation of ${shownRef(issue.repo, issue.number)} (task ${found.taskId}):`, ...investigationLines(found.investigation)].join("\n") : null;
 }
 
 /**
@@ -228,9 +229,10 @@ export async function reviewContext(db: Db, task: Task, deps: ReviewContextDeps 
 async function fixCheckContext(db: Db, task: Task, deps: ReviewContextDeps): Promise<KindContext> {
   const id = task.trigger.fixTask;
   const fix = id === undefined ? null : await (deps.loadTask ?? loadTask)(db, id);
-  // A fix that pushed nothing claimed its parts made at its head, which an earlier check had found not made: no diff, the tree decides.
+  // A fix that pushed nothing claimed its parts made at its head, which an earlier check had found not made, or settled outside
+  // findings there: no diff, the tree decides.
   if (fix?.headAtStart && fix.outcome === "nothing-to-do") {
-    return { text: `Fix task ${fix.id} changed nothing at ${short(fix.headAtStart)}: it found the parts below already made there, which an earlier check had found not made. There is no diff to judge. Read the tree in /work/src and say for each part whether it is made; for one that is not, add "part": its number to the finding.`, files: [] };
+    return { text: `Fix task ${fix.id} changed nothing at ${short(fix.headAtStart)}: it found the parts below already made there (or, for an outside finding, gave the outcome shown with it). There is no diff to judge. Read the tree in /work/src and say for each part whether it is made, and for an outside finding it did not change whether its reason holds; for one that is not made or whose reason does not hold, add "part": its number to the finding.`, files: [] };
   }
   if (!fix?.headAtStart || !fix.pushedHead) throw new InfraError("github", `the fix-up ${id ?? "(none)"} that ${task.item.repo}#${task.item.number}'s check reads has no push`);
   const d = await ownDelta(db, task, fix.headAtStart, fix.pushedHead, deps);

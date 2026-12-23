@@ -115,17 +115,17 @@ export function updatedRange(v: string): { gte?: string; lt?: string } {
 export const QUERY_MAX = 4000;
 
 /**
- * The `items:` term of these items (`repo` may carry its owner, `owner/repo`): at most MAX_ITEMS of them and no longer than a
- * query can be. An owner that is the repo's own (`ownerOf`) is left out, so the term stays short.
+ * The `items:` term of these items, each repo as `owner/name` on GitHub (or a bare name, which means the home owner's): at most
+ * MAX_ITEMS of them and no longer than a query can be. The `home` owner is left out, so the term stays short; any other owner stays,
+ * as a bare name names only a home owner's repo.
  */
-export function itemsTerm(items: readonly { repo: string; number: number }[], ownerOf?: (repo: string) => string | null): string {
+export function itemsTerm(items: readonly { repo: string; number: number }[], home?: string | null): string {
   const out: string[] = [];
   let length = "items:".length;
   for (const i of items.slice(0, MAX_ITEMS)) {
-    const slash = i.repo.lastIndexOf("/");
-    const name = i.repo.slice(slash + 1);
-    const own = slash > 0 && ownerOf && ownerOf(name)?.toLowerCase() === i.repo.slice(0, slash).toLowerCase();
-    const v = `${own ? name : i.repo}/${i.number}`;
+    const slash = i.repo.indexOf("/");
+    const own = slash > 0 && !!home && i.repo.slice(0, slash).toLowerCase() === home.toLowerCase();
+    const v = `${own ? i.repo.slice(slash + 1) : i.repo}/${i.number}`;
     if (length + v.length + 1 > QUERY_MAX) break;
     out.push(v);
     length += v.length + 1;

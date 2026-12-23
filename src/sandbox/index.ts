@@ -4,13 +4,13 @@
 import { accessSync, constants, existsSync, realpathSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { exec, fixupDir, Git } from "../github/git.ts";
-import { SHARED_NAME } from "./command.ts";
+import { sharedName } from "./command.ts";
 import { pruneSessionStores } from "./session-store.ts";
 import { buildCheckout, checkoutRoot, exists, pruneCheckoutsSoon } from "./checkout.ts";
 
 export { REPO_PATH, REPOS_ROOT, AGENTS_PATH, reposPath, sandboxCommand, type SandboxSpec } from "./command.ts";
 import { envVar } from "../env.ts";
-import { ownerOf } from "../owners.ts";
+import { ghNameOf, ownerOf } from "../owners.ts";
 
 const MAX_AGE_MS = 24 * 3600_000;
 
@@ -44,14 +44,14 @@ export function sandboxAvailable(): boolean {
  */
 export async function checkoutForPr(repo: string, number: number, sha: string, log: (line: string) => void = () => {}): Promise<string | null> {
   return checkoutOf(repo, sha, `${repo}#${number}`, log, async (g) => {
-    const head = await g.fetchPr(ownerOf(repo), repo, number);
+    const head = await g.fetchPr(ownerOf(repo), ghNameOf(repo), number);
     return head === sha ? null : "head moved on";
   });
 }
 
 /** A checkout of commit `sha`, which must be reachable from `branch` of the base repository (the commit a fix is based on), or null as for `checkoutForPr`. */
 export async function checkoutForCommit(repo: string, branch: string, sha: string, log: (line: string) => void = () => {}): Promise<string | null> {
-  return checkoutOf(repo, sha, `${repo}@${sha.slice(0, 7)}`, log, async (g) => ((await g.fetchBranch(ownerOf(repo), repo, branch, sha)) ? null : "commit not found"));
+  return checkoutOf(repo, sha, `${repo}@${sha.slice(0, 7)}`, log, async (g) => ((await g.fetchBranch(ownerOf(repo), ghNameOf(repo), branch, sha)) ? null : "commit not found"));
 }
 
 /**
@@ -60,12 +60,12 @@ export async function checkoutForCommit(repo: string, branch: string, sha: strin
  * hold `head`), so a failed read never passes for a range without commits.
  */
 export async function commitsSince(repo: string, head: string, sinceIso: string, max: number): Promise<{ sha: string; at: string; subject: string; files: string[] }[]> {
-  if (!SHARED_NAME.test(repo)) throw new Error(`${repo} is not a plain repository name`);
+  if (!sharedName(repo)) throw new Error(`${repo} is not a plain repository name`);
   return new Git(exec, fixupDir(), repo).logSince(head, sinceIso, max);
 }
 
 async function checkoutOf(repo: string, sha: string, label: string, log: (line: string) => void, fetch: (g: Git) => Promise<string | null>): Promise<string | null> {
-  if (!SHARED_NAME.test(repo)) return null;
+  if (!sharedName(repo)) return null;
   try {
     const dest = join(checkoutRoot(), repo, sha);
     pruneCheckoutsSoon(checkoutRoot(), MAX_AGE_MS);

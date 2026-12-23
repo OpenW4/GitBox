@@ -4,7 +4,9 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { addAudit } from "./audit.ts";
+import { TRAIN_NAME } from "../../core/scope.ts";
 import type { TripRow } from "./types.ts";
+import { shownRepo } from "../../owners.ts";
 
 /** A refused resume; `status` is the HTTP status the dashboard answers with. */
 export class TripError extends Error {
@@ -185,11 +187,33 @@ export async function pullBreak(db: Db, key: string, o: { reason: string; by: st
   return out;
 }
 
+/** The breaker key of a repo's merges (stage_trips.stage): the repo's Merge train switch (switch.ts); its paused wait's ref is `breaker:merge:<repo>`. */
+export const mergeBreakerKey = (repo: string): string => `merge:${repo}`;
+
+/** The repo's merge break while it is pulled, its Merge train switched off: nothing lands in the repo then. Undefined while the train is on. */
+export async function trainBreak(db: Db, repo: string): Promise<TripRow | undefined> {
+  return (await loadTrips(db, { keys: [mergeBreakerKey(repo)] })).get(mergeBreakerKey(repo));
+}
+
+/**
+ * The repo's Merge train off, as a person reads it: who switched it off (AutoCraft for a trip it made), until when, and the
+ * reason when it is not the switch's own: "Merge train off for app by mira, until 2026-12-20 10:00 UTC: release cut".
+ */
+export function trainOffText(repo: string, t: Pick<TripRow, "evidence" | "reason"> & { expiresAt?: string | null }): string {
+  const until = t.expiresAt ? `, until ${t.expiresAt.slice(0, 16).replace("T", " ")} UTC` : "";
+  const reason = t.reason && t.reason !== TRAIN_OFF_REASON ? `: ${t.reason}` : "";
+  return `${TRAIN_NAME} off for ${shownRepo(repo)} by ${pulledBy(t) ?? "AutoCraft"}${until}${reason}`;
+}
+
+/** The reason a break pulled with the Merge train switch carries. */
+export const TRAIN_OFF_REASON = "Merge train switched off";
+
 /** A repo's merge breaker (`merge:<repo>`), which pauses its merges while it is open; nothing trips it now (src/item/merge-breaker.ts); null for any other key. */
 export const mergeBreakerRepo = (key: string): string | null => (key.startsWith("merge:") && key.length > "merge:".length ? key.slice("merge:".length) : null);
 
 /** Clears one breaker; throws `TripError` for a key that names no breaker, or for one that is not paused. */
 export async function resumeStage(db: Db, key: string, by: string): Promise<void> {
-  if (mergeBreakerRepo(key) === null) throw new TripError(`no such breaker: ${key}; the breakers are merge:<repo>`);
-  if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`${key} is not paused by the circuit breaker`);
+  const repo = mergeBreakerRepo(key);
+  if (repo === null) throw new TripError(`no such breaker: ${key}; the breakers are merge:<repo>`);
+  if (!(await resumeTrips(db, [key], by)).length) throw new TripError(`${TRAIN_NAME} is already on for ${shownRepo(repo)}`);
 }

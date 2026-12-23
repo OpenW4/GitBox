@@ -10,6 +10,8 @@ import { join } from "node:path";
 import { audit } from "./dash/audit.ts";
 import { dataDir } from "./db.ts";
 import { isTracked } from "./repos.ts";
+import { ALLOCATED_KEY, shownRepo } from "./owners.ts";
+import { repoArg } from "./cli-repo.ts";
 import { buildReferenceIndex, referenceSearch, shinglesPath } from "./data/external/index.ts";
 import { buildShingleFile } from "./reference-shingles.ts";
 import { isInstructionPath } from "./sandbox/instruction-paths.ts";
@@ -21,6 +23,7 @@ export class ReferenceError extends Error {}
 export const MAX_BYTES = 1024 * 1024 * 1024;
 const MAX_MEMBERS = 50_000;
 const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const repoDir = (s: string): boolean => REPO_NAME.test(s) || ALLOCATED_KEY.test(s);
 const SEGMENT = /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/;
 const EXTENSION = /\.(txt|md|pdf|png|jpe?g|gif|webp|svg)$/;
 
@@ -31,7 +34,7 @@ export const referenceRoot = (): string => join(dataDir(), "reference");
  * volume, where one slow stat must not hold the runner's event loop.
  */
 export async function referenceDir(repo: string): Promise<string | undefined> {
-  if (!REPO_NAME.test(repo)) return undefined;
+  if (!repoDir(repo)) return undefined;
   const dir = join(referenceRoot(), repo);
   try {
     return (await stat(dir)).isDirectory() ? dir : undefined;
@@ -42,7 +45,7 @@ export async function referenceDir(repo: string): Promise<string | undefined> {
 
 /** referenceDir for the one-shot `reference` commands, which run outside the runner. */
 export function referenceDirSync(repo: string): string | undefined {
-  if (!REPO_NAME.test(repo)) return undefined;
+  if (!repoDir(repo)) return undefined;
   const dir = join(referenceRoot(), repo);
   try {
     return statSync(dir).isDirectory() ? dir : undefined;
@@ -96,7 +99,7 @@ function checkTree(dir: string, depth = 0): void {
 
 /** Installs the archive as the repo's reference folder: extracted beside it, then renamed into place. */
 export async function importReference(db: Db, by: string, repo: string, tarFile: string, replace = false): Promise<{ files: number; bytes: number }> {
-  if (!REPO_NAME.test(repo) || !await isTracked(db, repo)) throw new ReferenceError(`${repo} is not a tracked repo`);
+  if (!repoDir(repo) || !await isTracked(db, repo)) throw new ReferenceError(`${shownRepo(repo)} is not a tracked repo`);
   const root = referenceRoot(), target = join(root, repo);
   if (existsSync(target) && !replace) throw new ReferenceError(`${repo} already has reference documentation; use --replace`);
   const summary = checkArchive(tarFile);
@@ -155,21 +158,26 @@ async function saveStdin(file: string): Promise<void> {
   await pipeline(process.stdin, cap, createWriteStream(file));
 }
 
-const USAGE = "usage: autocraft-server reference import <repo> [--replace]   (tar stream of .txt/.md/.pdf and image files on stdin)\n       autocraft-server reference list\n       autocraft-server reference index <repo>\n       autocraft-server reference search <repo> <query...>";
+const USAGE = "usage: autocraft-server reference import <[owner/]repo> [--replace]   (tar stream of .txt/.md/.pdf and image files on stdin)\n       autocraft-server reference list\n       autocraft-server reference index <[owner/]repo>\n       autocraft-server reference search <[owner/]repo> <query...>";
 
 export const commands = {
   reference: {
     summary: "Private reference documentation per repo: import <repo> [--replace] (tar on stdin), list",
     async run(args: string[]): Promise<void> {
       const [sub, ...rest] = args;
+      // The repo each subcommand but list names first: `owner/name`, or a bare name of the home owner's.
+      if (sub !== "list" && rest[0] !== undefined) {
+        await openDb();
+        rest[0] = repoArg(rest[0]);
+      }
       try {
         if (sub === "list") {
-          for (const r of listReferences()) console.log(`${r.repo.padEnd(28)} ${String(r.files).padStart(6)} files ${String(r.bytes).padStart(10)} bytes`);
+          for (const r of listReferences()) console.log(`${shownRepo(r.repo).padEnd(28)} ${String(r.files).padStart(6)} files ${String(r.bytes).padStart(10)} bytes`);
         } else if (sub === "index" && rest.length === 1) {
-          if (!referenceDirSync(rest[0]!)) throw new ReferenceError(`${rest[0]} has no reference documentation`);
+          if (!referenceDirSync(rest[0]!)) throw new ReferenceError(`${shownRepo(rest[0]!)} has no reference documentation`);
           console.log(await buildReferenceIndex(rest[0]!) ? "search index built" : "search index is current");
         } else if (sub === "search" && rest.length >= 2) {
-          if (!referenceDirSync(rest[0]!)) throw new ReferenceError(`${rest[0]} has no reference documentation`);
+          if (!referenceDirSync(rest[0]!)) throw new ReferenceError(`${shownRepo(rest[0]!)} has no reference documentation`);
           await buildReferenceIndex(rest[0]!, {}, "stat");
           for (const p of await referenceSearch(rest[0]!, rest.slice(1).join(" "), 5)) console.log(`#${p.id} ${p.title} (${p.page})\n${p.text}\n`);
         } else if (sub === "import" && rest[0] && rest.every((a, i) => i === 0 || a === "--replace")) {
@@ -178,7 +186,7 @@ export const commands = {
             const file = join(tmp, "in.tar");
             await saveStdin(file);
             const r = await importReference(await openDb(), "cli", rest[0], file, rest.includes("--replace"));
-            console.log(`imported ${r.files} files (${r.bytes} bytes) for ${rest[0]}`);
+            console.log(`imported ${r.files} files (${r.bytes} bytes) for ${shownRepo(rest[0])}`);
             // The lint rebuilds a missing or stale hash file itself, so a failure here must not keep the search index from being built.
             try {
               const s = buildShingleFile(referenceDirSync(rest[0])!, shinglesPath(rest[0]));

@@ -18,6 +18,7 @@ import { resealLegacyValues } from "./reseal.ts";
 import { pkceChallenge, randomToken, safeEqual, TokenBox } from "./crypto.ts";
 import { ImageIndex } from "./image-index.ts";
 import { visibleTo } from "../api/visible.ts";
+import { resolveRepoArgs } from "../api/item-ref.ts";
 import { t } from "../../i18n/index.ts";
 import { ITEMS_MAX } from "../api/v2/request.ts";
 import { allowedImage, ImageProxy, imageTokenSource, registerImageRepos } from "./images.ts";
@@ -38,6 +39,8 @@ import { Vault } from "../../github/vault.ts";
 import { githubIdentity } from "../../github/identity.ts";
 import { installationTokenAt } from "../../github/install-token.ts";
 import { saveUserTokens } from "./user-tokens.ts";
+import { grantHolds, signInAccess } from "./write-access.ts";
+import { isAddedStaff } from "../api/staff.ts";
 import { FakeProvider, WRITE_PERMISSIONS, GitHubProvider, oauthProviderFor, providerFor, type GithubUser, type Provider, type Tokens } from "./provider.ts";
 import { appPermission, unreadWhy } from "../../remote/permission.ts";
 import { cachedWrite, createSession, deleteSession, KnownSessions, loadSession, loadSessionPermissions, makeUser, type CachedPermissions, PERM_READ_TTL, pruneExpired, SESSION_TTL, userForLogin, type Session } from "./sessions.ts";
@@ -48,7 +51,8 @@ import * as sessions from "../../data/access/index.ts";
 import { localEmbedder } from "../../embed/model.ts";
 import { VectorIndex } from "../../embed/vectors.ts";
 import { external as mcpExternal, handleMcp, mcpReply, writes as mcpWrites, type Msg as McpMsg, type Reply as McpReply } from "../mcp/index.ts";
-import { isRestricted, loadToken, pruneTokens, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
+import { cfAccessConfig } from "./cf-access.ts";
+import { callerOfRequest, isRestricted, pruneTokens, runServiceTokenSweep, upgradeRunner, type McpCaller, type RestrictedCaller } from "../mcp/tokens.ts";
 import { claimRestricted, dropPostingAuthorization } from "../../remote/restricted.ts";
 import { acceptsEvents, progressTokenOf, toolWaiter, type ProgressToken } from "../mcp/progress.ts";
 import { sha256hex } from "./crypto.ts";
@@ -147,26 +151,36 @@ function compile(routes: Route[]): Compiled[] {
   return routes.map((r) => ({ ...r, parts: r.pattern.split("/").filter(Boolean) }));
 }
 
+/**
+ * A `:repo` parameter also takes a repo's `owner/name` as two segments: the web app sends it so, and a proxy that decodes an
+ * escaped slash (`owner%2Fname`) turns the one-segment form into it too. A route that matches the segments as they are wins.
+ */
 function match(routes: Compiled[], method: string, path: string): { route?: Compiled; params?: Record<string, string>; other: boolean } {
   const segs = path.split("/").filter(Boolean);
   let other = false;
-  for (const r of routes) {
-    if (r.parts.length !== segs.length) continue;
-    const params: Record<string, string> = {};
-    let ok = true;
-    for (let i = 0; i < segs.length && ok; i++) {
-      const p = r.parts[i]!;
-      if (p.startsWith(":")) {
-        try {
-          params[p.slice(1)] = decodeURIComponent(segs[i]!);
-        } catch {
-          ok = false;
-        }
-      } else ok = p === segs[i];
+  for (const joined of [false, true]) {
+    for (const r of routes) {
+      const at = joined ? r.parts.indexOf(":repo") : -1;
+      if (joined && at < 0) continue;
+      if (r.parts.length !== segs.length - (joined ? 1 : 0)) continue;
+      const own = joined ? [...segs.slice(0, at), `${segs[at]}/${segs[at + 1]}`, ...segs.slice(at + 2)] : segs;
+      const params: Record<string, string> = {};
+      let ok = true;
+      for (let i = 0; i < own.length && ok; i++) {
+        const p = r.parts[i]!;
+        if (p.startsWith(":")) {
+          try {
+            params[p.slice(1)] = i === at ? own[i]!.split("/").map(decodeURIComponent).join("/") : decodeURIComponent(own[i]!);
+          } catch {
+            ok = false;
+          }
+        } else ok = p === own[i];
+      }
+      if (!ok) continue;
+      if (r.method === method) return { route: r, params, other };
+      other = true;
     }
-    if (!ok) continue;
-    if (r.method === method) return { route: r, params, other };
-    other = true;
+    if (other) return { other };
   }
   return { other };
 }
@@ -384,6 +398,17 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return req.socket.remoteAddress ?? "?";
   }
 
+  // Expired sessions and tokens, the Cloudflare service-token sweep and the vault's revocations, at most once an hour. A request
+  // runs it, and so does the maintenance pass below, so a server that only answers health probes still sweeps every hour.
+  async function hourly(): Promise<void> {
+    if (Date.now() - lastPrune <= 3_600_000) return;
+    lastPrune = Date.now();
+    await pruneExpired(db);
+    for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
+    apart(() => void runServiceTokenSweep(db).catch((e: unknown) => console.error(`service token sweep: ${(e as Error).message}`)));
+    apart(() => void vault.sweepRevocations().catch(() => {}));
+  }
+
   // Ended remote calls, finished check relays and the status of deleted tokens, once a minute; a busy database skips a round.
   // The same pass withdraws queued calls no Task Runner has been able to take for a while and marks repos without one (takers.ts).
   // A task no runner takes is a runner wait, shown in the item's state line (src/item/view.ts); a runner whose status goes
@@ -400,6 +425,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     } catch (e) {
       if (!isBusy(e)) console.log(`remote maintenance failed: ${(e as Error).message}`);
     }
+    await hourly().catch((e: unknown) => { if (!isBusy(e)) console.log(`hourly pruning failed: ${(e as Error).message}`); });
   });
   const maintenance = setInterval(() => void maintain.skip(), scaled(60_000));
   maintenance.unref();
@@ -498,6 +524,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       const wait = commandItems.take(session.login.toLowerCase(), route.items(json));
       if (wait) return out({ status: 429, json: { error: tooManyItems(wait) }, headers: { "retry-after": String(wait) } });
     }
+    await resolveRepoArgs(params!, url.searchParams);
     const run = async (): Promise<Res> => await route.handler(db, {
       method, path: url.pathname, params: params!, query: url.searchParams, form: new URLSearchParams(), json,
       user: makeUser(db, box, provider, session, writes, await githubIdentity(db) === "app", read?.permissions),
@@ -611,10 +638,11 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       const problem = plainSignIn ? await signInProblem() : null;
       if (problem) return { r: errorPage(nonce, 503, "Sign-in unavailable", problem), cookies: clear };
       if (await changed()) return { r: errorPage(nonce, 400, "Sign-in failed", "The GitHub identity changed during sign-in. Start again."), cookies: clear };
-      let tokens: Tokens | null, who: GithubUser | null;
+      let tokens: Tokens | null, who: GithubUser | null, signInProvider: Provider | null = null;
       try {
         const p = setupReturn ? setupProvider : row.return_to?.startsWith(AUTHORIZE_PREFIX) ? (appProviderNow() ?? provider) : opts.provider || config.devAuth ? provider : providerFor(config, async () => startedAs);
         if (!p) return { r: noSetup(nonce), cookies: clear };
+        signInProvider = p;
         tokens = await p.exchange(code, row.verifier, callbackUrl);
         who = tokens ? await p.identity(tokens.access) : null;
       } catch (e) {
@@ -641,11 +669,16 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         return { r: { redirect: safeReturnTo(row.return_to.slice(AUTHORIZE_PREFIX.length)) }, cookies: clear };
       }
       const login = who.login;
-      const access = await getAccess(db, login);
-      if (!access) {
-        await auditRefusedSignIn(db, login, { ip });
-        return { r: errorPage(nonce, 403, "Not authorised", `The GitHub account ${login} is not on this dashboard's access list.`), cookies: clear };
+      const signIn = await signInAccess(db, signInProvider!, tokens.access, who, async () => await githubIdentity(db) === "app");
+      if (!signIn.ok && signIn.why === "github") return { r: errorPage(nonce, 502, "Sign-in failed", "GitHub did not answer. Try again in a minute."), cookies: clear };
+      if (!signIn.ok) {
+        await auditRefusedSignIn(db, login, { ip, ...(signIn.why === "not-listed" ? {} : { reason: signIn.why }) });
+        const why = signIn.why === "renamed"
+          ? `The GitHub account ${login} is on this dashboard's access list under an earlier login. An operator can add it under this one.`
+          : `The GitHub account ${login} is not on this dashboard's access list.`;
+        return { r: errorPage(nonce, 403, "Not authorised", why), cookies: clear };
       }
+      const access = signIn.row;
       if (await checkGithubId(db, access.login, who.id) === "mismatch") {
         await auditRefusedSignIn(db, login, { ip, reason: "github-id-mismatch" });
         return { r: errorPage(nonce, 403, "Not authorised", `The GitHub account ${login} is not the account that was added to this dashboard's access list.`), cookies: clear };
@@ -710,10 +743,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     return { r: errorPage(nonce, 404, "Not found", "No such page.") };
   }
 
-  /** A request with an operator's or maintainer's session: /healthz/checks gives them its times and counts. */
+  /** A request with the session of an operator or of a maintainer an operator added: /healthz/checks gives them its times and counts. */
   const staffCaller = async (req: IncomingMessage): Promise<boolean> => {
-    const role = (await loadSession(db, parseCookies(req.headers.cookie).get(SESSION_COOKIE)))?.role;
-    return role === "operator" || role === "maintainer";
+    const s = await loadSession(db, parseCookies(req.headers.cookie).get(SESSION_COOKIE));
+    return !!s && isAddedStaff(s);
   };
 
   /**
@@ -769,12 +802,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     if (await serveHealth(req, res, async () => await dbReady(db)) || await serveChecks(req, res, db, Date.now(), 5_000, staffCaller)) return;
     const nonce = randomToken(16);
     try {
-      if (Date.now() - lastPrune > 3_600_000) {
-        lastPrune = Date.now();
-        await pruneExpired(db);
-        for (const login of await pruneTokens(db)) await dropPostingAuthorization(db, login);
-        apart(() => void vault.sweepRevocations().catch(() => {}));
-      }
+      await hourly();
       // Dev auth lets anyone who reaches the port sign in as any login, so
       // a request that came through a proxy or under a public name is refused.
       if (config.devAuth && (req.headers["x-forwarded-for"] !== undefined || !isLoopbackHost(req.headers.host))) {
@@ -851,7 +879,13 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
   /** The requests that need a session: the API, the live stream, images and the app's pages. */
   async function withSession(req: IncomingMessage, res: ServerResponse, url: URL, nonce: string, cookieId: string | undefined, isRead: boolean): Promise<void> {
     const method = req.method;
-    const { session, read } = await requestReads(cookieId, isRead ? url.pathname : null);
+    const reads = await requestReads(cookieId, isRead ? url.pathname : null);
+    const { read } = reads;
+    let { session } = reads;
+    if (session && !await grantHolds(db, box, provider, session, async () => await githubIdentity(db) === "app")) {
+      known.note(cookieId, null);
+      session = null;
+    }
     if (!session) {
       const wantsPage = method === "GET" && /text\/html/.test(String(req.headers.accept ?? ""));
       if (wantsPage) {
@@ -902,11 +936,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const rpcError = (code: number, message: string) => ({ jsonrpc: "2.0", id: null, error: { code, message } });
     if (req.method !== "POST") return reply(405, rpcError(-32000, "POST one JSON-RPC message; this server has no event stream"), { allow: "POST" });
     if (!sameOrigin(req)) return reply(403, rpcError(-32000, "cross-origin request refused"));
-    const auth = String(req.headers.authorization ?? "");
-    const caller = await loadToken(db, /^Bearer\s+(\S+)$/i.exec(auth)?.[1]);
+    const caller = await callerOfRequest(db, req.headers);
     // The per-address limit counts failed authentications only: behind a proxy every client shares one address.
     if (!caller && !mcpLimitIp.allow(clientIp(req))) return reply(429, rpcError(-32000, "too many requests; wait a minute"), { "retry-after": "60" });
-    if (!caller) return reply(401, rpcError(-32001, "a valid AutoCraft agent token is required (Authorization: Bearer <token>); make one on the dashboard's Connect page"), { "www-authenticate": 'Bearer realm="autocraft"' });
+    if (!caller) return reply(401, rpcError(-32001, `a valid AutoCraft agent token is required (${cfAccessConfig() ? "the CF-Access-Client-Id and CF-Access-Client-Secret headers" : "Authorization: Bearer <token>"}); make one on the dashboard's Connect page`), { "www-authenticate": 'Bearer realm="autocraft"' });
     // A restricted Task Runner's credential reaches the Task Runner's claim and status routes only.
     if (isRestricted(caller)) return reply(403, rpcError(-32001, "a restricted Task Runner has no agent access"));
     if (!caller.canAgent) return reply(403, rpcError(-32001, caller.taskRunner
@@ -929,7 +962,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
       db, baseUrl: config.baseUrl, credential: caller.kind, taskRunner: caller.taskRunner, token: { id: caller.tokenId, expiresAt: caller.expiresAt }, expensive: () => mcpExpensive.take(caller.login.toLowerCase()),
       commandItems: (n) => commandItems.take(caller.login.toLowerCase(), n), canAnswer: caller.canAnswer && (caller.role === "operator" || caller.role === "maintainer"), mayUseWorkspaces: caller.mayUseWorkspaces,
       ...(opts.vectors && { vectors: opts.vectors }),
-      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite),
+      user: async (forWrite) => reader && !forWrite ? reader : await userForLogin(db, box, provider, caller.login, caller.role, forWrite, { auto: caller.auto }),
       // The task tools are offered while one of the login's Task Runners reports in; they never lease.
       ...(fresh && { run: { canWrite: async (repo: string) => (await (perm ??= claimPermission(caller.login, caller.role))).canWrite(repo) } }),
       ...(waiting && { wait: waiting.opts }),
@@ -938,7 +971,7 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     // reads as one, and a read ahead that failed is left to the code that needs it.
     const out = mcpWrites(m) || mcpExternal(m) ? await answer(await hasFreshRunner(db, caller.login)) : await db.shareReads(() => db.together(async () => {
       const [settings, reader, fresh] = await Promise.allSettled([
-        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
+        readSettingsSnapshot(db), userForLogin(db, box, provider, caller.login, caller.role, false, { auto: caller.auto }), hasFreshRunner(db, caller.login), loadVisibilityInputs(db),
       ]);
       const runs = settled(fresh) ?? await hasFreshRunner(db, caller.login), snapshot = settled(settings);
       return await withSettingsSnapshot(db, () => answer(runs, settled(reader)), snapshot && Promise.resolve(snapshot));
@@ -996,10 +1029,10 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
     const db = rdb;
     /** The runner credential's caller (a restricted Task Runner's too), or null once the refusal is sent. */
     const runner = async (): Promise<McpCaller | RestrictedCaller | null> => {
-      const caller = await loadToken(db, bearer);
+      const caller = await callerOfRequest(db, req.headers);
       if (!caller) {
         if (!mcpLimitIp.allow(clientIp(req))) tooMany();
-        else reply(401, { error: "a valid Task Runner credential is required (Authorization: Bearer <credential>); run autocraft login" }, { "www-authenticate": 'Bearer realm="autocraft"' });
+        else reply(401, { error: "a valid Task Runner credential is required; add a Task Runner on the dashboard's Connect page and log in with autocraft login --stdin" }, { "www-authenticate": 'Bearer realm="autocraft"' });
         return null;
       }
       if (caller.kind === "runner" || isRestricted(caller)) return caller;
@@ -1051,8 +1084,12 @@ export async function createApp(opts: AppOptions & { routes: Route[] }) {
         const caller = await runner();
         if (!caller) return;
         if (!remoteStatusLimit.allow(String(caller.tokenId))) return tooMany();
-        await storeStatus(db, caller.tokenId, caller.login, parseStatus(await readRemoteJson(req)));
-        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()) } satisfies StatusReply);
+        const raw = await readRemoteJson(req);
+        await storeStatus(db, caller.tokenId, caller.login, parseStatus(raw));
+        // A runner still on a bearer credential that asks is moved onto a service token of the same credential.
+        const credential = (raw as { credentialUpgrade?: unknown } | null)?.credentialUpgrade === true && !req.headers["cf-access-jwt-assertion"]
+          ? await upgradeRunner(db, caller).catch((e: unknown) => { console.error(`runner credential upgrade: ${(e as Error).message}`); return null; }) : null;
+        return reply(200, { ok: true, reserve: await userReserve(db, caller.login), encodings: [...ENCODINGS], ...(await currentHelperField()), ...(credential && { credential }) } satisfies StatusReply);
       }
       // A transcript is taken only from the lease of an attempt just submitted, whose lease route is gone by then.
       if (path === ROUTES.transcript) {

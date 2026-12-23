@@ -56,12 +56,12 @@ const say = async (user: string, content: string, channel = "c1"): Promise<strin
 };
 const reviews = async (repo: string, number: number): Promise<number> =>
   (await db.all(db.k.selectFrom("main.tasks").select("id").where("repo", "=", repo).where("number", "=", number).where("kind", "=", "review"))).length;
-const url = (repo: string, n: number) => `https://github.com/storytold/${repo}/pull/${n}`;
+const url = (repo: string, n: number) => `https://github.com/home-org/${repo}/pull/${n}`;
 
 before(async () => {
   await coreOn(db);
   await db.run(db.k.insertInto("tracked_repos").values([{ name: "photocraft" }, { name: "hidden" }]).onConflict((oc) => oc.doNothing()));
-  await putRepos(db, [{ name: "photocraft", owner: "storytold", visibility: "public" }, { name: "hidden", owner: "storytold", visibility: "private" }]);
+  await putRepos(db, [{ name: "photocraft", owner: "home-org", visibility: "public" }, { name: "hidden", owner: "home-org", visibility: "private" }]);
   await db.run(db.k.insertInto("discord_channels").values([
     { channel_id: "c1", guild_id: "g1", guild_name: "G", name: "dev-testing", watched: 1, review: 1, parent_id: null },
     { channel_id: "th1", guild_id: "g1", guild_name: "G", name: "a thread", watched: 0, review: 0, parent_id: "c1" },
@@ -105,7 +105,7 @@ test("a verified poster's own pull request is reviewed once at its head, with no
   const again = await say("u50", "photocraft#4");
   assert.equal(await reviews("photocraft", 4), 1, "the same head is not reviewed again");
   assert.match(again, /photocraft#4/);
-  assert.match(again, /github\.com\/storytold\/photocraft/);
+  assert.match(again, /github\.com\/home-org\/photocraft/);
 });
 
 test("a post in a thread of a review channel is reviewed and answered in that thread", async () => {

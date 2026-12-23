@@ -2,7 +2,7 @@
 // one node still syncing, and warm state for five repos (current, behind main, a failing build, an old toolchain image
 // and one never built).
 import type { CacheHeld, CacheNode, CachePlaced, CacheReport, CacheRepo } from "../types";
-import { NOW } from "./fixtures";
+import { MOCK_HOME, NOW } from "./fixtures";
 
 const MIN = 60_000;
 const GIB = 1024 ** 3;
@@ -88,6 +88,6 @@ export function cachesMock(ids: { done: number[]; failed: number[] }): CacheRepo
       repo("lightcraft", { freshness: "never", last: { id: done(5), state: "queued", summary: null, headSha: "9c8b7a6f5e4d3c2b1a0f9e8d7c6b5a4f3e2d1c0b", endedAt: null }, published: null, warmTarget: "none", bytes: null, nodes: 0 }),
       repo("gridcraft", { freshness: "never", coverage: "excluded", last: null, published: null, warmTarget: "none", bytes: null, nodes: 0 }),
     ],
-    mirror: { allowlist: ["storytold/craft-libs", "storytold/egui", "storytold/winit"], error: null, readAt: iso(3 * MIN), envs: ["cluster"] },
+    mirror: { allowlist: [`${MOCK_HOME}/craft-libs`, `${MOCK_HOME}/egui`, `${MOCK_HOME}/winit`], error: null, readAt: iso(3 * MIN), envs: ["cluster"] },
   };
 }

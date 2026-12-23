@@ -136,3 +136,12 @@ export async function recordNudges(db: Db, rows: { login: string; at: string }[]
 }
 
 
+
+/** Whether a refusal from `repo` to the GitHub id was answered (or is still to be) since `since`, other than comment `except`'s. */
+export async function refusalAnsweredSince(db: Db, r: { repo: string; githubId: number; since: string; except: number }): Promise<boolean> {
+  const q = queryDb(db);
+  const row = await q.get(q.k.selectFrom(T).select("comment_id")
+    .where("state", "=", "refused").where("repo", "=", r.repo).where("github_id", "=", r.githubId).where("done_at", ">=", r.since)
+    .where("comment_id", "<>", r.except).where((w) => w.or([w("reply", "is", null), w("reply", "<>", "none")])).limit(1));
+  return !!row;
+}

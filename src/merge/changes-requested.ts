@@ -9,15 +9,17 @@
 // write access (an association is relative to the viewer). The mirror's sync stores it per PR and the landing's live read stores
 // it again (review_gates; the fresher read wins); `heldBy` decides on it for the planner and for the landing alike.
 import type { Querier } from "../mirror.ts";
-import { ownerOf } from "../owners.ts";
+import { ghRepo } from "../owners.ts";
 import { isRateLimited } from "../github/unsent.ts";
 import { markGateFailures, saveGates } from "../data/mirror/index.ts";
 import type { Db } from "../db/index.ts";
 import { AUTO_RULE, type ItemRow, type StandingReview } from "../item/contract.ts";
 import type { Command } from "../commands/contract.ts";
+import type { WriteCheck } from "../remote/permission.ts";
+import { t } from "../i18n/index.ts";
 import { FORMAL_REVIEWS, gateRow, writerReviews, type FormalNode, type WriterReview } from "./writer-reviews.ts";
 
-export { FORMAL_REVIEWS, formalReviews, REVIEW_READ_FAILURES, writerReviews, type WriterReview } from "./writer-reviews.ts";
+export { APPROVER_READ_FAILURES, FORMAL_REVIEWS, formalReviews, REVIEW_READ_FAILURES, writerReviews, type WriterReview } from "./writer-reviews.ts";
 
 /** Each person's latest instruction on the item that starts or approves work, by lower-case login. */
 export type Instructions = ReadonlyMap<string, string>;
@@ -97,7 +99,7 @@ const SMALL_QUERY = `query($owner: String!, $name: String!, $number: Int!) { rep
 /** A small live read of one PR's writer reviews; undefined when it fails. With `limits`, an error that reads as a rate limit is thrown instead. */
 async function readReviews(q: Querier, repo: string, number: number, log: (line: string) => void, limits = false): Promise<WriterReview[] | undefined> {
   try {
-    const res = await q.query(SMALL_QUERY, { owner: ownerOf(repo), name: repo, number });
+    const res = await q.query(SMALL_QUERY, { ...ghRepo(repo), number });
     const pr = res?.repository?.pullRequest;
     if (!pr) throw new Error("no such PR");
     return writerReviews((pr.latestOpinionatedReviews?.nodes ?? []) as FormalNode[]);
@@ -148,44 +150,109 @@ export async function liveGateChecked(db: Db, q: Querier, repo: string, number: 
 
 /**
  * A standing review as a review takeover reads it live (src/task/takeover.ts): its state now, its body, the commit it was made at,
- * and the reviewer's own review threads that are still unresolved, each with where it sits and its latest comments.
+ * and the reviewer's own review threads that still stand, each with where it sits and its latest comments. Every word in it is by
+ * someone with write access to the repo.
  */
 export type ReviewText = {
   id: string; login: string; state: string; body: string; commit: string | null; at: string | null;
-  threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[] }[];
+  /**
+   * `leftOut`: what by people with write access the reading does not show of the thread, in words. `hidden`: how many of its comments
+   * are by apps or by people without that access, whose words are never shown.
+   */
+  threads: { path: string; line: number | null; outdated: boolean; comments: { author: string; body: string }[]; leftOut?: string[]; hidden?: number }[];
 };
 
-/** The reviews by node id, and the PR's review threads (the first comment's review tells whose thread it is). */
-export const REVIEW_TEXTS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $ids: [ID!]!) {
+/** Who counts in a reading of the reviews: a login's checked write access to the repo (src/remote/permission.ts freshWrite), and AutoCraft's own logins. */
+export type ReviewAccess = { access: (login: string) => Promise<WriteCheck>; own: (login: string) => boolean };
+
+/** The fields of a page of a thread's comments. */
+export const THREAD_COMMENTS = "pageInfo { hasNextPage endCursor } nodes { author { login __typename } body pullRequestReview { id } }";
+/** The reviews by node id, and a page of the PR's review threads (a comment's review tells whose thread it is). */
+export const REVIEW_TEXTS_QUERY = `query($owner: String!, $name: String!, $number: Int!, $ids: [ID!]!, $after: String) {
   nodes(ids: $ids) { ... on PullRequestReview { id state body submittedAt author { login } commit { oid } } }
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    reviewThreads(first: 100) { nodes { isResolved isOutdated path line comments(last: 20) { nodes { author { login } body pullRequestReview { id } } } } }
+    reviewThreads(first: 50, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved resolvedBy { login } isOutdated path line comments(first: 100) { ${THREAD_COMMENTS} } } }
   } }
 }`;
+/** The next page of one thread's comments. */
+const THREAD_COMMENTS_QUERY = `query($id: ID!, $after: String) { node(id: $id) { ... on PullRequestReviewThread { comments(first: 100, after: $after) { ${THREAD_COMMENTS} } } } }`;
+/** The most pages of threads, and of one thread's comments, a reading takes: past it the reading fails, since what it left out could be a requested change. */
+const REVIEW_PAGES_MAX = 20;
+/** The comments of a thread the reading keeps: the reviewer's first, then the latest. */
+const THREAD_COMMENTS_KEPT = 20;
 
+type Page<T> = { pageInfo?: { hasNextPage?: boolean; endCursor?: string | null } | null; nodes?: (T | null)[] } | null;
+type ThreadComment = { author?: { login?: string; __typename?: string } | null; body?: string | null; pullRequestReview?: { id?: string } | null };
+type ThreadJson = { id?: string; isResolved?: boolean; resolvedBy?: { login?: string } | null; isOutdated?: boolean; path?: string; line?: number | null; comments?: Page<ThreadComment> };
 type ReviewTextsJson = {
   nodes?: ({ id?: string; state?: string; body?: string | null; submittedAt?: string | null; author?: { login?: string } | null; commit?: { oid?: string } | null } | null)[];
-  repository?: { pullRequest?: { reviewThreads?: { nodes?: ({ isResolved?: boolean; isOutdated?: boolean; path?: string; line?: number | null; comments?: { nodes?: ({ author?: { login?: string } | null; body?: string | null; pullRequestReview?: { id?: string } | null } | null)[] } } | null)[] } } | null } | null;
+  repository?: { pullRequest?: { reviewThreads?: Page<ThreadJson> } | null } | null;
 };
 
+/** The nodes of `first` and of the pages after it. Throws past REVIEW_PAGES_MAX pages. */
+async function allNodes<T>(first: Page<T> | undefined, next: (after: string) => Promise<Page<T> | undefined>): Promise<T[]> {
+  const out: T[] = [];
+  let page = first;
+  for (let n = 1; page; n++) {
+    for (const x of page.nodes ?? []) if (x) out.push(x);
+    if (!page.pageInfo?.hasNextPage || !page.pageInfo.endCursor) break;
+    if (n >= REVIEW_PAGES_MAX) throw new Error("the pull request has more review threads or replies than one reading takes");
+    page = await next(page.pageInfo.endCursor);
+  }
+  return out;
+}
+
 /**
- * Reads the reviews `ids` of a PR live, with the reviewer's unresolved review threads: those the reviewer wrote in, in this review
- * or another. A review GitHub no longer returns is left out. Throws what the querier throws.
+ * Reads the reviews `ids` of a PR live, with the reviewer's review threads that still stand: those the reviewer wrote in, in this
+ * review or another. Only people with write access to the repo have a say in it (`who.access`):
+ * - A thread is resolved only when one of them, or AutoCraft, resolved it: GitHub lets a PR's author resolve threads too.
+ * - Every other comment of a thread is left out, an app's included, and counted (`hidden`).
+ * - A review whose reviewer has no write access is left out, as one GitHub no longer returns is.
+ * A commenter or resolver GitHub knows no permission of, with no earlier check that found write access, counts as having no access.
+ * Throws when any other check gave no answer, since it could hide a maintainer's words, when the reviewer's own could not be read (the
+ * review may still stand), and what the querier throws.
  */
-export async function readReviewTexts(q: Querier, repo: string, number: number, ids: readonly string[]): Promise<ReviewText[]> {
+export async function readReviewTexts(q: Querier, repo: string, number: number, ids: readonly string[], who: ReviewAccess): Promise<ReviewText[]> {
   if (!ids.length) return [];
-  const res = (await q.query(REVIEW_TEXTS_QUERY, { owner: ownerOf(repo), name: repo, number, ids: [...ids] })) as ReviewTextsJson | null;
-  const threads = res?.repository?.pullRequest?.reviewThreads?.nodes ?? [];
-  return (res?.nodes ?? []).flatMap((n): ReviewText[] => {
-    if (!n?.id || !n.author?.login || !n.state) return [];
-    const login = n.author.login.toLowerCase();
-    const mine = threads.filter((t) => t && !t.isResolved && (t.comments?.nodes ?? []).some((c) => c?.pullRequestReview?.id === n.id || c?.author?.login?.toLowerCase() === login));
-    return [{
-      id: n.id, login: n.author.login, state: n.state, body: n.body ?? "", commit: n.commit?.oid ?? null, at: n.submittedAt ?? null,
-      threads: mine.map((t) => ({
-        path: t!.path ?? "", line: t!.line ?? null, outdated: t!.isOutdated === true,
-        comments: (t!.comments?.nodes ?? []).flatMap((c) => (c?.author?.login ? [{ author: c.author.login, body: c.body ?? "" }] : [])),
-      })),
-    }];
-  });
+  const read = async (after: string | null) => (await q.query(REVIEW_TEXTS_QUERY, { ...ghRepo(repo), number, ids: [...ids], after })) as ReviewTextsJson | null;
+  const res = await read(null);
+  const threads: { t: ThreadJson; comments: ThreadComment[] }[] = [];
+  for (const t of await allNodes(res?.repository?.pullRequest?.reviewThreads, async (after) => (await read(after))?.repository?.pullRequest?.reviewThreads)) {
+    const comments = await allNodes(t.comments, async (after) => ((await q.query(THREAD_COMMENTS_QUERY, { id: t.id, after })) as { node?: { comments?: Page<ThreadComment> } | null } | null)?.node?.comments);
+    threads.push({ t, comments });
+  }
+  const checks = new Map<string, Promise<WriteCheck>>();
+  const canWrite = async (login: string, reviewer = false): Promise<boolean> => {
+    const key = lower(login);
+    const w = await (checks.get(key) ?? checks.set(key, who.access(login)).get(key)!);
+    if (w.kind === "unknown" || (w.kind === "unread" && (reviewer || !w.stranger))) throw new Error(`the write access of ${login} could not be checked: ${w.why}`);
+    return w.kind === "yes";
+  };
+  const resolved = async (t: ThreadJson): Promise<boolean> => {
+    const by = t.isResolved ? t.resolvedBy?.login : undefined;
+    return !!by && (who.own(by) || (await canWrite(by)));
+  };
+  const out: ReviewText[] = [];
+  for (const n of res?.nodes ?? []) {
+    if (!n?.id || !n.author?.login || !n.state || !(await canWrite(n.author.login, true))) continue;
+    const login = lower(n.author.login);
+    const standing: ReviewText["threads"] = [];
+    for (const { t: th, comments } of threads) {
+      if (!comments.some((c) => c.pullRequestReview?.id === n.id || (c.author?.login && lower(c.author.login) === login)) || (await resolved(th))) continue;
+      const said: { author: string; body: string }[] = [];
+      for (const c of comments) {
+        // GitHub gives an app's login without its `[bot]`, which a person may have as their name.
+        if (c.author?.login && c.author.__typename !== "Bot" && (await canWrite(c.author.login))) said.push({ author: c.author.login, body: c.body ?? "" });
+      }
+      // The reviewer's first comment says what they ask for, so it stays whatever came after it.
+      const first = said.findIndex((c) => lower(c.author) === login);
+      const from = said.length - (THREAD_COMMENTS_KEPT - 1);
+      const kept = said.length <= THREAD_COMMENTS_KEPT ? said : first < from ? [said[first]!, ...said.slice(from)] : said.slice(-THREAD_COMMENTS_KEPT);
+      const hidden = comments.length - said.length, more = said.length - kept.length;
+      const leftOut = more ? [t("{n} comments past the {max} read", { n: String(more), max: String(THREAD_COMMENTS_KEPT) })] : [];
+      standing.push({ path: th.path ?? "", line: th.line ?? null, outdated: th.isOutdated === true, comments: kept, ...(leftOut.length && { leftOut }), ...(hidden && { hidden }) });
+    }
+    out.push({ id: n.id, login: n.author.login, state: n.state, body: n.body ?? "", commit: n.commit?.oid ?? null, at: n.submittedAt ?? null, threads: standing });
+  }
+  return out;
 }

@@ -15,6 +15,7 @@ export const referenceModule: FeatureModule = {
   routes: [
     { path: "prompts", view: page("prompts", t("Prompts"), PromptsView) },
     { path: "envs/:id?", view: page("envs", t("Environments"), EnvironmentsView) },
-    { path: "repos/:name?", view: page("repos", t("Repos"), ReposView) },
+    { path: "repos", view: page("repos", t("Repos"), ReposView) },
+    { path: "repos/:owner/:name", view: page("repos", t("Repos"), ReposView) },
   ],
 };

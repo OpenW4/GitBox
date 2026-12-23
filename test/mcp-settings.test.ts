@@ -37,7 +37,7 @@ test("set_my_settings changes the caller's reserve and audits it; a viewer is re
 });
 
 test("cancel_job and set_fix_red_main refuse a maintainer without write access on the repo", async () => {
-  await trackRepo(db, "op", "storytold/photocraft");
+  await trackRepo(db, "op", "home-org/photocraft");
   await db.run(db.k.insertInto("jobs").values({ step: "opus-review", params: "{}", requested_by: "pipeline", requested_at: new Date().toISOString(), state: "queued", repo: "photocraft" }));
   const job = (await db.get(db.k.selectFrom("jobs").select("id").where("repo", "=", "photocraft")))!.id;
   const noWrite = (): McpEnv => ({ ...env("mia", "maintainer"), canAnswer: true, user: async () => ({ login: "mia", role: "maintainer", canWrite: async () => false, canRead: async () => true }) as never });

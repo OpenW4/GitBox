@@ -4,7 +4,7 @@
 //   class_hash: the classifier's input hash (scheme, title, body, size); decides re-classifying.
 //     class_scheme names the scheme it was computed under, so a changed scheme rehashes lazily.
 import { createHash } from "node:crypto";
-import { itemInput, type Item } from "./classify/parse.ts";
+import { itemInput, refOf, type Item } from "./classify/parse.ts";
 import { LABELS, RULES } from "./classify/rules.ts";
 import { itemText, textHash } from "./embed/text.ts";
 import type { Db } from "./db/index.ts";
@@ -13,8 +13,9 @@ import { fillItemHashes } from "./data/mirror/index.ts";
 export const SCHEME = createHash("sha256").update(JSON.stringify(LABELS)).update(RULES).digest("hex");
 export const SCHEME_ID = SCHEME.slice(0, 16);
 
+// The hash takes the item's key, not the ref a prompt shows: a rename or a new home owner does not mean a new classification.
 export const inputHash = (i: Item): string =>
-  createHash("sha256").update(SCHEME).update(JSON.stringify(itemInput(i))).digest("hex").slice(0, 32);
+  createHash("sha256").update(SCHEME).update(JSON.stringify({ ...itemInput(i), ref: refOf(i) })).digest("hex").slice(0, 32);
 
 export const embedHash = (title: string | null, body: string | null): string => textHash(itemText(title, body));
 

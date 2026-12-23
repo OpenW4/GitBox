@@ -593,7 +593,7 @@ const SEED_FETCH_LIMIT_MS = DEPENDENCIES_CALL_MS + CALL_GRACE_MS;
  * Waits for the workspace's seed fetch, for a tool call that needs the dependencies (NEEDS_DEPENDENCIES). Returns what the call
  * returns in place of running when the fetch failed: to every call that waited for it, and to the first call after it ended. Null:
  * run the call. A fetch row that another process runs is read until it ends, or until its deadline has passed; one this process
- * runs is waited for until the same deadline, past which the calls that waited are told and later calls run as the workspace is.
+ * runs is waited for until the same deadline. Past it the calls that waited for either are told and later calls run as the workspace is.
  * `noWait` (a read-only sibling call, src/build/workspace-relay.ts WorkspaceServer): while the fetch runs, the call is not run and
  * is told so at once, with how long the fetch has run, instead of waiting for it. When `signal` fires first (the call's own wait
  * limit), returns STILL_FETCHING; the fetch goes on.
@@ -629,7 +629,12 @@ export async function seedFetchWait(db: Db, workspaceId: number, o: { pollMs?: n
   let waited = false;
   for (;;) {
     const row = (await loadRunningSeeds(db, [workspaceId])).find((r) => seedFetchDir(r.args) !== null);
-    if (!row || (row.deadline_at !== null && row.deadline_at < new Date(now()).toISOString())) break;
+    if (!row) break;
+    if (row.deadline_at !== null && row.deadline_at < new Date(now()).toISOString()) {
+      // The row still runs past its deadline: a call that waited for it is told, as one waiting for this process's fetch is.
+      if (waited) return overdueResult(now() - (Date.parse(row.deadline_at) - SEED_FETCH_LIMIT_MS));
+      break;
+    }
     if (o.noWait) return stillFetching(row.deadline_at === null ? 0 : now() - (Date.parse(row.deadline_at) - SEED_FETCH_LIMIT_MS));
     if (o.signal?.aborted) return STILL_FETCHING;
     waited = true;

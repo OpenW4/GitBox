@@ -4,6 +4,7 @@
 import type { Db } from "../db/index.ts";
 import { request } from "../commands/request.ts";
 import { READ_BACKGROUND_WAIT_MS } from "../commands/read.ts";
+import type { Command } from "../commands/contract.ts";
 
 export type CommentRequest = {
   repo: string;
@@ -21,6 +22,11 @@ export type CommentRequest = {
   head?: string;
   /** When the comment was written (its created_at): the time the person's command is recorded at. */
   at?: string;
+  /**
+   * A repo's trusted user's command (src/commands/trusted.ts): it runs as this structured command, and `text` (the bare word) is only
+   * recorded; no reader reads the comment.
+   */
+  trusted?: Command;
   now?: () => string;
 };
 
@@ -31,6 +37,7 @@ export async function sendRequest(db: Db, o: CommentRequest): Promise<{ ok: bool
     on: { repo: o.repo, number: o.number },
     items: [],
     text: o.text,
+    ...(o.trusted ? { commands: [o.trusted] } : {}),
     via: "github",
     replyTo: `comment:${o.commentId}`,
     ...(o.head ? { head: o.head } : {}),
@@ -38,7 +45,7 @@ export async function sendRequest(db: Db, o: CommentRequest): Promise<{ ok: bool
   // A comment's reading runs while the comment queue waits, with the longer wait nobody is held by; a `do` waits on the item
   // for the sender's runner. It runs in the runner's command loop, which reads the command's own item first when it needs one, so
   // it never waits for a read: the comment queue holds the command until its item is read (src/github/commands.ts drainCommands).
-  }, { canWrite: async (repo) => repo === o.repo && o.canWrite, slug: o.names, readWaitMs: READ_BACKGROUND_WAIT_MS, missingReadWaitMs: 0, ...(o.now ? { now: o.now } : {}) });
+  }, { canWrite: async (repo) => repo === o.repo && o.canWrite, slug: o.names, readWaitMs: READ_BACKGROUND_WAIT_MS, missingReadWaitMs: 0, ...(o.trusted ? { trusted: true, readers: false as const } : {}), ...(o.now ? { now: o.now } : {}) });
   switch (res.kind) {
     case "applied": return { ok: res.items.some((i) => i.ok), line: res.items.map((i) => i.line).join(" ") };
     case "ambiguous": return { ok: false, line: res.line };

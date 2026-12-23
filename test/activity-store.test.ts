@@ -16,7 +16,7 @@ test("an item the database rejects is recorded as failed and the rest of the pas
   await putRepos(db, { name: "app", synced_at: "2026-12-01T00:00:00Z" });
   const now = new Date("2026-12-10T10:00:00Z");
   const numbers = [1, 2, 3, 4, 5];
-  await db.run(db.k.insertInto("items").values(numbers.map((n) => ({ repo: "app", number: n, kind: "pr", state: "OPEN", title: "t", head_oid: `h${n}`, head_ref: "f", head_repo: "storytold/app", body: "", updated_at: `2026-12-10T09:0${n}:00Z` }))));
+  await db.run(db.k.insertInto("items").values(numbers.map((n) => ({ repo: "app", number: n, kind: "pr", state: "OPEN", title: "t", head_oid: `h${n}`, head_ref: "f", head_repo: "home-org/app", body: "", updated_at: `2026-12-10T09:0${n}:00Z` }))));
   const client: Querier = {
     spent: 0, remaining: null,
     query: async (_q, v) => {

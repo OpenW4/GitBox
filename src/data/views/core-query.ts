@@ -8,7 +8,7 @@ import type { Db } from "../../db/index.ts";
 import * as kx from "../../db/kx.ts";
 import { queryDb } from "../../db/query-db.ts";
 import { itemOfValue, KINDS, updatedRange, type ItemQuery, type QueryTerm, type StepValue } from "../../core/item-query.ts";
-import { ownedBy } from "../../owners.ts";
+import { keyOfWritten, writtenRepo } from "../../owners.ts";
 import { heldExpr } from "../intake/fragments.ts";
 import { quietPrExpr } from "../security/fragments.ts";
 import { hasSecurityVerdict, isDuplicateClose } from "../triage/fragments.ts";
@@ -86,14 +86,14 @@ const hasLabel = (db: Db, eb: kx.AnyEb, names: string[]) =>
   eb.exists(kx.schemaEb(eb).selectFrom(kx.jsonEach(db, eb.fn.coalesce("x.labels", eb.val("[]")), "lb") as any).select(one(eb))
     .where(kx.inList(db, eb.fn("lower", ["lb.value"]), names.map((n) => n.toLowerCase()))));
 
-/** A comment on `x` by a maintainer of the repo: an owner, member or collaborator, or a dashboard operator or maintainer. */
+/** A comment on `x` by a maintainer of the repo: an owner, member or collaborator, or a dashboard operator or maintainer an operator added. */
 const maintainerReplied = (db: Db, eb: kx.AnyEb) => {
   const e = eb as any;
   return eb.exists(e.selectFrom("main.comments as c").select(one(eb)).whereRef("c.repo", "=", "x.repo").whereRef("c.number", "=", "x.number")
     .where("c.author", "is not", null).where((w: any) => w.not(kx.ciEq(db, "c.author", w.fn.coalesce("x.author", w.val("")))))
     .where((w: any) => w.or([
       w("c.author_association", "in", MAINTAINER_ASSOCIATIONS),
-      w.exists(w.selectFrom("main.access as a").select(one(w)).where(kx.ciEq(db, "a.login", "c.author")).where("a.role", "in", ["operator", "maintainer"])),
+      w.exists(w.selectFrom("main.access as a").select(one(w)).where(kx.ciEq(db, "a.login", "c.author")).where("a.role", "in", ["operator", "maintainer"]).where("a.source", "is", null)),
     ])));
 };
 
@@ -173,7 +173,8 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
     case "priority": return e("x.priority", "in", vs);
     case "size": return e("x.size", "in", vs);
     case "kind": return e("x.classified", "in", vs.map((v) => KINDS[v]!));
-    case "repo": return kx.inList(db, "x.repo", vs);
+    // `owner/name`, or a bare name of the home owner's repo (keyOfWritten): another owner's repo of that name matches nothing.
+    case "repo": return kx.inList(db, "x.repo", vs.map(keyOfWritten));
     case "author": return any(vs.map((v) => kx.ciEq(db, "x.author", eb.val(v))));
     case "area": {
       const named = vs.filter((v) => v !== "none");
@@ -201,10 +202,11 @@ function termExpr(db: Db, eb: kx.AnyEb, r: QueryReader, t: QueryTerm): Expressio
       return e.and([e("x.gh_updated", "is not", null), ...(gte ? [e("x.gh_updated", ">=", gte)] : []), ...(lt ? [e("x.gh_updated", "<", lt)] : [])]);
     }));
     case "items": {
-      // A written owner must be the tracked repo's owner; an item of another owner's repo of the same name matches nothing.
+      // writtenRepo's rules: an item of another owner's repo of the same name, or a bare name of a non-home repo, matches nothing.
       const refs = vs.flatMap((v) => {
         const i = itemOfValue(v);
-        return i && (!i.owner || ownedBy(i.repo, i.owner)) ? [[i.repo, i.number] as const] : [];
+        const repo = i && writtenRepo(i.owner, i.repo);
+        return i && repo ? [[repo, i.number] as const] : [];
       });
       return kx.refIn(db, "x", refs);
     }

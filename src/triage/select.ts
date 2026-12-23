@@ -6,6 +6,7 @@ import { JEV_FLAG_NO, JEV_NEEDS_DECISION_YES, JEV_SECURITY_YES } from "../classi
 import { needsDecisionOf, refereeClosed, securityOf, settle, topOf, SURE, type Referee, type SettledStatus } from "../classify/settled.ts";
 import { REFEREE_RETRY_MS, alreadyLabeled, isScope, labelsToAdd, sameLabel } from "../core/item-rules.ts";
 import { byScore } from "../core/work-score.ts";
+import { repoDisabledText } from "../core/scope.ts";
 import { embedderId, modelName } from "../embed/model.ts";
 import { classifyHash, embedHash as hashOfText, SCHEME_ID } from "../itemhash.ts";
 import type { By } from "../github/guard.ts";
@@ -35,6 +36,8 @@ export type TriageFacts = {
   /** The classification run whose verdicts count; null reads none. */
   run: string | null;
   pipelineOn: boolean; repoOn: boolean;
+  /** The repo's AutoCraft Enabled switch; absent: on. */
+  repoEnabled?: boolean;
   /** A person started or approved work on it (the item core's row). */
   person: boolean;
   draft: boolean; inScope: boolean;
@@ -111,10 +114,12 @@ export function triageActions(f: TriageFacts): TriageAction[] {
 }
 
 /**
- * Why the action may not run for `by`, or null. The pipeline's own jobs need the global switch; labels are a GitHub write of
- * automatic work, so they need the repo's switch unless a person started or approved the item.
+ * Why the action may not run for `by`, or null. Nothing runs in a repo whose AutoCraft Enabled switch is off. The pipeline's own
+ * jobs need the global switch; labels are a GitHub write of automatic work, so they need the repo's switch unless a person started
+ * or approved the item.
  */
 export function triageRefusal(f: TriageFacts, a: TriageAction, by: By): string | null {
+  if (f.repoEnabled === false) return repoDisabledText(f.repo);
   if (by === "pipeline" && !f.pipelineOn) return "The pipeline is off";
   if (a.kind === "label" && !f.repoOn && !f.person) return `Automatic work is off for ${f.repo}`;
   return null;
@@ -185,7 +190,7 @@ export async function loadTriage(db: Db, o: TriageLoad = {}): Promise<Triaged[]>
     };
     const facts: TriageFacts = {
       repo: r.repo, number: r.number, kind: r.kind === "pr" ? "pr" : "issue", now, updatedAt: r.updated_at ?? null, run,
-      pipelineOn: cfg.pipelineEnabled, repoOn: tracked.get(r.repo)?.on === true, person: started.has(ref),
+      pipelineOn: cfg.pipelineEnabled, repoOn: tracked.get(r.repo)?.on === true, repoEnabled: tracked.get(r.repo)?.enabled !== false, person: started.has(ref),
       draft: !!r.is_draft, inScope: inScope.has(ref), integration: batchPrs.has(ref) && !!r.author && own.has(r.author.toLowerCase()), held: backlog.has(ref),
       score: t.score,
       classification: {
